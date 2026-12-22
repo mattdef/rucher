@@ -1,0 +1,92 @@
+---
+source: crates/protocol/tests/protocol.rs
+expression: response
+---
+{
+  "jsonrpc": "2.0",
+  "id": 5,
+  "result": {
+    "activeRun": {
+      "createdAt": 1780000000900,
+      "finishedAt": 1780000005000,
+      "id": "0190a5c0-0000-7000-8000-000000000003",
+      "startedAt": 1780000001000,
+      "status": "running",
+      "threadId": "0190a5c0-0000-7000-8000-000000000002",
+      "usage": {
+        "inputTokens": 120,
+        "outputTokens": 48
+      }
+    },
+    "checkpoints": [
+      {
+        "commit": "4f2c1d9a8b7e6f5a4c3b2a190807f6e5d4c3b2a1",
+        "createdAt": 1780000005000,
+        "gitRef": "refs/rucher/checkpoints/0190a5c0-0000-7000-8000-000000000002/0190a5c0-0000-7000-8000-000000000003",
+        "id": "0190a5c0-0000-7000-8000-000000000007",
+        "runId": "0190a5c0-0000-7000-8000-000000000003",
+        "threadId": "0190a5c0-0000-7000-8000-000000000002"
+      }
+    ],
+    "createdAt": 1780000000000,
+    "id": "0190a5c0-0000-7000-8000-000000000002",
+    "messages": [
+      {
+        "content": "Ajoute un test pour le parseur",
+        "createdAt": 1780000001000,
+        "id": "0190a5c0-0000-7000-8000-000000000004",
+        "role": "user",
+        "runId": "0190a5c0-0000-7000-8000-000000000003",
+        "threadId": "0190a5c0-0000-7000-8000-000000000002"
+      },
+      {
+        "content": "J'ai ajouté le test et vérifié le diff.",
+        "createdAt": 1780000005000,
+        "id": "0190a5c0-0000-7000-8000-000000000005",
+        "role": "assistant",
+        "runId": "0190a5c0-0000-7000-8000-000000000003",
+        "threadId": "0190a5c0-0000-7000-8000-000000000002",
+        "usage": {
+          "inputTokens": 120,
+          "outputTokens": 48
+        }
+      }
+    ],
+    "modelId": "fake-fast",
+    "pendingPermissions": [
+      {
+        "createdAt": 1780000002000,
+        "detail": "cargo test -p rucher-protocol",
+        "id": "0190a5c0-0000-7000-8000-000000000006",
+        "risk": "low",
+        "runId": "0190a5c0-0000-7000-8000-000000000003",
+        "threadId": "0190a5c0-0000-7000-8000-000000000002",
+        "tool": "shell"
+      }
+    ],
+    "projectId": "0190a5c0-0000-7000-8000-000000000001",
+    "providerId": "fake",
+    "runs": [
+      {
+        "createdAt": 1780000000900,
+        "finishedAt": 1780000005000,
+        "id": "0190a5c0-0000-7000-8000-000000000003",
+        "startedAt": 1780000001000,
+        "status": "running",
+        "threadId": "0190a5c0-0000-7000-8000-000000000002",
+        "usage": {
+          "inputTokens": 120,
+          "outputTokens": 48
+        }
+      }
+    ],
+    "runtimeMode": "auto",
+    "status": "running",
+    "title": "Test du parseur",
+    "updatedAt": 1780000005000,
+    "worktree": {
+      "branch": "rucher/0190a5c0",
+      "path": "/home/dev/.rucher/worktrees/rucher/0190a5c0-0000-7000-8000-000000000002"
+    }
+  }
+}

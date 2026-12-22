@@ -1,0 +1,574 @@
+use std::fmt::Debug;
+
+use rucher_protocol::{
+    ActivityEntry, ActivityKind, ActivityListParams, ActivityListResult, Checkpoint, CheckpointId,
+    DeltaKind, DiffSummary, ErrorCode, FileDiff, FileStatus, InitializeParams, InitializeResult,
+    Message, MessageId, MessageRole, Method, ModelInfo, Notification, NotificationMethod,
+    PermissionDecision, PermissionId, PermissionRequest, PermissionResolved,
+    PermissionRespondParams, PermissionRespondResult, Project, ProjectAddParams, ProjectId,
+    ProjectListResult, ProviderCapabilities, ProviderInfo, ProviderListResult, Request, RequestId,
+    Response, Run, RunCompleted, RunDelta, RunId, RunStarted, RunStatus, RuntimeMode,
+    ServerStopping, ThreadCommitParams, ThreadCommitResult, ThreadCreateParams, ThreadDetail,
+    ThreadDiffParams, ThreadGetParams, ThreadId, ThreadListParams, ThreadListResult,
+    ThreadPrParams, ThreadPrResult, ThreadPushParams, ThreadPushResult, ThreadRollbackParams,
+    ThreadSendParams, ThreadSendResult, ThreadStatus, ThreadStopParams, ThreadSummary, Usage,
+    WorktreeInfo,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use uuid::Uuid;
+
+const TS: i64 = 1_780_000_000_000;
+
+fn uuid(s: &str) -> Uuid {
+    Uuid::parse_str(s).unwrap()
+}
+
+fn project_id() -> ProjectId {
+    ProjectId::from_uuid(uuid("0190a5c0-0000-7000-8000-000000000001"))
+}
+
+fn thread_id() -> ThreadId {
+    ThreadId::from_uuid(uuid("0190a5c0-0000-7000-8000-000000000002"))
+}
+
+fn run_id() -> RunId {
+    RunId::from_uuid(uuid("0190a5c0-0000-7000-8000-000000000003"))
+}
+
+fn user_message_id() -> MessageId {
+    MessageId::from_uuid(uuid("0190a5c0-0000-7000-8000-000000000004"))
+}
+
+fn assistant_message_id() -> MessageId {
+    MessageId::from_uuid(uuid("0190a5c0-0000-7000-8000-000000000005"))
+}
+
+fn permission_id() -> PermissionId {
+    PermissionId::from_uuid(uuid("0190a5c0-0000-7000-8000-000000000006"))
+}
+
+fn checkpoint_id() -> CheckpointId {
+    CheckpointId::from_uuid(uuid("0190a5c0-0000-7000-8000-000000000007"))
+}
+
+fn usage() -> Usage {
+    Usage {
+        input_tokens: 120,
+        output_tokens: 48,
+    }
+}
+
+fn project() -> Project {
+    Project {
+        id: project_id(),
+        name: "rucher".to_owned(),
+        path: "/home/dev/src/rucher".to_owned(),
+        created_at: TS,
+    }
+}
+
+fn provider_info() -> ProviderInfo {
+    ProviderInfo {
+        id: "fake".to_owned(),
+        name: "Fake provider".to_owned(),
+        available: true,
+        detail: None,
+        capabilities: ProviderCapabilities {
+            models: vec![ModelInfo::new("fake-fast", "Fake Fast")],
+            resume: true,
+            permission_modes: vec![RuntimeMode::ReadOnly, RuntimeMode::Auto],
+            steering: true,
+            conversation_rollback: true,
+        },
+    }
+}
+
+fn user_message() -> Message {
+    Message {
+        id: user_message_id(),
+        thread_id: thread_id(),
+        run_id: Some(run_id()),
+        role: MessageRole::User,
+        content: "Ajoute un test pour le parseur".to_owned(),
+        usage: None,
+        created_at: TS + 1_000,
+    }
+}
+
+fn assistant_message() -> Message {
+    Message {
+        id: assistant_message_id(),
+        thread_id: thread_id(),
+        run_id: Some(run_id()),
+        role: MessageRole::Assistant,
+        content: "J'ai ajouté le test et vérifié le diff.".to_owned(),
+        usage: Some(usage()),
+        created_at: TS + 5_000,
+    }
+}
+
+fn run(status: RunStatus) -> Run {
+    Run {
+        id: run_id(),
+        thread_id: thread_id(),
+        status,
+        error: None,
+        usage: Some(usage()),
+        created_at: TS + 900,
+        started_at: Some(TS + 1_000),
+        finished_at: Some(TS + 5_000),
+    }
+}
+
+fn thread_summary() -> ThreadSummary {
+    ThreadSummary {
+        id: thread_id(),
+        project_id: project_id(),
+        title: "Test du parseur".to_owned(),
+        provider_id: "fake".to_owned(),
+        model_id: "fake-fast".to_owned(),
+        runtime_mode: RuntimeMode::Auto,
+        status: ThreadStatus::Running,
+        worktree: Some(WorktreeInfo {
+            path: "/home/dev/.rucher/worktrees/rucher/0190a5c0-0000-7000-8000-000000000002"
+                .to_owned(),
+            branch: "rucher/0190a5c0".to_owned(),
+        }),
+        active_run: Some(run(RunStatus::Running)),
+        created_at: TS,
+        updated_at: TS + 5_000,
+    }
+}
+
+fn permission_request() -> PermissionRequest {
+    PermissionRequest {
+        id: permission_id(),
+        thread_id: thread_id(),
+        run_id: run_id(),
+        tool: "shell".to_owned(),
+        detail: "cargo test -p rucher-protocol".to_owned(),
+        risk: Some("low".to_owned()),
+        created_at: TS + 2_000,
+    }
+}
+
+fn checkpoint() -> Checkpoint {
+    Checkpoint {
+        id: checkpoint_id(),
+        thread_id: thread_id(),
+        run_id: run_id(),
+        git_ref: "refs/rucher/checkpoints/0190a5c0-0000-7000-8000-000000000002/0190a5c0-0000-7000-8000-000000000003".to_owned(),
+        commit: "4f2c1d9a8b7e6f5a4c3b2a190807f6e5d4c3b2a1".to_owned(),
+        created_at: TS + 5_000,
+    }
+}
+
+fn thread_detail() -> ThreadDetail {
+    ThreadDetail {
+        summary: thread_summary(),
+        messages: vec![user_message(), assistant_message()],
+        runs: vec![run(RunStatus::Running)],
+        pending_permissions: vec![permission_request()],
+        checkpoints: vec![checkpoint()],
+    }
+}
+
+fn activity_entry() -> ActivityEntry {
+    ActivityEntry {
+        id: 42,
+        thread_id: Some(thread_id()),
+        run_id: Some(run_id()),
+        kind: ActivityKind::ProviderStderr,
+        message: "warning: unused import".to_owned(),
+        created_at: TS + 3_000,
+    }
+}
+
+fn diff_summary() -> DiffSummary {
+    DiffSummary {
+        files: vec![
+            FileDiff {
+                path: "crates/protocol/src/lib.rs".to_owned(),
+                old_path: None,
+                status: FileStatus::Modified,
+                additions: 3,
+                deletions: 1,
+                binary: false,
+                patch: Some("@@ -1,2 +1,4 @@\n+pub mod wire;".to_owned()),
+                truncated: false,
+            },
+            FileDiff {
+                path: "assets/logo.png".to_owned(),
+                old_path: None,
+                status: FileStatus::Added,
+                additions: 0,
+                deletions: 0,
+                binary: true,
+                patch: None,
+                truncated: false,
+            },
+        ],
+        total_additions: 3,
+        total_deletions: 1,
+    }
+}
+
+fn assert_round_trip<T>(value: &T)
+where
+    T: Serialize + DeserializeOwned + PartialEq + Debug,
+{
+    let json = serde_json::to_string(value).unwrap();
+    let back: T = serde_json::from_str(&json).unwrap();
+    assert_eq!(&back, value);
+}
+
+#[test]
+fn all_protocol_types_round_trip() {
+    assert_round_trip(&project());
+    assert_round_trip(&provider_info());
+    assert_round_trip(&thread_summary());
+    assert_round_trip(&thread_detail());
+    assert_round_trip(&user_message());
+    assert_round_trip(&assistant_message());
+    assert_round_trip(&run(RunStatus::Running));
+    assert_round_trip(&permission_request());
+    assert_round_trip(&PermissionDecision::AllowSession);
+    assert_round_trip(&RuntimeMode::FullAccess);
+    assert_round_trip(&activity_entry());
+    assert_round_trip(&checkpoint());
+    assert_round_trip(&diff_summary());
+
+    assert_round_trip(&ProjectAddParams {
+        path: project().path,
+    });
+    assert_round_trip(&ProjectListResult {
+        projects: vec![project()],
+    });
+    assert_round_trip(&ProviderListResult {
+        providers: vec![provider_info()],
+    });
+    assert_round_trip(&ThreadCreateParams {
+        project_id: project_id(),
+        title: Some("Test du parseur".to_owned()),
+        provider_id: "fake".to_owned(),
+        model_id: "fake-fast".to_owned(),
+        runtime_mode: RuntimeMode::Auto,
+        use_worktree: true,
+    });
+    assert_round_trip(&ThreadListParams {
+        project_id: Some(project_id()),
+    });
+    assert_round_trip(&ThreadListResult {
+        threads: vec![thread_summary()],
+    });
+    assert_round_trip(&ThreadGetParams {
+        thread_id: thread_id(),
+    });
+    assert_round_trip(&ThreadSendParams {
+        thread_id: thread_id(),
+        content: "Bonjour".to_owned(),
+    });
+    assert_round_trip(&ThreadSendResult {
+        thread_id: thread_id(),
+        queued: false,
+    });
+    assert_round_trip(&ThreadStopParams {
+        thread_id: thread_id(),
+    });
+    assert_round_trip(&ThreadRollbackParams {
+        thread_id: thread_id(),
+        checkpoint_id: checkpoint_id(),
+    });
+    assert_round_trip(&PermissionRespondParams {
+        thread_id: thread_id(),
+        permission_id: permission_id(),
+        decision: PermissionDecision::AllowOnce,
+    });
+    assert_round_trip(&PermissionRespondResult {
+        permission_id: permission_id(),
+        decision: PermissionDecision::Deny,
+    });
+    assert_round_trip(&ThreadDiffParams {
+        thread_id: thread_id(),
+    });
+    assert_round_trip(&ThreadCommitParams {
+        thread_id: thread_id(),
+        message: "feat: protocole".to_owned(),
+    });
+    assert_round_trip(&ThreadCommitResult {
+        commit: "4f2c1d9a".to_owned(),
+        branch: "rucher/0190a5c0".to_owned(),
+    });
+    assert_round_trip(&ThreadPushParams {
+        thread_id: thread_id(),
+    });
+    assert_round_trip(&ThreadPushResult {
+        branch: "rucher/0190a5c0".to_owned(),
+        remote: "origin".to_owned(),
+    });
+    assert_round_trip(&ThreadPrParams {
+        thread_id: thread_id(),
+        title: Some("Protocole wire".to_owned()),
+        body: None,
+        draft: true,
+    });
+    assert_round_trip(&ThreadPrResult {
+        url: "https://example.test/pr/1".to_owned(),
+    });
+    assert_round_trip(&ActivityListParams {
+        thread_id: Some(thread_id()),
+        limit: Some(50),
+    });
+    assert_round_trip(&ActivityListResult {
+        entries: vec![activity_entry()],
+    });
+
+    assert_round_trip(&RunStarted {
+        thread: thread_summary(),
+        run: run(RunStatus::Running),
+    });
+    assert_round_trip(&RunDelta {
+        thread_id: thread_id(),
+        run_id: run_id(),
+        message_id: assistant_message_id(),
+        kind: DeltaKind::Thinking,
+        delta: "Je réfléchis".to_owned(),
+    });
+    assert_round_trip(&RunCompleted {
+        thread: thread_summary(),
+        run: run(RunStatus::Completed),
+        message: Some(assistant_message()),
+    });
+    assert_round_trip(&PermissionResolved {
+        thread_id: thread_id(),
+        permission_id: permission_id(),
+        decision: PermissionDecision::AllowOnce,
+    });
+    assert_round_trip(&ServerStopping {
+        reason: Some("signal".to_owned()),
+    });
+}
+
+#[test]
+fn unknown_fields_and_unknown_methods_are_tolerated() {
+    let raw = json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "future.method",
+        "params": { "protocolVersion": 1, "extra": true }
+    });
+    let request: Request = serde_json::from_value(raw).unwrap();
+    assert_eq!(request.method, Method::Unknown("future.method".to_owned()));
+    assert_eq!(
+        serde_json::to_value(&request).unwrap()["method"],
+        json!("future.method")
+    );
+
+    let note: Notification = serde_json::from_value(json!({
+        "jsonrpc": "2.0",
+        "method": "future.event",
+        "params": {}
+    }))
+    .unwrap();
+    assert_eq!(
+        note.method,
+        NotificationMethod::Unknown("future.event".to_owned())
+    );
+
+    let init: InitializeParams = serde_json::from_value(json!({
+        "protocolVersion": 1,
+        "futureField": "ignored"
+    }))
+    .unwrap();
+    assert_eq!(init.protocol_version, 1);
+}
+
+#[test]
+fn invalid_envelopes_are_rejected() {
+    let bad_version =
+        r#"{"jsonrpc":"1.0","id":1,"method":"initialize","params":{"protocolVersion":1}}"#;
+    assert!(serde_json::from_str::<Request>(bad_version).is_err());
+
+    let missing_version = r#"{"id":1,"method":"initialize"}"#;
+    assert!(serde_json::from_str::<Request>(missing_version).is_err());
+
+    let both = Response {
+        jsonrpc: Default::default(),
+        id: RequestId::new(1),
+        result: Some(json!({})),
+        error: Some(rucher_protocol::RpcError::new(
+            ErrorCode::InternalError,
+            "boom",
+        )),
+    };
+    assert_eq!(both.validate().unwrap_err().code, ErrorCode::InvalidRequest);
+
+    let neither = Response {
+        jsonrpc: Default::default(),
+        id: RequestId::new(1),
+        result: None,
+        error: None,
+    };
+    assert_eq!(
+        neither.validate().unwrap_err().code,
+        ErrorCode::InvalidRequest
+    );
+}
+
+#[test]
+fn typed_envelope_helpers_work() {
+    let params = ThreadSendParams {
+        thread_id: thread_id(),
+        content: "Bonjour".to_owned(),
+    };
+    let request = Request::new(RequestId::new(3), Method::ThreadSend, &params).unwrap();
+    assert_eq!(request.params_as::<ThreadSendParams>().unwrap(), params);
+    assert!(
+        request
+            .params_as_optional::<ThreadSendParams>()
+            .unwrap()
+            .is_some()
+    );
+
+    let empty = Request::empty(RequestId::new(4), Method::ProjectList);
+    assert!(
+        empty
+            .params_as_optional::<ThreadListParams>()
+            .unwrap()
+            .is_none()
+    );
+
+    let ok = Response::ok(RequestId::new(3), &project()).unwrap();
+    assert_eq!(ok.result_as::<Project>().unwrap(), project());
+
+    let err = Response::err(
+        RequestId::new(3),
+        rucher_protocol::RpcError::new(ErrorCode::NotFound, "thread inconnu"),
+    );
+    assert_eq!(
+        err.result_as::<Project>().unwrap_err().code,
+        ErrorCode::NotFound
+    );
+}
+
+// --- Snapshots JSON représentatifs -----------------------------------------
+
+#[test]
+fn snapshot_initialize_request() {
+    let request = Request::new(
+        RequestId::new(1),
+        Method::Initialize,
+        &InitializeParams {
+            protocol_version: 1,
+            client_name: Some("rucher-tui".to_owned()),
+            client_version: Some("0.1.0".to_owned()),
+        },
+    )
+    .unwrap();
+    insta::assert_json_snapshot!("initialize_request", request);
+}
+
+#[test]
+fn snapshot_initialize_response() {
+    let response = Response::ok(
+        RequestId::new(1),
+        &InitializeResult {
+            protocol_version: 1,
+            server_name: "rucher".to_owned(),
+            server_version: "0.1.0".to_owned(),
+        },
+    )
+    .unwrap();
+    insta::assert_json_snapshot!("initialize_response", response);
+}
+
+#[test]
+fn snapshot_initialize_unsupported_version() {
+    let error = InitializeParams::new(99).validate().unwrap_err();
+    let response = Response::err(RequestId::new(2), error);
+    insta::assert_json_snapshot!("initialize_unsupported_version", response);
+}
+
+#[test]
+fn snapshot_provider_list_response() {
+    let response = Response::ok(
+        RequestId::new(3),
+        &ProviderListResult {
+            providers: vec![provider_info()],
+        },
+    )
+    .unwrap();
+    insta::assert_json_snapshot!("provider_list_response", response);
+}
+
+#[test]
+fn snapshot_project_list_response() {
+    let response = Response::ok(
+        RequestId::new(4),
+        &ProjectListResult {
+            projects: vec![project()],
+        },
+    )
+    .unwrap();
+    insta::assert_json_snapshot!("project_list_response", response);
+}
+
+#[test]
+fn snapshot_thread_get_response() {
+    let response = Response::ok(RequestId::new(5), &thread_detail()).unwrap();
+    insta::assert_json_snapshot!("thread_get_response", response);
+}
+
+#[test]
+fn snapshot_run_delta_notification() {
+    let notification = Notification::new(
+        NotificationMethod::RunDelta,
+        &RunDelta {
+            thread_id: thread_id(),
+            run_id: run_id(),
+            message_id: assistant_message_id(),
+            kind: DeltaKind::Text,
+            delta: "Bonjour".to_owned(),
+        },
+    )
+    .unwrap();
+    insta::assert_json_snapshot!("run_delta_notification", notification);
+}
+
+#[test]
+fn snapshot_permission_requested_notification() {
+    let notification = Notification::new(
+        NotificationMethod::PermissionRequested,
+        &permission_request(),
+    )
+    .unwrap();
+    insta::assert_json_snapshot!("permission_requested_notification", notification);
+}
+
+#[test]
+fn snapshot_run_completed_notification() {
+    let mut finished_run = run(RunStatus::Completed);
+    finished_run.status = RunStatus::Completed;
+    let notification = Notification::new(
+        NotificationMethod::RunCompleted,
+        &RunCompleted {
+            thread: ThreadSummary {
+                status: ThreadStatus::Idle,
+                active_run: None,
+                ..thread_summary()
+            },
+            run: finished_run,
+            message: Some(assistant_message()),
+        },
+    )
+    .unwrap();
+    insta::assert_json_snapshot!("run_completed_notification", notification);
+}
+
+#[test]
+fn snapshot_thread_diff_response() {
+    let response = Response::ok(RequestId::new(6), &diff_summary()).unwrap();
+    insta::assert_json_snapshot!("thread_diff_response", response);
+}

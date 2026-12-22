@@ -1,0 +1,11 @@
+---
+source: crates/tui/src/markdown.rs
+expression: plain(&render_markdown(markdown))
+---
+# Rapport
+Texte avec important et `inline`.
+- un
+- deux
+```rust
+let x = 42;
+```

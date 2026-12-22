@@ -1,0 +1,49 @@
+---
+source: crates/protocol/tests/protocol.rs
+expression: notification
+---
+{
+  "jsonrpc": "2.0",
+  "method": "run.completed",
+  "params": {
+    "message": {
+      "content": "J'ai ajouté le test et vérifié le diff.",
+      "createdAt": 1780000005000,
+      "id": "0190a5c0-0000-7000-8000-000000000005",
+      "role": "assistant",
+      "runId": "0190a5c0-0000-7000-8000-000000000003",
+      "threadId": "0190a5c0-0000-7000-8000-000000000002",
+      "usage": {
+        "inputTokens": 120,
+        "outputTokens": 48
+      }
+    },
+    "run": {
+      "createdAt": 1780000000900,
+      "finishedAt": 1780000005000,
+      "id": "0190a5c0-0000-7000-8000-000000000003",
+      "startedAt": 1780000001000,
+      "status": "completed",
+      "threadId": "0190a5c0-0000-7000-8000-000000000002",
+      "usage": {
+        "inputTokens": 120,
+        "outputTokens": 48
+      }
+    },
+    "thread": {
+      "createdAt": 1780000000000,
+      "id": "0190a5c0-0000-7000-8000-000000000002",
+      "modelId": "fake-fast",
+      "projectId": "0190a5c0-0000-7000-8000-000000000001",
+      "providerId": "fake",
+      "runtimeMode": "auto",
+      "status": "idle",
+      "title": "Test du parseur",
+      "updatedAt": 1780000005000,
+      "worktree": {
+        "branch": "rucher/0190a5c0",
+        "path": "/home/dev/.rucher/worktrees/rucher/0190a5c0-0000-7000-8000-000000000002"
+      }
+    }
+  }
+}

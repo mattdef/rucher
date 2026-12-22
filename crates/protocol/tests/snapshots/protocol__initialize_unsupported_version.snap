@@ -1,0 +1,12 @@
+---
+source: crates/protocol/tests/protocol.rs
+expression: response
+---
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "error": {
+    "code": -32005,
+    "message": "unsupported protocol version 99; supported: 1"
+  }
+}

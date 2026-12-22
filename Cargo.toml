@@ -1,0 +1,80 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/rucher"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+# Crates internes
+rucher-protocol = { path = "crates/protocol" }
+rucher-core = { path = "crates/core" }
+rucher-store = { path = "crates/store" }
+rucher-providers = { path = "crates/providers" }
+rucher-vcs = { path = "crates/vcs" }
+rucher-server = { path = "crates/server" }
+rucher-client = { path = "crates/client" }
+rucher-tui = { path = "crates/tui" }
+
+# Runtime et transport
+tokio = { version = "1.55.0", features = ["full"] }
+axum = { version = "0.8.9", features = ["ws"] }
+tokio-tungstenite = "0.30.0"
+futures-util = "0.3.34"
+tokio-util = { version = "0.7.20", features = ["rt"] }
+
+# Sérialisation et protocole
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+uuid = { version = "1.29.3", features = ["v7", "serde"] }
+
+# Persistance
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+
+# CLI, journalisation et erreurs
+clap = { version = "4.6.10", features = ["derive"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+thiserror = "2.0.21"
+
+# Providers
+agent-client-protocol = "5.10.0"
+
+# TUI et terminal
+ratatui = "0.30.2"
+crossterm = "0.29.0"
+tui-textarea = "0.7.0"
+pulldown-cmark = "0.13.6"
+syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
+unicode-width = "0.2.3"
+portable-pty = "0.9.0"
+vt100 = "0.18.1"
+tui-term = "0.3.4"
+
+# Chemins, sécurité, Windows
+directories = "6.0.0"
+argon2 = "0.6.0"
+windows-sys = "0.101.0"
+toml = "1.2.3"
+sha2 = "0.11.3"
+hex = "0.4.3"
+getrandom = "0.4.4"
+
+# Tests
+insta = { version = "1.49.0", features = ["json"] }
+tempfile = "3.27.0"
+assert_cmd = "2.2.2"
+trycmd = "1.2.1"

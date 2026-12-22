@@ -1,0 +1,117 @@
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+
+use rucher_protocol::{PermissionDecision, ProviderInfo, RunId, RuntimeMode, ThreadId, Usage};
+use tokio::sync::mpsc;
+
+use crate::error::ProviderError;
+
+/// Future boxée renvoyée par les méthodes asynchrones des providers.
+pub type ProviderFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Paramètres de création d'une session provider (une par `(thread, run)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartSessionParams {
+    pub thread_id: ThreadId,
+    pub run_id: RunId,
+    /// Répertoire de travail (worktree du thread ou racine du projet).
+    pub cwd: PathBuf,
+    pub model_id: String,
+    pub runtime_mode: RuntimeMode,
+    /// Identifiant de conversation/thread provider à reprendre (capacité `resume`).
+    pub resume_id: Option<String>,
+}
+
+/// Événements normalisés émis par une session provider.
+///
+/// L'orchestration ne lit que ces événements et `ProviderCapabilities`, jamais
+/// un nom de provider concret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderEvent {
+    /// Le provider a effectivement démarré le tour.
+    TurnStarted,
+    /// Fragment de texte assistant (streaming).
+    TextDelta(String),
+    /// Fragment de réflexion (streaming, non persisté).
+    ThinkingDelta(String),
+    /// Début d'un appel d'outil.
+    ToolCallStarted {
+        id: String,
+        name: String,
+        summary: String,
+    },
+    /// Fin d'un appel d'outil.
+    ToolCallFinished {
+        id: String,
+        ok: bool,
+        summary: String,
+    },
+    /// Demande d'approbation utilisateur ; `id` est l'identifiant provider.
+    PermissionRequested {
+        id: String,
+        tool: String,
+        detail: String,
+    },
+    /// Le tour s'est terminé avec succès (le texte final est accumulé par le runtime).
+    TurnCompleted { usage: Option<Usage> },
+    /// Le tour a échoué.
+    TurnFailed { message: String },
+    /// Le process/sous-processus provider s'est arrêté.
+    Exited { code: Option<i32> },
+}
+
+/// Provider d'agents de code.
+pub trait Provider: Send + Sync {
+    /// Identité, disponibilité et capacités déclarées.
+    fn info(&self) -> ProviderInfo;
+
+    /// Démarre une session pour un run, dont les événements arrivent sur `events`.
+    fn start_session(
+        &self,
+        params: StartSessionParams,
+        events: mpsc::UnboundedSender<ProviderEvent>,
+    ) -> ProviderFuture<'_, Result<Box<dyn ProviderSession>, ProviderError>>;
+
+    /// Rollback conversationnel côté provider (capacité `conversation_rollback`).
+    fn rollback_conversation(
+        &self,
+        _thread_id: ThreadId,
+        _turns: usize,
+    ) -> ProviderFuture<'_, Result<(), ProviderError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Session provider active (identifiée par `(thread_id, run_id)` dans le runtime).
+pub trait ProviderSession: Send + Sync {
+    /// Envoie le prompt du tour courant.
+    fn send_turn(&self, prompt: String) -> ProviderFuture<'_, Result<(), ProviderError>>;
+
+    /// Transmet la décision utilisateur pour une demande de permission provider.
+    fn respond_permission(
+        &self,
+        request_id: &str,
+        decision: PermissionDecision,
+    ) -> ProviderFuture<'_, Result<(), ProviderError>>;
+
+    /// Demande l'annulation du tour en cours.
+    fn cancel(&self) -> ProviderFuture<'_, Result<(), ProviderError>>;
+
+    /// Arrête la session et libère ses ressources (process, tâches).
+    fn shutdown(&self) -> ProviderFuture<'_, Result<(), ProviderError>>;
+
+    /// Rollback conversationnel demandé avant une restauration de fichiers.
+    fn rollback_conversation(
+        &self,
+        _thread_id: ThreadId,
+        _turns: usize,
+    ) -> ProviderFuture<'_, Result<(), ProviderError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Rollback conversationnel (capacité `conversation_rollback`).
+    fn rollback(&self, _turns: usize) -> ProviderFuture<'_, Result<(), ProviderError>> {
+        Box::pin(async { Ok(()) })
+    }
+}

@@ -1,0 +1,87 @@
+use rucher_protocol::{
+    CheckpointId, MessageId, PermissionDecision, PermissionId, RunId, ThreadId, Usage,
+};
+
+use crate::ThreadConfig;
+
+/// Commandes reçues par le domaine : intentions client ou retours internes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    // --- commandes client ---
+    CreateThread {
+        config: ThreadConfig,
+    },
+    ArchiveThread,
+    SendMessage {
+        content: String,
+    },
+    Stop,
+    RespondPermission {
+        permission_id: PermissionId,
+        decision: PermissionDecision,
+    },
+    Rollback {
+        checkpoint_id: CheckpointId,
+    },
+    // --- commandes internes (workers / providers) ---
+    RunStarted {
+        run_id: RunId,
+    },
+    ProviderTurnCompleted {
+        run_id: RunId,
+        content: String,
+        usage: Option<Usage>,
+    },
+    ProviderTurnFailed {
+        run_id: RunId,
+        message: String,
+    },
+    ProviderPermissionRequested {
+        run_id: RunId,
+        tool: String,
+        detail: String,
+        risk: Option<String>,
+    },
+    RunCancelled {
+        run_id: RunId,
+    },
+    /// Au démarrage : un run actif sans process vivant devient `Interrupted`.
+    InterruptRun {
+        run_id: RunId,
+    },
+    CheckpointCaptured {
+        run_id: RunId,
+        commit: String,
+        git_ref: String,
+    },
+}
+
+/// Contexte fourni par l'appelant : horodatage et identifiants pré-générés.
+///
+/// `decide` ne lit jamais l'horloge et ne génère aucun UUID : tout vient d'ici,
+/// ce qui rend les décisions déterministes et testables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandContext {
+    pub now: i64,
+    pub thread_id: ThreadId,
+    pub run_id: RunId,
+    pub user_message_id: MessageId,
+    pub assistant_message_id: MessageId,
+    pub permission_id: PermissionId,
+    pub checkpoint_id: CheckpointId,
+}
+
+impl CommandContext {
+    /// Génère un contexte complet pour l'instant `now` (millisecondes UTC).
+    pub fn new(now: i64) -> Self {
+        Self {
+            now,
+            thread_id: ThreadId::new(),
+            run_id: RunId::new(),
+            user_message_id: MessageId::new(),
+            assistant_message_id: MessageId::new(),
+            permission_id: PermissionId::new(),
+            checkpoint_id: CheckpointId::new(),
+        }
+    }
+}

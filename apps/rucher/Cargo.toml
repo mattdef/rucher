@@ -1,0 +1,23 @@
+[package]
+name = "rucher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Serveur local, providers et TUI pour piloter des agents de code"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+rucher-client.workspace = true
+rucher-protocol.workspace = true
+rucher-providers.workspace = true
+rucher-server.workspace = true
+rucher-store.workspace = true
+rucher-tui.workspace = true
+rucher-vcs.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true

@@ -1,0 +1,351 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use rucher_protocol::{PermissionDecision, RunId, RuntimeMode, ThreadId};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+use super::*;
+use crate::traits::{ProviderEvent, ProviderSession};
+
+fn params(resume_id: Option<&str>) -> StartSessionParams {
+    StartSessionParams {
+        thread_id: ThreadId::new(),
+        run_id: RunId::new(),
+        cwd: PathBuf::from("/tmp/projet-test"),
+        model_id: "acp-default".to_owned(),
+        runtime_mode: RuntimeMode::Auto,
+        resume_id: resume_id.map(str::to_owned),
+    }
+}
+
+async fn read_json(lines: &mut BufReader<ReadHalf<DuplexStream>>) -> Value {
+    let mut line = String::new();
+    timeout(Duration::from_secs(2), lines.read_line(&mut line))
+        .await
+        .expect("timeout lecture agent")
+        .expect("read_line");
+    serde_json::from_str(line.trim()).expect("json valide")
+}
+
+async fn write_json(writer: &mut WriteHalf<DuplexStream>, value: &Value) {
+    let mut line = serde_json::to_string(value).unwrap();
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await.unwrap();
+    writer.flush().await.unwrap();
+}
+
+async fn next_event(rx: &mut mpsc::UnboundedReceiver<ProviderEvent>) -> ProviderEvent {
+    timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("timeout événement ACP")
+        .expect("canal fermé")
+}
+
+fn split_duplex() -> (
+    DuplexStream,
+    BufReader<ReadHalf<DuplexStream>>,
+    WriteHalf<DuplexStream>,
+) {
+    let (client, agent) = tokio::io::duplex(64 * 1024);
+    let (agent_read, agent_write) = tokio::io::split(agent);
+    (client, BufReader::new(agent_read), agent_write)
+}
+
+fn connection(client: DuplexStream) -> RpcConnection {
+    let (read, write) = tokio::io::split(client);
+    spawn_jsonrpc(read, write)
+}
+
+#[tokio::test]
+async fn fixture_streams_updates_tools_and_permission_request() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        assert_eq!(init["method"], "initialize");
+        assert_eq!(init["params"]["protocolVersion"], 1);
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}),
+        )
+        .await;
+
+        let new = read_json(&mut agent_lines).await;
+        assert_eq!(new["method"], "session/new");
+        assert_eq!(new["params"]["cwd"], "/tmp/projet-test");
+        assert_eq!(new["params"]["mcpServers"], json!([]));
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":new["id"],"result":{"sessionId":"sess-1"}}),
+        )
+        .await;
+
+        let prompt = read_json(&mut agent_lines).await;
+        assert_eq!(prompt["method"], "session/prompt");
+        assert_eq!(prompt["params"]["sessionId"], "sess-1");
+        assert_eq!(prompt["params"]["prompt"][0]["text"], "Salut");
+
+        let updates = [
+            // Mise à jour d'une autre session : doit être ignorée.
+            json!({"sessionId":"autre","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ignoré"}}}),
+            json!({"sessionId":"sess-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Réfléchit"}}}),
+            json!({"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Bonjour "}}}),
+            json!({"sessionId":"sess-1","update":{"sessionUpdate":"plan","entries":[]}}),
+            json!({"sessionId":"sess-1","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Lire README","kind":"read"}}),
+            json!({"sessionId":"sess-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"in_progress"}}),
+            json!({"sessionId":"sess-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}}),
+        ];
+        for params in updates {
+            write_json(
+                &mut agent_out,
+                &json!({"jsonrpc":"2.0","method":"session/update","params":params}),
+            )
+            .await;
+        }
+
+        write_json(
+            &mut agent_out,
+            &json!({
+                "jsonrpc":"2.0","id":77,"method":"session/request_permission",
+                "params":{
+                    "sessionId":"sess-1",
+                    "toolCall":{"toolCallId":"call-1","title":"Exécuter","kind":"execute","rawInput":{"command":"cargo test"}},
+                    "options":[
+                        {"optionId":"once","name":"Une fois","kind":"allow_once"},
+                        {"optionId":"always","name":"Toujours","kind":"allow_always"},
+                        {"optionId":"no","name":"Refuser","kind":"reject_once"}
+                    ]
+                }
+            }),
+        )
+        .await;
+
+        let reply = read_json(&mut agent_lines).await;
+        assert_eq!(reply["id"], 77);
+        assert_eq!(reply["result"]["outcome"]["outcome"], "selected");
+        assert_eq!(reply["result"]["outcome"]["optionId"], "once");
+
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"monde"}}}}),
+        )
+        .await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"end_turn"}}),
+        )
+        .await;
+        // L'agent reste vivant jusqu'à l'arrêt de la session.
+        let cancel = read_json(&mut agent_lines).await;
+        assert_eq!(cancel["method"], "session/cancel");
+        assert_eq!(cancel["params"]["sessionId"], "sess-1");
+    });
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(connection(client_stream), None, tx, &params(None))
+        .await
+        .unwrap();
+    session.send_turn("Salut".to_owned()).await.unwrap();
+
+    let mut events = Vec::new();
+    loop {
+        let event = next_event(&mut rx).await;
+        match event {
+            ProviderEvent::PermissionRequested { id, tool, detail } => {
+                assert_eq!(id, "77");
+                assert_eq!(tool, "Exécuter");
+                assert_eq!(detail, "cargo test");
+                session
+                    .respond_permission(&id, PermissionDecision::AllowOnce)
+                    .await
+                    .unwrap();
+                events.push(ProviderEvent::PermissionRequested { id, tool, detail });
+            }
+            ProviderEvent::TurnCompleted { .. } => {
+                events.push(event);
+                break;
+            }
+            other => events.push(other),
+        }
+    }
+    assert_eq!(
+        events,
+        vec![
+            ProviderEvent::ThinkingDelta("Réfléchit".to_owned()),
+            ProviderEvent::TextDelta("Bonjour ".to_owned()),
+            ProviderEvent::ToolCallStarted {
+                id: "call-1".to_owned(),
+                name: "read".to_owned(),
+                summary: "Lire README".to_owned(),
+            },
+            ProviderEvent::ToolCallFinished {
+                id: "call-1".to_owned(),
+                ok: true,
+                summary: "completed".to_owned(),
+            },
+            ProviderEvent::PermissionRequested {
+                id: "77".to_owned(),
+                tool: "Exécuter".to_owned(),
+                detail: "cargo test".to_owned(),
+            },
+            ProviderEvent::TextDelta("monde".to_owned()),
+            ProviderEvent::TurnCompleted { usage: None },
+        ]
+    );
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_uses_session_load_when_resume_id_is_set() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        assert_eq!(init["method"], "initialize");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}),
+        )
+        .await;
+        let load = read_json(&mut agent_lines).await;
+        assert_eq!(load["method"], "session/load");
+        assert_eq!(load["params"]["sessionId"], "sess-existante");
+        assert_eq!(load["params"]["cwd"], "/tmp/projet-test");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":load["id"],"result":{}}),
+        )
+        .await;
+        let cancel = read_json(&mut agent_lines).await;
+        assert_eq!(cancel["method"], "session/cancel");
+        assert_eq!(cancel["params"]["sessionId"], "sess-existante");
+    });
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &params(Some("sess-existante")),
+    )
+    .await
+    .unwrap();
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_connection_closed_mid_turn_emits_turn_failed() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}),
+        )
+        .await;
+        let new = read_json(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":new["id"],"result":{"sessionId":"sess-1"}}),
+        )
+        .await;
+        let _prompt = read_json(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partiel"}}}}),
+        )
+        .await;
+        // L'agent meurt sans répondre à session/prompt.
+    });
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(connection(client_stream), None, tx, &params(None))
+        .await
+        .unwrap();
+    session.send_turn("Salut".to_owned()).await.unwrap();
+    assert_eq!(
+        next_event(&mut rx).await,
+        ProviderEvent::TextDelta("partiel".to_owned())
+    );
+    match next_event(&mut rx).await {
+        ProviderEvent::TurnFailed { message } => {
+            assert!(message.contains("connection closed"), "{message}");
+        }
+        other => panic!("TurnFailed attendu, reçu: {other:?}"),
+    }
+    agent.await.unwrap();
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_cancel_sends_session_cancel_and_suppresses_completion() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}),
+        )
+        .await;
+        let new = read_json(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":new["id"],"result":{"sessionId":"sess-1"}}),
+        )
+        .await;
+        let _prompt = read_json(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"début"}}}}),
+        )
+        .await;
+        let cancel = read_json(&mut agent_lines).await;
+        assert_eq!(cancel["method"], "session/cancel");
+        assert_eq!(cancel["params"]["sessionId"], "sess-1");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Même si l'agent émettait un chunk tardif, la session annulée l'ignore.
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"tardif"}}}}),
+        )
+        .await;
+    });
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(connection(client_stream), None, tx, &params(None))
+        .await
+        .unwrap();
+    session.send_turn("Salut".to_owned()).await.unwrap();
+    assert_eq!(
+        next_event(&mut rx).await,
+        ProviderEvent::TextDelta("début".to_owned())
+    );
+    session.cancel().await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(event)) = timeout(Duration::from_millis(30), rx.recv()).await {
+            assert!(
+                !matches!(
+                    event,
+                    ProviderEvent::TurnCompleted { .. } | ProviderEvent::TurnFailed { .. }
+                ),
+                "aucun événement terminal ne doit être émis après cancel: {event:?}"
+            );
+            assert!(
+                !matches!(event, ProviderEvent::TextDelta(ref text) if text == "tardif"),
+                "les deltas tardifs doivent être ignorés après cancel"
+            );
+        }
+    }
+    agent.await.unwrap();
+    session.shutdown().await.unwrap();
+}
+
+#[test]
+fn missing_binary_marks_provider_unavailable() {
+    let provider = AcpProvider::new("rucher-acp-binaire-inexistant-xyz", Vec::new());
+    let info = provider.info();
+    assert_eq!(info.id, "acp");
+    assert!(!info.available);
+    assert!(info.detail.unwrap().contains("introuvable"));
+}

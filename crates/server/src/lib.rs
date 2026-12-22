@@ -1,0 +1,43 @@
+//! Serveur : orchestrateur, workers d'effets, RPC WebSocket, authentification et pairing.
+//!
+//! Pour l'instant (sous-tâche 5), cette crate expose l'acteur orchestrateur
+//! event-sourced et les workers d'effets à deux voies.
+
+mod auth;
+mod error;
+mod http;
+mod orchestrator;
+mod provider_runtime;
+mod server_info;
+mod vcs_runtime;
+mod worker;
+
+pub use auth::{AuthError, AuthState, Scopes};
+pub use error::OrchestratorError;
+pub use http::{AppState, publish_stopping, router, serve, serve_with_shutdown};
+pub use orchestrator::{Orchestrator, SubmitOutcome};
+pub use provider_runtime::ProviderRuntime;
+pub use server_info::{
+    InstanceLock, ServerInfo, read_server_info, server_json_path, write_server_info,
+};
+pub use vcs_runtime::VcsExecutor;
+pub use worker::{EffectError, EffectExecutor, EffectWorker, WorkerConfig, WorkerHandles};
+
+/// Erreur de démarrage/serveur HTTP.
+#[derive(Debug, thiserror::Error)]
+pub enum ServerError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("another server instance is already running for this data directory")]
+    AlreadyRunning,
+}
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Horodatage courant en millisecondes UTC (seule lecture d'horloge du serveur).
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}

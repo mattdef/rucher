@@ -1,0 +1,79 @@
+# Rucher
+
+Rucher est un workspace Rust produisant un binaire unique `rucher` : serveur local propriétaire de l'état, providers d'agents de code (ACP, Codex, `fake`) et TUI terminal.
+
+## Démarrage rapide
+
+```sh
+cargo install --path apps/rucher
+# en développement / démo avec le provider fake :
+RUCHER_FAKE_PROVIDER=1 rucher          # démarre un serveur local si besoin puis ouvre la TUI
+```
+
+Autres commandes :
+
+```sh
+rucher serve [--host 127.0.0.1] [--port 7878]
+rucher pair                              # génère un code de pairing local (TTL 5 min, usage unique)
+rucher attach <hôte:port> --pair <code>  # ou --token <jeton>
+rucher doctor                            # versions git/gh, config, providers, répertoires
+```
+
+Configuration : `~/.config/rucher/config.toml` (voir [docs/config.md](docs/config.md)).
+Données : `~/.rucher` (base SQLite, `server.json`, worktrees). Sécurité : [docs/security.md](docs/security.md).
+
+## Keybindings TUI
+
+| Touche | Action |
+|---|---|
+| `↑` / `↓` | Sélectionner un thread |
+| `Entrée` | Envoyer le message |
+| `Ctrl+J` / `Alt+Entrée` | Nouvelle ligne dans le composer |
+| `Ctrl+N` | Nouveau thread (projet, provider, modèle, worktree) |
+| `d` | Panneau diff du worktree |
+| `a` | Panneau activité |
+| `c` | Committer toutes les modifications (message) |
+| `p` / `P` | Push de la branche / création de PR via `gh` |
+| `o` / `s` / `r` (modale permission) | Autoriser une fois / toujours pour la session / refuser |
+| `?` | Aide |
+| `Échap` | Fermer un overlay / effacer le statut |
+| `Ctrl+T` | Terminal PTY local (ouvrir / revenir à la TUI) |
+| `Ctrl+C` | Quitter |
+
+## Architecture
+
+```
+apps/rucher        binaire unique (serve, attach, pair, doctor)
+crates/protocol    JSON-RPC 2.0 versionné et DTOs partagés
+crates/core        domaine pur : ThreadState, Command, decide, Event, Effect
+crates/store       SQLite (WAL, migrations, projections, outbox, rétention)
+crates/providers   capacités, registre, fake, ACP, Codex, supervision, JSON-RPC stdio
+crates/vcs         git/gh : worktrees, diff, commit/push/PR, checkpoints/rollback
+crates/server      orchestrateur, workers d'effets, runtime providers, VCS, RPC/auth
+crates/client      client WebSocket asynchrone (notifications, reconnexion)
+crates/tui         TUI ratatui/crossterm
+```
+
+## Développement
+
+```sh
+cargo check --workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo run -p rucher -- --version
+```
+
+Prérequis : Rust stable `1.99.1` (épinglé par `rust-toolchain.toml`), `git` ; `gh` optionnel pour les PR.
+
+## État / limites connues
+
+- Rendu Markdown du transcript avec coloration syntaxique des blocs de code (`pulldown-cmark` + `syntect`), blocs non fermés gérés ; pas encore de virtualisation ni de throttle dédié.
+- Le terminal PTY (`Ctrl+T`, shell local au process TUI) utilise `portable-pty` + `vt100` ; pas de redimensionnement dynamique ni `tui-term`.
+- Le mode `rucher` sans sous-commande démarre `rucher serve` dans un sous-processus (pas encore embarqué dans le même process).
+- Le rollback appelle le hook conversationnel provider avant la restauration Git (implémentation par défaut : succès ; à câbler dans les adaptateurs réels).
+- Les adaptateurs ACP/Codex sont validés par fixtures ; tests réels `#[ignore]` fournis (`RUCHER_TEST_ACP_COMMAND`, `RUCHER_TEST_CODEX_COMMAND`). La CI multi-OS est définie mais n'a pas encore été exécutée sur GitHub.
+
+## Licence
+
+MIT — voir [LICENSE](LICENSE).

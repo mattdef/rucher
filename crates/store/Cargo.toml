@@ -1,0 +1,22 @@
+[package]
+name = "rucher-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rucher-core.workspace = true
+rucher-protocol.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+directories.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

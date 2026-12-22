@@ -1,0 +1,13 @@
+---
+source: crates/protocol/tests/protocol.rs
+expression: response
+---
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "protocolVersion": 1,
+    "serverName": "rucher",
+    "serverVersion": "0.1.0"
+  }
+}

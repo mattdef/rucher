@@ -1,0 +1,32 @@
+---
+source: crates/protocol/tests/protocol.rs
+expression: response
+---
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "result": {
+    "providers": [
+      {
+        "available": true,
+        "capabilities": {
+          "conversationRollback": true,
+          "models": [
+            {
+              "id": "fake-fast",
+              "name": "Fake Fast"
+            }
+          ],
+          "permissionModes": [
+            "readOnly",
+            "auto"
+          ],
+          "resume": true,
+          "steering": true
+        },
+        "id": "fake",
+        "name": "Fake provider"
+      }
+    ]
+  }
+}

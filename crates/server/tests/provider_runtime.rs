@@ -1,0 +1,557 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use rucher_core::ThreadConfig;
+use rucher_protocol::{
+    ActivityKind, DeltaKind, Notification, NotificationMethod, PermissionDecision,
+    PermissionRequest, Project, ProjectId, RunCompleted, RunDelta, RunStatus, RuntimeMode,
+    ThreadDetail, ThreadId, ThreadStatus, Usage, WorktreeInfo,
+};
+use rucher_providers::{FakeScenario, FakeStep, FakeTurn, ProviderRegistry};
+use rucher_server::{EffectWorker, Orchestrator, ProviderRuntime, WorkerConfig};
+use rucher_store::Store;
+use tempfile::TempDir;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+fn temp_store() -> (TempDir, Store, Project) {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path().join("rucher.db")).unwrap();
+    (
+        dir,
+        store,
+        Project {
+            id: ProjectId::new(),
+            name: "demo".to_owned(),
+            path: "/repos/demo".to_owned(),
+            created_at: 1_000,
+        },
+    )
+}
+
+fn config(project_id: ProjectId, provider_id: &str) -> ThreadConfig {
+    ThreadConfig {
+        project_id,
+        title: "Test provider".to_owned(),
+        provider_id: provider_id.to_owned(),
+        model_id: "fake-fast".to_owned(),
+        runtime_mode: RuntimeMode::Auto,
+        worktree: Some(WorktreeInfo {
+            path: "/worktrees/demo".to_owned(),
+            branch: "rucher/demo".to_owned(),
+        }),
+        conversation_rollback: true,
+    }
+}
+
+struct TestRuntime {
+    orchestrator: Orchestrator,
+    runtime: Arc<ProviderRuntime>,
+    workers: rucher_server::WorkerHandles,
+    store: Store,
+    dir: TempDir,
+}
+
+impl TestRuntime {
+    async fn start(scenario: FakeScenario) -> Self {
+        let (dir, store, project) = temp_store();
+        store.insert_project(project).await.unwrap();
+        let registry = Arc::new(ProviderRegistry::with_fake(scenario));
+        let orchestrator = Orchestrator::start(store.clone()).await.unwrap();
+        let runtime = Arc::new(ProviderRuntime::new(
+            registry,
+            orchestrator.clone(),
+            store.clone(),
+        ));
+        let worker = Arc::new(EffectWorker::new(
+            store.clone(),
+            Arc::clone(&runtime),
+            WorkerConfig {
+                lease_ms: 5_000,
+                poll_interval: Duration::from_millis(5),
+            },
+        ));
+        let shutdown = CancellationToken::new();
+        let workers = worker.spawn(shutdown);
+        Self {
+            orchestrator,
+            runtime,
+            workers,
+            store,
+            dir,
+        }
+    }
+
+    async fn create_thread(&self, project_id: ProjectId, provider_id: &str) -> ThreadId {
+        self.orchestrator
+            .create_thread(config(project_id, provider_id))
+            .await
+            .unwrap()
+            .thread_id
+    }
+
+    async fn stop_all(self) {
+        self.workers.shutdown().await;
+        let _ = self.orchestrator.shutdown().await;
+        drop(self.runtime);
+        drop(self.store);
+        drop(self.dir);
+    }
+}
+
+async fn wait_for<F>(rx: &mut broadcast::Receiver<Notification>, predicate: F) -> Notification
+where
+    F: Fn(&Notification) -> bool,
+{
+    let deadline = tokio::time::sleep(Duration::from_secs(5));
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            () = &mut deadline => panic!("timeout en attente de notification"),
+            result = rx.recv() => match result {
+                Ok(notification) if predicate(&notification) => return notification,
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    eprintln!("notifications sautées: {skipped}");
+                }
+                Err(broadcast::error::RecvError::Closed) => panic!("bus fermé"),
+            }
+        }
+    }
+}
+
+async fn wait_detail(
+    store: &Store,
+    thread_id: ThreadId,
+    predicate: impl Fn(&ThreadDetail) -> bool,
+) -> ThreadDetail {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let detail = store.load_thread_detail(thread_id).await.unwrap().unwrap();
+        if predicate(&detail) {
+            return detail;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timeout en attente de la projection: {detail:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn fake_provider_streams_deltas_tools_and_persists_final_message() {
+    let scenario = FakeScenario {
+        turns: vec![FakeTurn {
+            steps: vec![
+                FakeStep::ThinkingDelta {
+                    text: "Réfléchit".to_owned(),
+                    delay_ms: 0,
+                },
+                FakeStep::TextDelta {
+                    text: "Bonjour ".to_owned(),
+                    delay_ms: 0,
+                },
+                FakeStep::ToolCallStarted {
+                    id: "t1".to_owned(),
+                    name: "read".to_owned(),
+                    summary: "lire README".to_owned(),
+                    delay_ms: 0,
+                },
+                FakeStep::ToolCallFinished {
+                    id: "t1".to_owned(),
+                    ok: true,
+                    summary: "lu".to_owned(),
+                    delay_ms: 0,
+                },
+                FakeStep::TextDelta {
+                    text: "monde".to_owned(),
+                    delay_ms: 5,
+                },
+                FakeStep::Complete {
+                    usage: Some(Usage {
+                        input_tokens: 10,
+                        output_tokens: 4,
+                    }),
+                    delay_ms: 0,
+                },
+            ],
+        }],
+    };
+    let test = TestRuntime::start(scenario).await;
+    let mut rx = test.orchestrator.subscribe();
+    let project_id = test.store.load_projections().await.unwrap().projects[0].id;
+    let thread_id = test.create_thread(project_id, "fake").await;
+
+    let sent = test
+        .orchestrator
+        .send_message(thread_id, "Salut")
+        .await
+        .unwrap();
+    assert!(!sent.queued);
+
+    let mut started_run = None;
+    let mut deltas = Vec::new();
+    let mut completed = None;
+    let mut tool_activities = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while completed.is_none() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let notification = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timeout en collectant les notifications")
+            .unwrap();
+        match notification.method {
+            NotificationMethod::RunStarted => {
+                let payload = notification
+                    .params_as::<rucher_protocol::RunStarted>()
+                    .unwrap();
+                started_run = Some(payload.run.id);
+            }
+            NotificationMethod::RunDelta => {
+                deltas.push(notification.params_as::<RunDelta>().unwrap());
+            }
+            NotificationMethod::ActivityAppended => {
+                let entry = notification
+                    .params_as::<rucher_protocol::ActivityEntry>()
+                    .unwrap();
+                if entry.kind == ActivityKind::Info && entry.message.contains("outil") {
+                    tool_activities += 1;
+                }
+            }
+            NotificationMethod::RunCompleted => {
+                let payload = notification.params_as::<RunCompleted>().unwrap();
+                if payload.run.status == RunStatus::Completed {
+                    completed = Some(payload);
+                }
+            }
+            _ => {}
+        }
+    }
+    let completed = completed.unwrap();
+    let run_id = completed.run.id;
+    assert_eq!(started_run, Some(run_id));
+    assert_eq!(completed.thread.status, ThreadStatus::Idle);
+
+    let thinking: String = deltas
+        .iter()
+        .filter(|delta| delta.kind == DeltaKind::Thinking)
+        .map(|delta| delta.delta.as_str())
+        .collect();
+    assert_eq!(thinking, "Réfléchit");
+    let text: String = deltas
+        .iter()
+        .filter(|delta| delta.kind == DeltaKind::Text)
+        .map(|delta| delta.delta.as_str())
+        .collect();
+    assert_eq!(text, "Bonjour monde");
+    assert!(deltas.iter().all(|delta| delta.thread_id == thread_id
+        && delta.run_id == run_id
+        && delta.message_id == deltas[0].message_id));
+    assert_eq!(tool_activities, 2, "début et fin d'appel d'outil notifiés");
+
+    let final_message = completed.message.as_ref().unwrap();
+    assert_eq!(final_message.content, "Bonjour monde");
+    assert_eq!(final_message.usage.unwrap().output_tokens, 4);
+
+    let detail = wait_detail(&test.store, thread_id, |detail| {
+        detail.messages.len() == 2 && detail.runs.iter().all(|run| run.status.is_terminal())
+    })
+    .await;
+    assert_eq!(detail.messages[0].content, "Salut");
+    assert_eq!(detail.messages[1].content, "Bonjour monde");
+    assert_eq!(detail.runs[0].status, RunStatus::Completed);
+    assert_eq!(detail.runs[0].usage.unwrap().input_tokens, 10);
+    let activity = test
+        .store
+        .list_activity(Some(thread_id), None)
+        .await
+        .unwrap();
+    assert!(
+        activity
+            .iter()
+            .filter(|entry| entry.message.contains("outil"))
+            .count()
+            >= 2
+    );
+
+    // La session provider est nettoyée à la fin du tour.
+    let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while test.runtime.active_sessions() != 0 {
+        assert!(
+            tokio::time::Instant::now() < cleanup_deadline,
+            "session non nettoyée"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    test.stop_all().await;
+}
+
+#[tokio::test]
+async fn fake_permission_round_trip_allows_then_denies() {
+    let scenario = FakeScenario {
+        turns: vec![
+            FakeTurn {
+                steps: vec![
+                    FakeStep::PermissionRequest {
+                        id: "p-allow".to_owned(),
+                        tool: "shell".to_owned(),
+                        detail: "cargo test".to_owned(),
+                        delay_ms: 0,
+                    },
+                    FakeStep::TextDelta {
+                        text: "accordé".to_owned(),
+                        delay_ms: 0,
+                    },
+                    FakeStep::Complete {
+                        usage: None,
+                        delay_ms: 0,
+                    },
+                ],
+            },
+            FakeTurn {
+                steps: vec![
+                    FakeStep::PermissionRequest {
+                        id: "p-deny".to_owned(),
+                        tool: "shell".to_owned(),
+                        detail: "rm -rf".to_owned(),
+                        delay_ms: 0,
+                    },
+                    FakeStep::TextDelta {
+                        text: "jamais".to_owned(),
+                        delay_ms: 0,
+                    },
+                    FakeStep::Complete {
+                        usage: None,
+                        delay_ms: 0,
+                    },
+                ],
+            },
+        ],
+    };
+    let test = TestRuntime::start(scenario).await;
+    let mut rx = test.orchestrator.subscribe();
+    let project_id = test.store.load_projections().await.unwrap().projects[0].id;
+    let thread_id = test.create_thread(project_id, "fake").await;
+
+    // Tour 1 : autorisation.
+    test.orchestrator
+        .send_message(thread_id, "A")
+        .await
+        .unwrap();
+    let notification = wait_for(&mut rx, |notification| {
+        notification.method == NotificationMethod::PermissionRequested
+    })
+    .await;
+    let permission = notification.params_as::<PermissionRequest>().unwrap();
+    assert_eq!(permission.tool, "shell");
+    assert_eq!(permission.detail, "cargo test");
+    let waiting = wait_detail(&test.store, thread_id, |detail| {
+        detail.summary.status == ThreadStatus::WaitingPermission
+    })
+    .await;
+    assert_eq!(waiting.pending_permissions.len(), 1);
+
+    test.orchestrator
+        .respond_permission(thread_id, permission.id, PermissionDecision::AllowOnce)
+        .await
+        .unwrap();
+    let notification = wait_for(&mut rx, |notification| {
+        notification.method == NotificationMethod::RunCompleted
+            && notification
+                .params_as::<RunCompleted>()
+                .is_ok_and(|payload| payload.run.status == RunStatus::Completed)
+    })
+    .await;
+    let completed = notification.params_as::<RunCompleted>().unwrap();
+    assert_eq!(completed.message.unwrap().content, "accordé");
+
+    // Tour 2 : refus → le tour échoue sans texte final.
+    test.orchestrator
+        .send_message(thread_id, "B")
+        .await
+        .unwrap();
+    let notification = wait_for(&mut rx, |notification| {
+        notification.method == NotificationMethod::PermissionRequested
+    })
+    .await;
+    let permission = notification.params_as::<PermissionRequest>().unwrap();
+    assert_eq!(permission.detail, "rm -rf");
+    test.orchestrator
+        .respond_permission(thread_id, permission.id, PermissionDecision::Deny)
+        .await
+        .unwrap();
+    let notification = wait_for(&mut rx, |notification| {
+        notification.method == NotificationMethod::RunCompleted
+            && notification
+                .params_as::<RunCompleted>()
+                .is_ok_and(|payload| payload.run.status == RunStatus::Failed)
+    })
+    .await;
+    let failed = notification.params_as::<RunCompleted>().unwrap();
+    assert!(failed.message.is_none());
+    assert_eq!(
+        failed.run.error.as_deref(),
+        Some("permission denied by user")
+    );
+
+    let detail = wait_detail(&test.store, thread_id, |detail| {
+        detail.summary.status == ThreadStatus::Idle && detail.runs.len() == 2
+    })
+    .await;
+    assert_eq!(
+        detail.runs.iter().map(|run| run.status).collect::<Vec<_>>(),
+        vec![RunStatus::Completed, RunStatus::Failed]
+    );
+    assert!(detail.pending_permissions.is_empty());
+    let contents: Vec<_> = detail.messages.iter().map(|m| m.content.as_str()).collect();
+    assert_eq!(contents, vec!["A", "accordé", "B"]);
+    test.stop_all().await;
+}
+
+#[tokio::test]
+async fn stop_cancels_streaming_then_new_message_uses_fallback_response() {
+    let scenario = FakeScenario {
+        turns: vec![FakeTurn {
+            steps: vec![
+                FakeStep::TextDelta {
+                    text: "début".to_owned(),
+                    delay_ms: 0,
+                },
+                FakeStep::TextDelta {
+                    text: "milieu".to_owned(),
+                    delay_ms: 60,
+                },
+                FakeStep::TextDelta {
+                    text: "fin".to_owned(),
+                    delay_ms: 60,
+                },
+                FakeStep::Complete {
+                    usage: None,
+                    delay_ms: 0,
+                },
+            ],
+        }],
+    };
+    let test = TestRuntime::start(scenario).await;
+    let mut rx = test.orchestrator.subscribe();
+    let project_id = test.store.load_projections().await.unwrap().projects[0].id;
+    let thread_id = test.create_thread(project_id, "fake").await;
+
+    test.orchestrator
+        .send_message(thread_id, "Long")
+        .await
+        .unwrap();
+    wait_for(&mut rx, |notification| {
+        notification.method == NotificationMethod::RunDelta
+            && notification
+                .params_as::<RunDelta>()
+                .is_ok_and(|payload| payload.delta == "début")
+    })
+    .await;
+    let detail = test
+        .store
+        .load_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let run_id = detail.summary.active_run.unwrap().id;
+
+    test.orchestrator.stop(thread_id).await.unwrap();
+    let notification = wait_for(&mut rx, |notification| {
+        notification.method == NotificationMethod::RunCompleted
+            && notification
+                .params_as::<RunCompleted>()
+                .is_ok_and(|payload| {
+                    payload.run.id == run_id && payload.run.status == RunStatus::Cancelled
+                })
+    })
+    .await;
+    assert!(
+        notification
+            .params_as::<RunCompleted>()
+            .unwrap()
+            .message
+            .is_none()
+    );
+
+    // Laisse le temps aux événements tardifs éventuels : rien ne doit compléter le run annulé.
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    let detail = test
+        .store
+        .load_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        detail
+            .runs
+            .iter()
+            .find(|run| run.id == run_id)
+            .unwrap()
+            .status,
+        RunStatus::Cancelled
+    );
+    assert_eq!(
+        detail.messages.len(),
+        1,
+        "aucun message assistant pour un run annulé"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while test.runtime.active_sessions() != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session non nettoyée après Stop"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Le scénario est épuisé : le tour suivant reçoit la réponse d'écho par défaut.
+    test.orchestrator
+        .send_message(thread_id, "Reprise")
+        .await
+        .unwrap();
+    let notification = wait_for(&mut rx, |notification| {
+        notification.method == NotificationMethod::RunCompleted
+            && notification
+                .params_as::<RunCompleted>()
+                .is_ok_and(|payload| payload.run.status == RunStatus::Completed)
+    })
+    .await;
+    let completed = notification.params_as::<RunCompleted>().unwrap();
+    assert_eq!(completed.message.unwrap().content, "Fake response: Reprise");
+    test.stop_all().await;
+}
+
+#[tokio::test]
+async fn unknown_or_unavailable_provider_fails_run_cleanly() {
+    let test = TestRuntime::start(FakeScenario::default()).await;
+    let mut rx = test.orchestrator.subscribe();
+    let project_id = test.store.load_projections().await.unwrap().projects[0].id;
+    let thread_id = test.create_thread(project_id, "provider-inexistant").await;
+
+    test.orchestrator
+        .send_message(thread_id, "Bonjour")
+        .await
+        .unwrap();
+    let notification = wait_for(&mut rx, |notification| {
+        notification.method == NotificationMethod::RunCompleted
+    })
+    .await;
+    let completed = notification.params_as::<RunCompleted>().unwrap();
+    assert_eq!(completed.run.status, RunStatus::Failed);
+    assert!(
+        completed
+            .run
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("provider inconnu"))
+    );
+    assert!(completed.message.is_none());
+    let detail = wait_detail(&test.store, thread_id, |detail| {
+        detail.summary.status == ThreadStatus::Idle && detail.runs[0].status == RunStatus::Failed
+    })
+    .await;
+    assert_eq!(detail.messages.len(), 1);
+    test.stop_all().await;
+}

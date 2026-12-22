@@ -1,0 +1,18 @@
+---
+source: crates/protocol/tests/protocol.rs
+expression: response
+---
+{
+  "jsonrpc": "2.0",
+  "id": 4,
+  "result": {
+    "projects": [
+      {
+        "createdAt": 1780000000000,
+        "id": "0190a5c0-0000-7000-8000-000000000001",
+        "name": "rucher",
+        "path": "/home/dev/src/rucher"
+      }
+    ]
+  }
+}

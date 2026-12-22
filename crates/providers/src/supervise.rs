@@ -1,0 +1,255 @@
+#![allow(unsafe_code)]
+//! Supervision des process providers : arrêt gracieux puis kill de l'arbre entier.
+//!
+//! Windows : Job Objects (`win_job.rs`). Unix : groupe de process dédié
+//! (`process_group(0)`) tué via `libc::kill(-pgid, SIGKILL)`. L'`unsafe` est
+//! strictement confiné à ces deux mécanismes de nettoyage (et au Drop).
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+use crate::error::ProviderError;
+
+#[cfg(windows)]
+use crate::win_job::JobObject;
+
+/// Nombre maximal de lignes stderr conservées dans l'anneau.
+pub const MAX_STDERR_LINES: usize = 200;
+/// Longueur maximale d'une ligne stderr conservée.
+pub const MAX_STDERR_LINE_CHARS: usize = 512;
+
+/// Buffer circulaire borné de stderr d'un process provider.
+#[derive(Debug, Clone, Default)]
+pub struct StderrBuffer {
+    lines: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl StderrBuffer {
+    fn push(&self, line: String) {
+        let mut lines = self.lines.lock().unwrap();
+        if lines.len() >= MAX_STDERR_LINES {
+            lines.pop_front();
+        }
+        lines.push_back(line);
+    }
+
+    /// Lignes conservées, dans l'ordre chronologique.
+    pub fn lines(&self) -> Vec<String> {
+        self.lines.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// Contenu texte joint par des sauts de ligne.
+    pub fn snapshot(&self) -> String {
+        self.lines().join("\n")
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines.lock().unwrap().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Pipes stdio utilisables par un transport JSON-RPC.
+pub struct ChildPipes {
+    pub stdin: ChildStdin,
+    pub stdout: ChildStdout,
+}
+
+/// Process provider supervisé ; stderr est capturé dans un anneau borné.
+pub struct SupervisedChild {
+    child: Child,
+    #[cfg(unix)]
+    pgid: Option<i32>,
+    #[cfg(windows)]
+    job: Option<JobObject>,
+    stderr: StderrBuffer,
+}
+
+impl SupervisedChild {
+    /// Spawn sans shell (`Command::new(program)`), `cwd` optionnel, stderr capturé.
+    pub async fn spawn(
+        program: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+    ) -> Result<(Self, ChildPipes), ProviderError> {
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        #[cfg(unix)]
+        {
+            command.process_group(0);
+        }
+
+        let mut child = command.spawn().map_err(|err| {
+            ProviderError::Unavailable(format!("cannot spawn '{program}': {err}"))
+        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| ProviderError::Unavailable("child stdin unavailable".to_owned()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| ProviderError::Unavailable("child stdout unavailable".to_owned()))?;
+        let stderr_pipe = child
+            .stderr
+            .take()
+            .ok_or_else(|| ProviderError::Unavailable("child stderr unavailable".to_owned()))?;
+
+        #[cfg(windows)]
+        let job = {
+            let job = JobObject::create().map_err(|err| {
+                ProviderError::Unavailable(format!("cannot create job object: {err}"))
+            })?;
+            job.assign(&child).map_err(|err| {
+                ProviderError::Unavailable(format!("cannot assign child to job object: {err}"))
+            })?;
+            Some(job)
+        };
+        #[cfg(unix)]
+        let pgid = child.id().map(|pid| pid as i32);
+
+        let stderr = StderrBuffer::default();
+        let buffer = stderr.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr_pipe);
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                match reader.read_until(b'\n', &mut raw).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let lossy = String::from_utf8_lossy(&raw);
+                        let line = lossy.trim_end_matches(['\r', '\n']);
+                        let mut text: String = line.chars().take(MAX_STDERR_LINE_CHARS).collect();
+                        if line.chars().count() > MAX_STDERR_LINE_CHARS {
+                            text.push('…');
+                        }
+                        buffer.push(text);
+                    }
+                }
+            }
+        });
+
+        Ok((
+            Self {
+                child,
+                #[cfg(unix)]
+                pgid,
+                #[cfg(windows)]
+                job,
+                stderr,
+            },
+            ChildPipes { stdin, stdout },
+        ))
+    }
+
+    pub fn stderr(&self) -> StderrBuffer {
+        self.stderr.clone()
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    /// Attend la sortie du process direct.
+    pub async fn wait(&mut self) -> Result<std::process::ExitStatus, ProviderError> {
+        self.child
+            .wait()
+            .await
+            .map_err(|err| ProviderError::Protocol(format!("wait failed: {err}")))
+    }
+
+    /// Arrêt : laisse `grace` au process pour sortir proprement, puis tue
+    /// l'arbre complet (Job Object ou groupe de process) et attend.
+    pub async fn shutdown(mut self, grace: Duration) -> Result<(), ProviderError> {
+        let mut exited = false;
+        if !grace.is_zero() {
+            match tokio::time::timeout(grace, self.child.wait()).await {
+                Ok(Ok(_)) => exited = true,
+                Ok(Err(err)) => {
+                    return Err(ProviderError::Protocol(format!("wait failed: {err}")));
+                }
+                Err(_) => {}
+            }
+        }
+        if !exited {
+            let _ = self.child.start_kill();
+        }
+        self.terminate_tree();
+        let _ = self.child.wait().await;
+        Ok(())
+    }
+
+    fn terminate_tree(&self) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            // SAFETY: `pgid` est le groupe créé pour cet enfant ; ESRCH est ignoré.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+impl Drop for SupervisedChild {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            // SAFETY: tue uniquement le groupe de process créé pour cet enfant.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+    }
+}
+
+/// Vrai si `program` est résolvable (chemin direct ou via `PATH`).
+pub(crate) fn command_exists(program: &str) -> bool {
+    let path = Path::new(program);
+    if program.contains('/') || program.contains('\\') {
+        return path.is_file();
+    }
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| {
+        if dir.join(program).is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            ["exe", "cmd", "bat", "com"]
+                .iter()
+                .any(|ext| dir.join(format!("{program}.{ext}")).is_file())
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}

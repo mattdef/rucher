@@ -1,0 +1,26 @@
+[package]
+name = "rucher-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+crossterm = { workspace = true, features = ["event-stream"] }
+futures-util.workspace = true
+ratatui.workspace = true
+rucher-client.workspace = true
+rucher-protocol.workspace = true
+portable-pty.workspace = true
+pulldown-cmark.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+syntect.workspace = true
+tokio.workspace = true
+vt100.workspace = true
+
+[dev-dependencies]
+insta.workspace = true

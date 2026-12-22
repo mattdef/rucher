@@ -1,0 +1,975 @@
+use std::path::{Path, PathBuf};
+
+use rucher_core::{
+    Command, CommandContext, Effect, Event, ThreadConfig, ThreadState, decide, effects_for,
+};
+use rucher_protocol::{
+    ActivityKind, Message, MessageId, MessageRole, PermissionDecision, Project, ProjectId, Run,
+    RunId, RuntimeMode, ThreadId, WorktreeInfo,
+};
+use rusqlite::Connection;
+use tempfile::TempDir;
+
+use super::*;
+
+const T0: i64 = 1_000_000;
+
+fn db_path(dir: &TempDir) -> PathBuf {
+    dir.path().join("rucher.db")
+}
+
+fn new_project(path: &str) -> Project {
+    Project {
+        id: ProjectId::new(),
+        name: "demo".to_owned(),
+        path: path.to_owned(),
+        created_at: T0,
+    }
+}
+
+fn config(project_id: ProjectId) -> ThreadConfig {
+    ThreadConfig {
+        project_id,
+        title: "Thread de test".to_owned(),
+        provider_id: "fake".to_owned(),
+        model_id: "fake-fast".to_owned(),
+        runtime_mode: RuntimeMode::Auto,
+        worktree: Some(WorktreeInfo {
+            path: "/worktrees/demo".to_owned(),
+            branch: "rucher/demo".to_owned(),
+        }),
+        conversation_rollback: true,
+    }
+}
+
+fn raw_connection(path: &Path) -> Connection {
+    Connection::open(path).unwrap()
+}
+
+fn raw_scalar_i64(path: &Path, sql: &str) -> i64 {
+    raw_connection(path)
+        .query_row(sql, [], |row| row.get(0))
+        .unwrap()
+}
+
+/// Pilote un thread via les décisions pures de `rucher-core` et commit dans le store.
+struct Harness {
+    store: Store,
+    state: ThreadState,
+    thread_id: ThreadId,
+    now: i64,
+}
+
+impl Harness {
+    async fn create(store: Store, project_id: ProjectId) -> Self {
+        let mut state = ThreadState::new();
+        let ctx = CommandContext::new(T0);
+        let events = decide(
+            &state,
+            Command::CreateThread {
+                config: config(project_id),
+            },
+            &ctx,
+        )
+        .unwrap();
+        let thread_id = match &events[0] {
+            Event::ThreadCreated { thread_id, .. } => *thread_id,
+            other => panic!("unexpected event: {other:?}"),
+        };
+        store
+            .commit(
+                CommitBatch::new(thread_id, T0)
+                    .with_events(events.clone())
+                    .with_effects(effects_for(&events)),
+            )
+            .await
+            .unwrap();
+        state.apply_all(&events);
+        Self {
+            store,
+            state,
+            thread_id,
+            now: T0,
+        }
+    }
+
+    async fn run(&mut self, command: Command) -> Vec<Event> {
+        self.now += 100;
+        let ctx = CommandContext::new(self.now);
+        let events = decide(&self.state, command, &ctx).unwrap();
+        let effects = effects_for(&events);
+        self.store
+            .commit(
+                CommitBatch::new(self.thread_id, self.now)
+                    .with_events(events.clone())
+                    .with_effects(effects),
+            )
+            .await
+            .unwrap();
+        self.state.apply_all(&events);
+        self.state.check_invariants().unwrap();
+        events
+    }
+}
+
+fn run_id_of(events: &[Event]) -> RunId {
+    events
+        .iter()
+        .find_map(|event| match event {
+            Event::TurnQueued { run } => Some(run.id),
+            _ => None,
+        })
+        .expect("TurnQueued event")
+}
+
+#[tokio::test]
+async fn migration_from_empty_database_sets_pragmas_and_schema() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    let store = Store::open(&path).unwrap();
+    drop(store);
+
+    let conn = raw_connection(&path);
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, schema::LATEST_SCHEMA_VERSION);
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode.to_ascii_lowercase(), "wal");
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+
+    let mut stmt = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .unwrap();
+    let tables: Vec<String> = stmt
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for expected in [
+        "activity",
+        "checkpoints",
+        "events",
+        "messages",
+        "meta",
+        "outbox",
+        "permissions",
+        "projects",
+        "runs",
+        "threads",
+    ] {
+        assert!(
+            tables.iter().any(|name| name == expected),
+            "missing table {expected}"
+        );
+    }
+
+    // Une base plus récente que le binaire est refusée.
+    let future = dir.path().join("future.db");
+    let raw = raw_connection(&future);
+    raw.execute_batch("PRAGMA user_version = 99;").unwrap();
+    drop(raw);
+    assert!(matches!(
+        Store::open(&future),
+        Err(StoreError::UnsupportedSchema(99))
+    ));
+}
+
+#[tokio::test]
+async fn commit_persists_events_projections_and_reloads_identically() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    let store = Store::open(&path).unwrap();
+    let project = new_project("/repos/demo");
+    store.insert_project(project.clone()).await.unwrap();
+
+    let mut harness = Harness::create(store.clone(), project.id).await;
+    let run1 = run_id_of(
+        &harness
+            .run(Command::SendMessage {
+                content: "Bonjour".to_owned(),
+            })
+            .await,
+    );
+    harness.run(Command::RunStarted { run_id: run1 }).await;
+    harness
+        .run(Command::ProviderPermissionRequested {
+            run_id: run1,
+            tool: "shell".to_owned(),
+            detail: "cargo test".to_owned(),
+            risk: Some("low".to_owned()),
+        })
+        .await;
+    let permission_id = harness.state.pending_permissions[0].id;
+    harness
+        .run(Command::RespondPermission {
+            permission_id,
+            decision: PermissionDecision::AllowOnce,
+        })
+        .await;
+    harness
+        .run(Command::ProviderTurnCompleted {
+            run_id: run1,
+            content: "Réponse au premier".to_owned(),
+            usage: Some(rucher_protocol::Usage {
+                input_tokens: 120,
+                output_tokens: 48,
+            }),
+        })
+        .await;
+    harness
+        .run(Command::CheckpointCaptured {
+            run_id: run1,
+            commit: "4f2c1d9a".to_owned(),
+            git_ref: "refs/rucher/checkpoints/demo/run1".to_owned(),
+        })
+        .await;
+
+    let run2 = run_id_of(
+        &harness
+            .run(Command::SendMessage {
+                content: "Deuxième".to_owned(),
+            })
+            .await,
+    );
+    let _run3 = run_id_of(
+        &harness
+            .run(Command::SendMessage {
+                content: "Troisième".to_owned(),
+            })
+            .await,
+    );
+    harness.run(Command::RunStarted { run_id: run2 }).await;
+    harness
+        .run(Command::ProviderPermissionRequested {
+            run_id: run2,
+            tool: "shell".to_owned(),
+            detail: "git status".to_owned(),
+            risk: None,
+        })
+        .await;
+
+    let before_projections = harness.store.load_projections().await.unwrap();
+    let before_states = harness.store.load_thread_states().await.unwrap();
+    assert_eq!(before_states.len(), 1);
+    assert_eq!(before_states[0], harness.state);
+
+    // Vérifie la forme des projections avant redémarrage.
+    assert_eq!(before_projections.projects, vec![project.clone()]);
+    assert_eq!(before_projections.threads.len(), 1);
+    let detail = &before_projections.threads[0];
+    assert_eq!(detail.summary.id, harness.thread_id);
+    assert_eq!(
+        detail.summary.status,
+        rucher_protocol::ThreadStatus::WaitingPermission
+    );
+    assert_eq!(detail.summary.active_run.as_ref().unwrap().id, run2);
+    assert_eq!(detail.runs.len(), 3);
+    assert_eq!(detail.pending_permissions.len(), 1);
+    assert_eq!(detail.checkpoints.len(), 1);
+    assert_eq!(detail.checkpoints[0].commit, "4f2c1d9a");
+    let roles: Vec<_> = detail.messages.iter().map(|m| m.role).collect();
+    assert_eq!(
+        roles,
+        vec![
+            MessageRole::User,
+            MessageRole::Assistant,
+            MessageRole::User,
+            MessageRole::User,
+        ]
+    );
+    assert_eq!(detail.messages[1].content, "Réponse au premier");
+    assert_eq!(detail.messages[1].usage.unwrap().output_tokens, 48);
+    // L'ordre conversationnel place la réponse du run 1 avant les messages des runs suivants.
+    assert_eq!(detail.messages[0].run_id, Some(run1));
+    assert_eq!(detail.messages[1].run_id, Some(run1));
+
+    let thread_id = harness.thread_id;
+    drop(harness);
+    drop(store);
+
+    // Redémarrage sur la même base.
+    let reopened = Store::open(&path).unwrap();
+    let after_projections = reopened.load_projections().await.unwrap();
+    let after_states = reopened.load_thread_states().await.unwrap();
+    assert_eq!(before_projections, after_projections);
+    assert_eq!(before_states, after_states);
+    let detail = reopened
+        .load_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .expect("thread detail");
+    assert_eq!(detail.summary.title, "Thread de test");
+    assert_eq!(
+        detail.summary.worktree.as_ref().unwrap().branch,
+        "rucher/demo"
+    );
+    drop(reopened);
+
+    // Le log d'événements est contigu et versionné (kind + payload JSON).
+    let conn = raw_connection(&path);
+    let mut stmt = conn
+        .prepare("SELECT seq, kind, payload FROM events WHERE thread_id = ?1 ORDER BY seq")
+        .unwrap();
+    let rows: Vec<(i64, String, String)> = stmt
+        .query_map([thread_id.to_string()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(!rows.is_empty());
+    for (index, (seq, kind, payload)) in rows.iter().enumerate() {
+        assert_eq!(*seq, index as i64 + 1);
+        let value: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(value["type"], kind.as_str());
+    }
+}
+
+#[tokio::test]
+async fn failed_commit_is_atomic_and_leaves_no_partial_write() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    let store = Store::open(&path).unwrap();
+    let project = new_project("/repos/atomic");
+    store.insert_project(project.clone()).await.unwrap();
+    let mut harness = Harness::create(store.clone(), project.id).await;
+    let before = store.load_projections().await.unwrap();
+
+    // Construit un lot valide (send + effet StartRun) sans le committer.
+    harness.now += 100;
+    let ctx = CommandContext::new(harness.now);
+    let events = decide(
+        &harness.state,
+        Command::SendMessage {
+            content: "Ne doit pas être persisté".to_owned(),
+        },
+        &ctx,
+    )
+    .unwrap();
+    let effects = effects_for(&events);
+    let batch = CommitBatch::new(harness.thread_id, harness.now)
+        .with_events(events)
+        .with_effects(effects);
+
+    store.fail_next_commit();
+    let err = store.commit(batch.clone()).await.unwrap_err();
+    assert!(matches!(err, StoreError::InjectedFailure));
+
+    assert_eq!(store.load_projections().await.unwrap(), before);
+    assert_eq!(store.load_thread_states().await.unwrap()[0], harness.state);
+    assert_eq!(
+        raw_scalar_i64(&path, "SELECT COUNT(*) FROM events"),
+        1,
+        "seul ThreadCreated doit rester"
+    );
+    assert_eq!(raw_scalar_i64(&path, "SELECT COUNT(*) FROM outbox"), 0);
+
+    // Le drapeau d'injection a été consommé : le même lot passe désormais.
+    store.commit(batch).await.unwrap();
+    let after = store.load_projections().await.unwrap();
+    assert_eq!(after.threads[0].messages.len(), 1);
+    assert_eq!(
+        after.threads[0].messages[0].content,
+        "Ne doit pas être persisté"
+    );
+    assert_eq!(raw_scalar_i64(&path, "SELECT COUNT(*) FROM outbox"), 1);
+}
+
+#[tokio::test]
+async fn mid_transaction_error_rolls_back_events_projections_and_effects() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    let store = Store::open(&path).unwrap();
+    let project = new_project("/repos/rollback");
+    store.insert_project(project.clone()).await.unwrap();
+    let harness = Harness::create(store.clone(), project.id).await;
+    let before = store.load_projections().await.unwrap();
+
+    // Thread inconnu : l'insertion de l'événement réussit, puis la projection
+    // MessageAdded échoue sur la clé étrangère thread_id → tout est annulé.
+    let unknown_thread = ThreadId::new();
+    let ghost_run = RunId::new();
+    let message = Message {
+        id: MessageId::new(),
+        thread_id: unknown_thread,
+        run_id: None,
+        role: MessageRole::User,
+        content: "orphelin".to_owned(),
+        usage: None,
+        created_at: T0 + 500,
+    };
+    let batch = CommitBatch::new(unknown_thread, T0 + 500)
+        .with_events(vec![Event::MessageAdded { message }])
+        .with_effects(vec![Effect::StartRun {
+            thread_id: harness.thread_id,
+            run_id: ghost_run,
+        }]);
+    assert!(matches!(
+        store.commit(batch).await,
+        Err(StoreError::Sqlite(_))
+    ));
+
+    assert_eq!(store.load_projections().await.unwrap(), before);
+    assert_eq!(
+        raw_scalar_i64(
+            &path,
+            &format!(
+                "SELECT COUNT(*) FROM events WHERE thread_id = '{}'",
+                unknown_thread
+            )
+        ),
+        0
+    );
+    assert_eq!(raw_scalar_i64(&path, "SELECT COUNT(*) FROM outbox"), 0);
+}
+
+#[tokio::test]
+async fn projects_are_unique_by_path() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(db_path(&dir)).unwrap();
+    let project = new_project("/repos/unique");
+    store.insert_project(project.clone()).await.unwrap();
+    assert_eq!(
+        store
+            .find_project_by_path("/repos/unique".to_owned())
+            .await
+            .unwrap(),
+        Some(project.clone())
+    );
+    assert_eq!(
+        store
+            .find_project_by_path("/repos/other".to_owned())
+            .await
+            .unwrap(),
+        None
+    );
+    let duplicate = new_project("/repos/unique");
+    assert!(matches!(
+        store.insert_project(duplicate).await,
+        Err(StoreError::ProjectAlreadyExists(path)) if path == "/repos/unique"
+    ));
+}
+
+async fn setup_thread(store: &Store) -> ThreadId {
+    let project = new_project("/repos/outbox");
+    store.insert_project(project.clone()).await.unwrap();
+    let harness = Harness::create(store.clone(), project.id).await;
+    harness.thread_id
+}
+
+#[tokio::test]
+async fn outbox_claim_ack_and_lane_isolation() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    let store = Store::open(&path).unwrap();
+    let thread_id = setup_thread(&store).await;
+    let run_a = RunId::new();
+    let run_b = RunId::new();
+
+    let effects = vec![
+        Effect::StartRun {
+            thread_id,
+            run_id: run_a,
+        },
+        Effect::CaptureCheckpoint {
+            thread_id,
+            run_id: run_a,
+        },
+        Effect::CancelRun {
+            thread_id,
+            run_id: run_a,
+        },
+        Effect::Rollback {
+            thread_id,
+            checkpoint_id: rucher_protocol::CheckpointId::new(),
+            run_id: run_b,
+        },
+        Effect::StartRun {
+            thread_id,
+            run_id: run_b,
+        },
+    ];
+    let batch = CommitBatch::new(thread_id, T0 + 100).with_effects(effects.clone());
+    store.commit(batch).await.unwrap();
+
+    // Aucun effet disponible avant son available_at.
+    assert_eq!(
+        store
+            .claim_outbox(Lane::Provider, T0 + 99, 5_000)
+            .await
+            .unwrap(),
+        None
+    );
+
+    let first = store
+        .claim_outbox(Lane::Provider, T0 + 200, 5_000)
+        .await
+        .unwrap()
+        .expect("premier effet provider");
+    assert_eq!(first.effect, effects[0]);
+    assert_eq!(first.lane, Lane::Provider);
+    assert_eq!(first.attempts, 1);
+    assert_eq!(first.available_at, T0 + 100);
+    assert_eq!(first.lease_until, T0 + 5_200);
+    assert_eq!(first.created_at, T0 + 100);
+
+    let vcs = store
+        .claim_outbox(Lane::Vcs, T0 + 200, 5_000)
+        .await
+        .unwrap()
+        .expect("premier effet vcs");
+    assert_eq!(vcs.effect, effects[1]);
+    assert_eq!(vcs.lane, Lane::Vcs);
+
+    // Deuxième effet provider (CancelRun) avant le StartRun suivant (ordre par id).
+    let second = store
+        .claim_outbox(Lane::Provider, T0 + 200, 5_000)
+        .await
+        .unwrap()
+        .expect("deuxième effet provider");
+    assert_eq!(second.effect, effects[2]);
+
+    // Acquittement puis nouvel acquittement refusé.
+    store.ack_outbox(first.id).await.unwrap();
+    assert!(matches!(
+        store.ack_outbox(first.id).await,
+        Err(StoreError::OutboxItemNotLeased(id)) if id == first.id
+    ));
+    assert!(matches!(
+        store.ack_outbox(9_999).await,
+        Err(StoreError::OutboxItemNotLeased(9_999))
+    ));
+    assert!(matches!(
+        store
+            .retry_outbox(second.id, T0 + 300, "boom".to_owned())
+            .await,
+        Ok(RetryOutcome::Requeued { .. })
+    ));
+    // Un effet remis en attente n'est plus loué.
+    assert!(matches!(
+        store.ack_outbox(second.id).await,
+        Err(StoreError::OutboxItemNotLeased(_))
+    ));
+    assert!(matches!(
+        store.retry_outbox(9_999, T0 + 300, "boom".to_owned()).await,
+        Err(StoreError::OutboxItemNotFound(9_999))
+    ));
+
+    // Les autres effets sont toujours réclamables dans l'ordre de leur voie.
+    let next_vcs = store
+        .claim_outbox(Lane::Vcs, T0 + 200, 5_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next_vcs.effect, effects[3]);
+    // À T0+1299, seul le StartRun suivant (disponible depuis T0+100) est réclamable ;
+    // l'effet en échec n'est pas encore sorti de son backoff.
+    let last_provider = store
+        .claim_outbox(Lane::Provider, T0 + 1_299, 5_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(last_provider.effect, effects[4]);
+    assert_eq!(last_provider.attempts, 1);
+    store.ack_outbox(last_provider.id).await.unwrap();
+
+    // À T0+1300, le backoff de 1 s est écoulé : CancelRun redevient réclamable.
+    let retried = store
+        .claim_outbox(Lane::Provider, T0 + 1_300, 5_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retried.id, second.id);
+    assert_eq!(retried.attempts, 2);
+    assert_eq!(retried.effect, effects[2]);
+    store.ack_outbox(retried.id).await.unwrap();
+    assert!(
+        store
+            .claim_outbox(Lane::Provider, T0 + 1_301, 5_000)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn outbox_retry_backoff_lease_expiry_and_dead_state() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(db_path(&dir)).unwrap();
+    let thread_id = setup_thread(&store).await;
+    let run_id = RunId::new();
+    store
+        .commit(
+            CommitBatch::new(thread_id, 10_000)
+                .with_effects(vec![Effect::CaptureCheckpoint { thread_id, run_id }]),
+        )
+        .await
+        .unwrap();
+
+    // Échec 1 → backoff 1 s.
+    let item = store
+        .claim_outbox(Lane::Vcs, 10_000, 100)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.attempts, 1);
+    assert_eq!(item.lease_until, 10_100);
+    let outcome = store
+        .retry_outbox(item.id, 10_000, "échec 1".to_owned())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        RetryOutcome::Requeued {
+            available_at: 11_000,
+            attempts: 1
+        }
+    );
+    assert!(
+        store
+            .claim_outbox(Lane::Vcs, 10_999, 100)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Échec 2 → backoff 2 s.
+    let item = store
+        .claim_outbox(Lane::Vcs, 11_000, 100)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.attempts, 2);
+    assert_eq!(
+        store
+            .retry_outbox(item.id, 11_000, "échec 2".to_owned())
+            .await
+            .unwrap(),
+        RetryOutcome::Requeued {
+            available_at: 13_000,
+            attempts: 2
+        }
+    );
+
+    // Bail expiré (sans retry explicite) : l'effet est repris avec un essai de plus.
+    let item = store
+        .claim_outbox(Lane::Vcs, 13_000, 100)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.attempts, 3);
+    assert_eq!(item.lease_until, 13_100);
+    // Tant que le bail court, rien n'est repris.
+    assert!(
+        store
+            .claim_outbox(Lane::Vcs, 13_050, 100)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Bail expiré : le claim suivant récupère l'effet avec un essai supplémentaire.
+    let reclaimed = store
+        .claim_outbox(Lane::Vcs, 13_150, 100)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reclaimed.id, item.id);
+    assert_eq!(reclaimed.attempts, 4);
+    assert_eq!(reclaimed.lease_until, 13_250);
+
+    // 4e essai → backoff 8 s.
+    assert_eq!(
+        store
+            .retry_outbox(reclaimed.id, 13_150, "échec 3".to_owned())
+            .await
+            .unwrap(),
+        RetryOutcome::Requeued {
+            available_at: 21_150,
+            attempts: 4
+        }
+    );
+    let fifth = store
+        .claim_outbox(Lane::Vcs, 21_150, 100)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fifth.attempts, MAX_OUTBOX_ATTEMPTS);
+    // Dernier échec → mort, jamais rejoué.
+    assert_eq!(
+        store
+            .retry_outbox(fifth.id, 21_150, "échec final".to_owned())
+            .await
+            .unwrap(),
+        RetryOutcome::Dead {
+            attempts: MAX_OUTBOX_ATTEMPTS
+        }
+    );
+    assert!(
+        store
+            .claim_outbox(Lane::Vcs, 1_000_000, 100)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn leased_effects_are_discarded_on_restart_and_never_replayed() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    let first_store = Store::open(&path).unwrap();
+    let thread_id = setup_thread(&first_store).await;
+    let run_a = RunId::new();
+    let run_b = RunId::new();
+    first_store
+        .commit(CommitBatch::new(thread_id, 5_000).with_effects(vec![
+            Effect::StartRun {
+                thread_id,
+                run_id: run_a,
+            },
+            Effect::StartRun {
+                thread_id,
+                run_id: run_b,
+            },
+        ]))
+        .await
+        .unwrap();
+
+    // Simule un worker mort en pleine exécution : l'effet reste loué.
+    let leased = first_store
+        .claim_outbox(Lane::Provider, 5_000, 60_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(leased.attempts, 1);
+    drop(first_store);
+
+    let second_store = Store::open(&path).unwrap();
+    // Le bail de run_a n'est pas expiré : il est ignoré, mais l'effet en attente
+    // (run_b, jamais loué) survit au redémarrage et reste réclamable.
+    let remaining = second_store
+        .claim_outbox(Lane::Provider, 5_100, 60_000)
+        .await
+        .expect("claim après redémarrage")
+        .expect("l'effet en attente doit survivre");
+    assert_eq!(
+        remaining.effect,
+        Effect::StartRun {
+            thread_id,
+            run_id: run_b
+        }
+    );
+    second_store.ack_outbox(remaining.id).await.unwrap();
+    assert!(
+        second_store
+            .claim_outbox(Lane::Provider, 5_200, 60_000)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Seul l'effet loué par le worker mort est purgé.
+    let discarded = second_store.discard_leased_outbox().await.unwrap();
+    assert_eq!(discarded, 1);
+    assert!(
+        second_store
+            .claim_outbox(Lane::Provider, 200_000, 60_000)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(second_store);
+
+    let conn = raw_connection(&path);
+    let (state, last_error): (String, Option<String>) = conn
+        .query_row(
+            "SELECT state, last_error FROM outbox WHERE id = ?1",
+            [leased.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state, "dead");
+    assert_eq!(last_error.as_deref(), Some("discarded after restart"));
+}
+
+#[tokio::test]
+async fn event_log_retention_is_bounded_per_thread() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    let store = Store::open_with_options(&path, StoreOptions { event_retention: 5 }).unwrap();
+    let project = new_project("/repos/retention");
+    store.insert_project(project.clone()).await.unwrap();
+    let harness = Harness::create(store.clone(), project.id).await;
+    let thread_id = harness.thread_id;
+    drop(harness);
+
+    // 12 événements MessageAdded ⟹ 13 événements au total avec ThreadCreated.
+    for index in 0..12i64 {
+        let message = Message {
+            id: MessageId::new(),
+            thread_id,
+            run_id: None,
+            role: MessageRole::User,
+            content: format!("message {index}"),
+            usage: None,
+            created_at: T0 + 1_000 + index,
+        };
+        store
+            .commit(
+                CommitBatch::new(thread_id, T0 + 1_000 + index)
+                    .with_events(vec![Event::MessageAdded { message }]),
+            )
+            .await
+            .unwrap();
+    }
+    drop(store);
+
+    let conn = raw_connection(&path);
+    let mut stmt = conn
+        .prepare("SELECT seq, kind FROM events WHERE thread_id = ?1 ORDER BY seq")
+        .unwrap();
+    let events: Vec<(i64, String)> = stmt
+        .query_map([thread_id.to_string()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        events.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+        vec![9, 10, 11, 12, 13]
+    );
+    assert!(events.iter().all(|(_, kind)| kind == "messageAdded"));
+
+    // Les projections ne sont pas tronquées par la rétention du log.
+    let reopened = Store::open(&path).unwrap();
+    let detail = reopened
+        .load_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.messages.len(), 12);
+    assert_eq!(detail.messages[0].content, "message 0");
+    assert_eq!(detail.messages[11].content, "message 11");
+    assert_eq!(DEFAULT_EVENT_RETENTION, 500);
+}
+
+#[tokio::test]
+async fn activity_entries_are_appended_and_filtered() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(db_path(&dir)).unwrap();
+    let thread_a = ThreadId::new();
+    let thread_b = ThreadId::new();
+    let run_id = RunId::new();
+
+    let first = store
+        .append_activity(NewActivity {
+            thread_id: Some(thread_a),
+            run_id: Some(run_id),
+            kind: ActivityKind::Info,
+            message: "démarrage".to_owned(),
+            created_at: T0,
+        })
+        .await
+        .unwrap();
+    let second = store
+        .append_activity(NewActivity {
+            thread_id: Some(thread_a),
+            run_id: None,
+            kind: ActivityKind::ProviderStderr,
+            message: "warning: unused".to_owned(),
+            created_at: T0 + 1,
+        })
+        .await
+        .unwrap();
+    let third = store
+        .append_activity(NewActivity {
+            thread_id: Some(thread_b),
+            run_id: None,
+            kind: ActivityKind::Checkpoint,
+            message: "checkpoint capturé".to_owned(),
+            created_at: T0 + 2,
+        })
+        .await
+        .unwrap();
+    assert!(first.id > 0 && second.id > first.id && third.id > second.id);
+    assert_eq!(first.run_id, Some(run_id));
+
+    let all_a = store.list_activity(Some(thread_a), None).await.unwrap();
+    assert_eq!(all_a, vec![first.clone(), second.clone()]);
+    let latest_a = store.list_activity(Some(thread_a), Some(1)).await.unwrap();
+    assert_eq!(latest_a, vec![second.clone()]);
+    let all = store.list_activity(None, None).await.unwrap();
+    assert_eq!(all, vec![first, second, third]);
+    let latest_two = store.list_activity(None, Some(2)).await.unwrap();
+    assert_eq!(latest_two.len(), 2);
+    assert_eq!(latest_two[1].kind, ActivityKind::Checkpoint);
+}
+
+#[tokio::test]
+async fn archived_threads_are_kept_out_of_projections_but_reload_as_archived() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(db_path(&dir)).unwrap();
+    let project = new_project("/repos/archive");
+    store.insert_project(project.clone()).await.unwrap();
+    let mut harness = Harness::create(store.clone(), project.id).await;
+    let thread_id = harness.thread_id;
+
+    harness.run(Command::ArchiveThread).await;
+
+    let projections = store.load_projections().await.unwrap();
+    assert!(projections.threads.is_empty());
+    assert_eq!(projections.projects, vec![project]);
+    let states = store.load_thread_states().await.unwrap();
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0].lifecycle, rucher_core::ThreadLifecycle::Archived);
+    assert_eq!(states[0], harness.state);
+    let detail = store
+        .load_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .expect("thread archivé toujours lisible");
+    assert_eq!(detail.summary.status, rucher_protocol::ThreadStatus::Idle);
+}
+
+#[tokio::test]
+async fn raw_effect_helpers_remain_consistent() {
+    // Vérifie que le raccourci `commit_effects` délègue bien à `rucher-core`.
+    let thread_id = ThreadId::new();
+    let run_id = RunId::new();
+    let events = vec![
+        Event::TurnQueued {
+            run: Run {
+                id: run_id,
+                thread_id,
+                status: rucher_protocol::RunStatus::Queued,
+                error: None,
+                usage: None,
+                created_at: T0,
+                started_at: None,
+                finished_at: None,
+            },
+        },
+        Event::RunPromoted {
+            thread_id,
+            run_id,
+            at: T0,
+        },
+    ];
+    assert_eq!(
+        commit_effects(&events),
+        vec![Effect::StartRun { thread_id, run_id }]
+    );
+    assert_eq!(
+        lane_for_effect(&Effect::StartRun { thread_id, run_id }),
+        Lane::Provider
+    );
+    assert_eq!(Lane::Provider.to_string(), "provider");
+    assert_eq!(Lane::Vcs.to_string(), "vcs");
+}

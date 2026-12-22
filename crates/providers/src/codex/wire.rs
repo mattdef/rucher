@@ -1,0 +1,388 @@
+//! Noms de méthodes/champs Codex app-server et mapping vers `ProviderEvent`.
+//!
+//! Le schéma upstream évolue : tout est confiné ici, les notifications inconnues
+//! sont ignorées et les formats courants (`thread.id`/`threadId`) tolérés.
+
+use rucher_protocol::{PermissionDecision, RuntimeMode, Usage};
+use serde_json::{Value, json};
+
+use crate::traits::ProviderEvent;
+
+pub const INITIALIZE: &str = "initialize";
+pub const INITIALIZED: &str = "initialized";
+pub const THREAD_START: &str = "thread/start";
+pub const THREAD_RESUME: &str = "thread/resume";
+pub const TURN_START: &str = "turn/start";
+pub const TURN_INTERRUPT: &str = "turn/interrupt";
+pub const TURN_STARTED: &str = "turn/started";
+pub const TURN_COMPLETED: &str = "turn/completed";
+pub const ITEM_STARTED: &str = "item/started";
+pub const ITEM_COMPLETED: &str = "item/completed";
+pub const AGENT_MESSAGE_DELTA: &str = "item/agentMessage/delta";
+pub const REASONING_DELTA: &str = "item/reasoning/summaryTextDelta";
+pub const REASONING_TEXT_DELTA: &str = "item/reasoning/textDelta";
+pub const ERROR_NOTIFICATION: &str = "error";
+
+pub fn initialize_params() -> Value {
+    json!({
+        "clientInfo": {
+            "name": "rucher",
+            "title": "Rucher",
+            "version": env!("CARGO_PKG_VERSION")
+        }
+    })
+}
+
+/// (approvalPolicy, sandbox) dérivés du mode Rucher.
+pub fn sandbox_policy(mode: RuntimeMode) -> (&'static str, &'static str) {
+    match mode {
+        RuntimeMode::ReadOnly => ("never", "read-only"),
+        RuntimeMode::Auto => ("on-request", "workspace-write"),
+        RuntimeMode::FullAccess => ("never", "danger-full-access"),
+    }
+}
+
+pub fn thread_start_params(cwd: &str, model: &str, mode: RuntimeMode) -> Value {
+    let (approval_policy, sandbox) = sandbox_policy(mode);
+    json!({
+        "cwd": cwd,
+        "model": model,
+        "approvalPolicy": approval_policy,
+        "sandbox": sandbox
+    })
+}
+
+pub fn thread_resume_params(thread_id: &str, cwd: &str, model: &str, mode: RuntimeMode) -> Value {
+    let mut params = thread_start_params(cwd, model, mode);
+    params["threadId"] = json!(thread_id);
+    params
+}
+
+pub fn turn_start_params(thread_id: &str, prompt: &str) -> Value {
+    json!({
+        "threadId": thread_id,
+        "input": [{ "type": "text", "text": prompt }]
+    })
+}
+
+pub fn turn_interrupt_params(thread_id: &str, turn_id: Option<&str>) -> Value {
+    match turn_id {
+        Some(turn_id) => json!({ "threadId": thread_id, "turnId": turn_id }),
+        None => json!({ "threadId": thread_id }),
+    }
+}
+
+pub fn extract_thread_id(result: &Value) -> Option<String> {
+    result
+        .pointer("/thread/id")
+        .and_then(Value::as_str)
+        .or_else(|| result.get("threadId").and_then(Value::as_str))
+        .or_else(|| result.get("id").and_then(Value::as_str))
+        .map(str::to_owned)
+}
+
+pub fn extract_turn_id(result: &Value) -> Option<String> {
+    result
+        .pointer("/turn/id")
+        .and_then(Value::as_str)
+        .or_else(|| result.get("turnId").and_then(Value::as_str))
+        .map(str::to_owned)
+}
+
+/// Réponse aux demandes d'approbation Codex app-server (mapping documenté).
+///
+/// `AllowOnce → accept`, `AllowSession → acceptForSession`, `Deny → decline`.
+pub fn approval_response(decision: PermissionDecision) -> Value {
+    let decision = match decision {
+        PermissionDecision::AllowOnce => "accept",
+        PermissionDecision::AllowSession => "acceptForSession",
+        PermissionDecision::Deny => "decline",
+    };
+    json!({ "decision": decision })
+}
+
+/// Vrai si la méthode est une requête d'approbation serveur→client.
+pub fn is_approval_request(method: &str) -> bool {
+    method.ends_with("/requestApproval")
+        || method == "execCommandApproval"
+        || method == "applyPatchApproval"
+}
+
+/// (outil, détail lisible) pour une requête d'approbation Codex.
+pub fn approval_tool_and_detail(method: &str, params: &Value) -> (String, String) {
+    let tool = if method.contains("commandExecution") || method.contains("execCommand") {
+        "command"
+    } else if method.contains("fileChange") || method.contains("applyPatch") {
+        "fileChange"
+    } else {
+        "approval"
+    };
+    let command = params.get("command").and_then(|value| match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(parts) => Some(
+            parts
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => None,
+    });
+    let detail = command
+        .or_else(|| {
+            params
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            params
+                .get("itemId")
+                .and_then(Value::as_str)
+                .map(|id| format!("élément {id}"))
+        })
+        .unwrap_or_else(|| "approbation demandée".to_owned());
+    (tool.to_owned(), detail)
+}
+
+/// Table de correspondance Codex → `ProviderEvent` :
+/// - `turn/started` → `TurnStarted`
+/// - `item/agentMessage/delta` → `TextDelta(delta)`
+/// - `item/reasoning/summaryTextDelta` | `item/reasoning/textDelta` → `ThinkingDelta(delta)`
+/// - `item/started` (commandExecution, fileChange, mcpToolCall, webSearch…) → `ToolCallStarted`
+/// - `item/completed` → `ToolCallFinished` (ok = status != "failed")
+/// - `turn/completed` → `TurnCompleted { usage }` | `TurnFailed`
+/// - requêtes `*/requestApproval` → `PermissionRequested` (traitées dans la session)
+pub fn map_notification(method: &str, params: &Value) -> Vec<ProviderEvent> {
+    match method {
+        TURN_STARTED => vec![ProviderEvent::TurnStarted],
+        AGENT_MESSAGE_DELTA => params
+            .get("delta")
+            .and_then(Value::as_str)
+            .map(|delta| vec![ProviderEvent::TextDelta(delta.to_owned())])
+            .unwrap_or_default(),
+        REASONING_DELTA | REASONING_TEXT_DELTA => params
+            .get("delta")
+            .and_then(Value::as_str)
+            .map(|delta| vec![ProviderEvent::ThinkingDelta(delta.to_owned())])
+            .unwrap_or_default(),
+        ITEM_STARTED => item_event(params, false),
+        ITEM_COMPLETED => item_event(params, true),
+        TURN_COMPLETED => {
+            let status = params
+                .pointer("/turn/status")
+                .and_then(Value::as_str)
+                .unwrap_or("completed");
+            match status {
+                "completed" => {
+                    let usage = extract_usage(params.pointer("/turn/usage"));
+                    vec![ProviderEvent::TurnCompleted { usage }]
+                }
+                "interrupted" => vec![ProviderEvent::TurnFailed {
+                    message: "turn interrupted".to_owned(),
+                }],
+                _ => {
+                    let message = params
+                        .pointer("/turn/error/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("turn failed")
+                        .to_owned();
+                    vec![ProviderEvent::TurnFailed { message }]
+                }
+            }
+        }
+        ERROR_NOTIFICATION => {
+            let message = params
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Codex error")
+                .to_owned();
+            vec![ProviderEvent::TurnFailed { message }]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn item_event(params: &Value, finished: bool) -> Vec<ProviderEvent> {
+    let Some(item) = params.get("item") else {
+        return Vec::new();
+    };
+    let Some(kind) = item.get("type").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    if !matches!(
+        kind,
+        "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch" | "collabToolCall"
+    ) {
+        return Vec::new();
+    }
+    let id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let summary = item_summary(item, kind);
+    if finished {
+        let ok = item.get("status").and_then(Value::as_str) != Some("failed");
+        vec![ProviderEvent::ToolCallFinished { id, ok, summary }]
+    } else {
+        vec![ProviderEvent::ToolCallStarted {
+            id,
+            name: kind.to_owned(),
+            summary,
+        }]
+    }
+}
+
+fn item_summary(item: &Value, kind: &str) -> String {
+    let summary = match kind {
+        "commandExecution" => item.get("command").and_then(|command| match command {
+            Value::String(text) => Some(text.clone()),
+            Value::Array(parts) => Some(
+                parts
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+            _ => None,
+        }),
+        "fileChange" => item.get("changes").and_then(|changes| {
+            let paths: Vec<&str> = changes
+                .as_array()?
+                .iter()
+                .filter_map(|change| change.get("path").and_then(Value::as_str))
+                .collect();
+            (!paths.is_empty()).then(|| paths.join(", "))
+        }),
+        "mcpToolCall" => {
+            let server = item.get("server").and_then(Value::as_str).unwrap_or("mcp");
+            let tool = item.get("tool").and_then(Value::as_str).unwrap_or("tool");
+            Some(format!("{server}.{tool}"))
+        }
+        "webSearch" => item.get("query").and_then(Value::as_str).map(str::to_owned),
+        _ => None,
+    };
+    summary.unwrap_or_else(|| kind.to_owned())
+}
+
+fn extract_usage(usage: Option<&Value>) -> Option<Usage> {
+    let usage = usage?;
+    let input = usage
+        .get("inputTokens")
+        .or_else(|| usage.get("input_tokens"))
+        .and_then(Value::as_u64);
+    let output = usage
+        .get("outputTokens")
+        .or_else(|| usage.get("output_tokens"))
+        .and_then(Value::as_u64);
+    match (input, output) {
+        (Some(input_tokens), Some(output_tokens)) => Some(Usage {
+            input_tokens,
+            output_tokens,
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_policy_follows_runtime_mode() {
+        assert_eq!(
+            sandbox_policy(RuntimeMode::ReadOnly),
+            ("never", "read-only")
+        );
+        assert_eq!(
+            sandbox_policy(RuntimeMode::Auto),
+            ("on-request", "workspace-write")
+        );
+        assert_eq!(
+            sandbox_policy(RuntimeMode::FullAccess),
+            ("never", "danger-full-access")
+        );
+    }
+
+    #[test]
+    fn maps_deltas_tools_and_turn_completion() {
+        assert_eq!(
+            map_notification(AGENT_MESSAGE_DELTA, &json!({"delta": "Bonjour"})),
+            vec![ProviderEvent::TextDelta("Bonjour".to_owned())]
+        );
+        assert_eq!(
+            map_notification(REASONING_DELTA, &json!({"delta": "Réfléchit"})),
+            vec![ProviderEvent::ThinkingDelta("Réfléchit".to_owned())]
+        );
+        assert_eq!(
+            map_notification(
+                ITEM_STARTED,
+                &json!({"item": {"type": "commandExecution", "id": "c1", "command": "cargo test"}})
+            ),
+            vec![ProviderEvent::ToolCallStarted {
+                id: "c1".to_owned(),
+                name: "commandExecution".to_owned(),
+                summary: "cargo test".to_owned(),
+            }]
+        );
+        assert_eq!(
+            map_notification(
+                ITEM_COMPLETED,
+                &json!({"item": {"type": "commandExecution", "id": "c1", "command": "cargo test", "status": "completed"}})
+            ),
+            vec![ProviderEvent::ToolCallFinished {
+                id: "c1".to_owned(),
+                ok: true,
+                summary: "cargo test".to_owned(),
+            }]
+        );
+        assert_eq!(
+            map_notification(
+                TURN_COMPLETED,
+                &json!({"turn": {"status": "completed", "usage": {"inputTokens": 7, "outputTokens": 3}}})
+            ),
+            vec![ProviderEvent::TurnCompleted {
+                usage: Some(Usage {
+                    input_tokens: 7,
+                    output_tokens: 3,
+                }),
+            }]
+        );
+        assert_eq!(
+            map_notification(
+                TURN_COMPLETED,
+                &json!({"turn": {"status": "failed", "error": {"message": "boom"}}})
+            ),
+            vec![ProviderEvent::TurnFailed {
+                message: "boom".to_owned(),
+            }]
+        );
+        assert!(map_notification("future/event", &json!({})).is_empty());
+    }
+
+    #[test]
+    fn approval_mapping_and_responses() {
+        assert!(is_approval_request("item/commandExecution/requestApproval"));
+        assert!(is_approval_request("applyPatchApproval"));
+        assert!(!is_approval_request("item/started"));
+        let (tool, detail) = approval_tool_and_detail(
+            "item/commandExecution/requestApproval",
+            &json!({"command": ["cargo", "test"], "itemId": "c1"}),
+        );
+        assert_eq!(tool, "command");
+        assert_eq!(detail, "cargo test");
+        assert_eq!(
+            approval_response(PermissionDecision::AllowOnce),
+            json!({"decision": "accept"})
+        );
+        assert_eq!(
+            approval_response(PermissionDecision::AllowSession),
+            json!({"decision": "acceptForSession"})
+        );
+        assert_eq!(
+            approval_response(PermissionDecision::Deny),
+            json!({"decision": "decline"})
+        );
+    }
+}

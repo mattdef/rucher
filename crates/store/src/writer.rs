@@ -1,0 +1,400 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use rucher_core::{Effect, Event, ThreadState};
+use rucher_protocol::{ActivityEntry, Project, RunId, ThreadDetail, ThreadId};
+use rusqlite::Connection;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::error::StoreError;
+use crate::outbox::{self, Lane, OutboxItem, RetryOutcome};
+use crate::projections::{self, CommitBatch, NewActivity, Projections};
+use crate::schema;
+
+/// Nombre d'événements conservés par thread dans le log.
+pub const DEFAULT_EVENT_RETENTION: i64 = 500;
+
+/// Options d'ouverture du store.
+#[derive(Debug, Clone)]
+pub struct StoreOptions {
+    /// Derniers événements conservés par thread. `0` désactive la rétention.
+    pub event_retention: i64,
+}
+
+impl Default for StoreOptions {
+    fn default() -> Self {
+        Self {
+            event_retention: DEFAULT_EVENT_RETENTION,
+        }
+    }
+}
+
+type Reply<T> = oneshot::Sender<Result<T, StoreError>>;
+
+enum Request {
+    Commit {
+        batch: CommitBatch,
+        reply: Reply<()>,
+    },
+    InsertProject {
+        project: Project,
+        reply: Reply<()>,
+    },
+    FindProjectByPath {
+        path: String,
+        reply: Reply<Option<Project>>,
+    },
+    LoadProjections {
+        reply: Reply<Projections>,
+    },
+    LoadThreadStates {
+        reply: Reply<Vec<ThreadState>>,
+    },
+    LoadThreadDetail {
+        thread_id: ThreadId,
+        reply: Reply<Option<ThreadDetail>>,
+    },
+    ListActivity {
+        thread_id: Option<ThreadId>,
+        limit: Option<u32>,
+        reply: Reply<Vec<ActivityEntry>>,
+    },
+    AppendActivity {
+        entry: NewActivity,
+        reply: Reply<ActivityEntry>,
+    },
+    ClaimOutbox {
+        lane: Lane,
+        now: i64,
+        lease_ms: i64,
+        reply: Reply<Option<OutboxItem>>,
+    },
+    AckOutbox {
+        id: i64,
+        reply: Reply<()>,
+    },
+    RetryOutbox {
+        id: i64,
+        now: i64,
+        error: String,
+        reply: Reply<RetryOutcome>,
+    },
+    DiscardLeasedOutbox {
+        reply: Reply<usize>,
+    },
+    DiscardRunEffects {
+        thread_id: ThreadId,
+        run_id: RunId,
+        reply: Reply<usize>,
+    },
+}
+
+/// Poignée clonable vers l'acteur écrivain unique propriétaire de SQLite.
+#[derive(Debug, Clone)]
+pub struct Store {
+    tx: mpsc::Sender<Request>,
+    #[allow(dead_code)]
+    fail_next_commit: Arc<AtomicBool>,
+}
+
+impl Store {
+    /// Ouvre (ou crée) la base avec les options par défaut.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_with_options(path, StoreOptions::default())
+    }
+
+    /// Ouvre (ou crée) la base et démarre le thread écrivain dédié.
+    pub fn open_with_options(
+        path: impl AsRef<Path>,
+        options: StoreOptions,
+    ) -> Result<Self, StoreError> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let (request_tx, request_rx) = mpsc::channel::<Request>(256);
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), StoreError>>(1);
+        let fail_flag = Arc::new(AtomicBool::new(false));
+        let fail_for_thread = Arc::clone(&fail_flag);
+
+        std::thread::Builder::new()
+            .name("rucher-store".to_owned())
+            .spawn(move || {
+                let mut conn = match schema::open_connection(&path) {
+                    Ok(conn) => {
+                        let _ = init_tx.send(Ok(()));
+                        conn
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+                run_writer(&mut conn, request_rx, &options, &fail_for_thread);
+            })
+            .map_err(StoreError::Io)?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                tx: request_tx,
+                fail_next_commit: fail_flag,
+            }),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(StoreError::Closed),
+        }
+    }
+
+    async fn request<T>(&self, build: impl FnOnce(Reply<T>) -> Request) -> Result<T, StoreError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(build(reply_tx))
+            .await
+            .map_err(|_| StoreError::Closed)?;
+        reply_rx.await.map_err(|_| StoreError::Closed)?
+    }
+
+    /// Commit atomique : événements + projections + effets outbox.
+    pub async fn commit(&self, batch: CommitBatch) -> Result<(), StoreError> {
+        self.request(|reply| Request::Commit { batch, reply }).await
+    }
+
+    /// Insère un projet (échoue si le chemin existe déjà).
+    pub async fn insert_project(&self, project: Project) -> Result<(), StoreError> {
+        self.request(|reply| Request::InsertProject { project, reply })
+            .await
+    }
+
+    pub async fn find_project_by_path(&self, path: String) -> Result<Option<Project>, StoreError> {
+        self.request(|reply| Request::FindProjectByPath { path, reply })
+            .await
+    }
+
+    pub async fn load_projections(&self) -> Result<Projections, StoreError> {
+        self.request(|reply| Request::LoadProjections { reply })
+            .await
+    }
+
+    pub async fn load_thread_states(&self) -> Result<Vec<ThreadState>, StoreError> {
+        self.request(|reply| Request::LoadThreadStates { reply })
+            .await
+    }
+
+    pub async fn load_thread_detail(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Option<ThreadDetail>, StoreError> {
+        self.request(|reply| Request::LoadThreadDetail { thread_id, reply })
+            .await
+    }
+
+    pub async fn list_activity(
+        &self,
+        thread_id: Option<ThreadId>,
+        limit: Option<u32>,
+    ) -> Result<Vec<ActivityEntry>, StoreError> {
+        self.request(|reply| Request::ListActivity {
+            thread_id,
+            limit,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn append_activity(&self, entry: NewActivity) -> Result<ActivityEntry, StoreError> {
+        self.request(|reply| Request::AppendActivity { entry, reply })
+            .await
+    }
+
+    pub async fn claim_outbox(
+        &self,
+        lane: Lane,
+        now: i64,
+        lease_ms: i64,
+    ) -> Result<Option<OutboxItem>, StoreError> {
+        self.request(|reply| Request::ClaimOutbox {
+            lane,
+            now,
+            lease_ms,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn ack_outbox(&self, id: i64) -> Result<(), StoreError> {
+        self.request(|reply| Request::AckOutbox { id, reply }).await
+    }
+
+    pub async fn retry_outbox(
+        &self,
+        id: i64,
+        now: i64,
+        error: String,
+    ) -> Result<RetryOutcome, StoreError> {
+        self.request(|reply| Request::RetryOutbox {
+            id,
+            now,
+            error,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn discard_leased_outbox(&self) -> Result<usize, StoreError> {
+        self.request(|reply| Request::DiscardLeasedOutbox { reply })
+            .await
+    }
+
+    /// Retire les effets en attente ciblant un run interrompu (jamais rejoués).
+    pub async fn discard_run_effects(
+        &self,
+        thread_id: ThreadId,
+        run_id: RunId,
+    ) -> Result<usize, StoreError> {
+        self.request(|reply| Request::DiscardRunEffects {
+            thread_id,
+            run_id,
+            reply,
+        })
+        .await
+    }
+
+    /// Test uniquement : fait échouer le prochain commit avant toute écriture.
+    #[cfg(test)]
+    pub(crate) fn fail_next_commit(&self) {
+        self.fail_next_commit.store(true, Ordering::SeqCst);
+    }
+}
+
+fn run_writer(
+    conn: &mut Connection,
+    mut rx: mpsc::Receiver<Request>,
+    options: &StoreOptions,
+    fail_flag: &AtomicBool,
+) {
+    while let Some(request) = rx.blocking_recv() {
+        handle_request(conn, request, options, fail_flag);
+    }
+}
+
+fn handle_request(
+    conn: &mut Connection,
+    request: Request,
+    options: &StoreOptions,
+    fail_flag: &AtomicBool,
+) {
+    match request {
+        Request::Commit { batch, reply } => {
+            let _ = reply.send(handle_commit(conn, batch, options, fail_flag));
+        }
+        Request::InsertProject { project, reply } => {
+            let _ = reply.send(projections::insert_project(conn, &project));
+        }
+        Request::FindProjectByPath { path, reply } => {
+            let _ = reply.send(projections::find_project_by_path(conn, &path));
+        }
+        Request::LoadProjections { reply } => {
+            let _ = reply.send(projections::load_projections(conn));
+        }
+        Request::LoadThreadStates { reply } => {
+            let _ = reply.send(projections::load_thread_states(conn));
+        }
+        Request::LoadThreadDetail { thread_id, reply } => {
+            let _ = reply.send(projections::load_thread_detail(conn, thread_id));
+        }
+        Request::ListActivity {
+            thread_id,
+            limit,
+            reply,
+        } => {
+            let _ = reply.send(projections::load_activity(conn, thread_id, limit));
+        }
+        Request::AppendActivity { entry, reply } => {
+            let _ = reply.send(projections::append_activity(conn, &entry));
+        }
+        Request::ClaimOutbox {
+            lane,
+            now,
+            lease_ms,
+            reply,
+        } => {
+            let _ = reply.send(outbox::claim_outbox(conn, lane, now, lease_ms));
+        }
+        Request::AckOutbox { id, reply } => {
+            let _ = reply.send(outbox::ack_outbox(conn, id));
+        }
+        Request::RetryOutbox {
+            id,
+            now,
+            error,
+            reply,
+        } => {
+            let _ = reply.send(outbox::retry_outbox(conn, id, now, &error));
+        }
+        Request::DiscardLeasedOutbox { reply } => {
+            let _ = reply.send(outbox::discard_leased_outbox(conn));
+        }
+        Request::DiscardRunEffects {
+            thread_id,
+            run_id,
+            reply,
+        } => {
+            let _ = reply.send(outbox::discard_run_effects(conn, thread_id, run_id));
+        }
+    }
+}
+
+fn handle_commit(
+    conn: &mut Connection,
+    batch: CommitBatch,
+    options: &StoreOptions,
+    fail_flag: &AtomicBool,
+) -> Result<(), StoreError> {
+    if fail_flag.swap(false, Ordering::SeqCst) {
+        return Err(StoreError::InjectedFailure);
+    }
+
+    let tx = conn.transaction()?;
+    let thread_id = batch.thread_id;
+    let thread_key = thread_id.to_string();
+    let mut seq: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(seq), 0) FROM events WHERE thread_id = ?1",
+        rusqlite::params![thread_key],
+        |row| row.get(0),
+    )?;
+
+    for event in &batch.events {
+        seq += 1;
+        let payload = serde_json::to_string(event)?;
+        tx.execute(
+            "INSERT INTO events (thread_id, seq, kind, payload, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![thread_key, seq, event.kind(), payload, event.at()],
+        )?;
+        projections::apply_event(&tx, thread_id, event)?;
+    }
+
+    if !batch.effects.is_empty() {
+        outbox::enqueue_effects(&tx, &batch.effects, batch.now)?;
+    }
+
+    if options.event_retention > 0 && !batch.events.is_empty() {
+        let cutoff = seq - options.event_retention;
+        if cutoff > 0 {
+            tx.execute(
+                "DELETE FROM events WHERE thread_id = ?1 AND seq <= ?2",
+                rusqlite::params![thread_key, cutoff],
+            )?;
+        }
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
+/// Dérive les effets d'un lot d'événements (raccourci pour les appelants).
+pub fn commit_effects(events: &[Event]) -> Vec<Effect> {
+    rucher_core::effects_for(events)
+}

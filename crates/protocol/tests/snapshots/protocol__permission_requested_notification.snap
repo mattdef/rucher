@@ -1,0 +1,17 @@
+---
+source: crates/protocol/tests/protocol.rs
+expression: notification
+---
+{
+  "jsonrpc": "2.0",
+  "method": "permission.requested",
+  "params": {
+    "createdAt": 1780000002000,
+    "detail": "cargo test -p rucher-protocol",
+    "id": "0190a5c0-0000-7000-8000-000000000006",
+    "risk": "low",
+    "runId": "0190a5c0-0000-7000-8000-000000000003",
+    "threadId": "0190a5c0-0000-7000-8000-000000000002",
+    "tool": "shell"
+  }
+}

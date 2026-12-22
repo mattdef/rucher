@@ -1,0 +1,469 @@
+use std::time::Duration;
+
+use rucher_protocol::{PermissionDecision, RunId, RuntimeMode, ThreadId, Usage};
+use rucher_providers::{
+    FakeProvider, FakeScenario, FakeStep, FakeTurn, Provider, ProviderConfig, ProviderError,
+    ProviderEvent, ProviderRegistry, ProvidersConfig, StartSessionParams,
+};
+use tokio::sync::mpsc;
+
+fn params() -> StartSessionParams {
+    StartSessionParams {
+        thread_id: ThreadId::new(),
+        run_id: RunId::new(),
+        cwd: std::env::temp_dir(),
+        model_id: "fake-fast".to_owned(),
+        runtime_mode: RuntimeMode::Auto,
+        resume_id: None,
+    }
+}
+
+async fn next_event(rx: &mut mpsc::UnboundedReceiver<ProviderEvent>) -> ProviderEvent {
+    tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timeout en attente d'événement provider")
+        .expect("canal provider fermé")
+}
+
+async fn collect_turn(rx: &mut mpsc::UnboundedReceiver<ProviderEvent>) -> Vec<ProviderEvent> {
+    let mut events = Vec::new();
+    loop {
+        let event = next_event(rx).await;
+        let terminal = matches!(
+            event,
+            ProviderEvent::TurnCompleted { .. }
+                | ProviderEvent::TurnFailed { .. }
+                | ProviderEvent::Exited { .. }
+        );
+        events.push(event);
+        if terminal {
+            return events;
+        }
+    }
+}
+
+fn text(text: &str) -> FakeStep {
+    FakeStep::TextDelta {
+        text: text.to_owned(),
+        delay_ms: 0,
+    }
+}
+
+#[tokio::test]
+async fn json_scenario_streams_thinking_text_tools_and_usage() {
+    let source = r#"{
+        "turns": [{
+            "steps": [
+                {"type": "thinkingDelta", "text": "je réfléchis"},
+                {"type": "textDelta", "text": "Bonjour "},
+                {"type": "toolCallStarted", "id": "t1", "name": "read", "summary": "README.md"},
+                {"type": "toolCallFinished", "id": "t1", "ok": true, "summary": "lu"},
+                {"type": "textDelta", "text": "le monde"},
+                {"type": "complete", "usage": {"inputTokens": 10, "outputTokens": 4}}
+            ]
+        }]
+    }"#;
+    let provider = FakeProvider::from_json_str(source).unwrap();
+    let info = provider.info();
+    assert_eq!(info.id, "fake");
+    assert!(info.available);
+    assert!(info.capabilities.resume);
+    assert!(info.capabilities.conversation_rollback);
+    assert!(
+        info.capabilities
+            .models
+            .iter()
+            .any(|model| model.id == "fake-fast")
+    );
+    assert_eq!(provider.remaining_scripted_turns(), 1);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = provider.start_session(params(), tx).await.unwrap();
+    session.send_turn("Salut".to_owned()).await.unwrap();
+    let events = collect_turn(&mut rx).await;
+    assert_eq!(provider.remaining_scripted_turns(), 0);
+    assert_eq!(
+        events,
+        vec![
+            ProviderEvent::ThinkingDelta("je réfléchis".to_owned()),
+            ProviderEvent::TextDelta("Bonjour ".to_owned()),
+            ProviderEvent::ToolCallStarted {
+                id: "t1".to_owned(),
+                name: "read".to_owned(),
+                summary: "README.md".to_owned(),
+            },
+            ProviderEvent::ToolCallFinished {
+                id: "t1".to_owned(),
+                ok: true,
+                summary: "lu".to_owned(),
+            },
+            ProviderEvent::TextDelta("le monde".to_owned()),
+            ProviderEvent::TurnCompleted {
+                usage: Some(Usage {
+                    input_tokens: 10,
+                    output_tokens: 4,
+                }),
+            },
+        ]
+    );
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn toml_scenario_works_and_echo_fallback_is_used_after_exhaustion() {
+    let source = r#"
+[[turns]]
+[[turns.steps]]
+type = "textDelta"
+text = "Un"
+[[turns.steps]]
+type = "textDelta"
+text = " deux"
+[[turns.steps]]
+type = "complete"
+"#;
+    let scenario = FakeScenario::from_toml_str(source).unwrap();
+    assert_eq!(scenario.turns.len(), 1);
+    let provider = FakeProvider::new(scenario);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = provider.start_session(params(), tx).await.unwrap();
+    session.send_turn("Premier".to_owned()).await.unwrap();
+    assert_eq!(
+        collect_turn(&mut rx).await,
+        vec![
+            ProviderEvent::TextDelta("Un".to_owned()),
+            ProviderEvent::TextDelta(" deux".to_owned()),
+            ProviderEvent::TurnCompleted { usage: None },
+        ]
+    );
+    session.shutdown().await.unwrap();
+
+    // Le scénario est épuisé : le provider répond par défaut.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = provider.start_session(params(), tx).await.unwrap();
+    session.send_turn("Salut".to_owned()).await.unwrap();
+    assert_eq!(
+        collect_turn(&mut rx).await,
+        vec![
+            ProviderEvent::TextDelta("Fake response: Salut".to_owned()),
+            ProviderEvent::TurnCompleted { usage: None },
+        ]
+    );
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn permission_request_pauses_until_valid_response_and_deny_fails_turn() {
+    let provider = FakeProvider::new(FakeScenario {
+        turns: vec![
+            FakeTurn {
+                steps: vec![
+                    FakeStep::PermissionRequest {
+                        id: "p-1".to_owned(),
+                        tool: "shell".to_owned(),
+                        detail: "cargo test".to_owned(),
+                        delay_ms: 0,
+                    },
+                    text("ok"),
+                    FakeStep::Complete {
+                        usage: None,
+                        delay_ms: 0,
+                    },
+                ],
+            },
+            FakeTurn {
+                steps: vec![
+                    FakeStep::PermissionRequest {
+                        id: "p-2".to_owned(),
+                        tool: "shell".to_owned(),
+                        detail: "rm -rf".to_owned(),
+                        delay_ms: 0,
+                    },
+                    text("jamais"),
+                    FakeStep::Complete {
+                        usage: None,
+                        delay_ms: 0,
+                    },
+                ],
+            },
+        ],
+    });
+
+    // Tour 1 : identifiant inconnu refusé, puis autorisation.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = provider.start_session(params(), tx).await.unwrap();
+    session.send_turn("Lance".to_owned()).await.unwrap();
+    assert_eq!(
+        next_event(&mut rx).await,
+        ProviderEvent::PermissionRequested {
+            id: "p-1".to_owned(),
+            tool: "shell".to_owned(),
+            detail: "cargo test".to_owned(),
+        }
+    );
+    assert_eq!(
+        session
+            .respond_permission("inconnu", PermissionDecision::AllowOnce)
+            .await,
+        Err(ProviderError::UnknownPermission("inconnu".to_owned()))
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), rx.recv())
+            .await
+            .is_err(),
+        "le tour doit rester en attente tant que la permission n'est pas résolue"
+    );
+    session
+        .respond_permission("p-1", PermissionDecision::AllowSession)
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_turn(&mut rx).await,
+        vec![
+            ProviderEvent::TextDelta("ok".to_owned()),
+            ProviderEvent::TurnCompleted { usage: None },
+        ]
+    );
+    session.shutdown().await.unwrap();
+
+    // Tour 2 : refus → échec du tour.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = provider.start_session(params(), tx).await.unwrap();
+    session.send_turn("Danger".to_owned()).await.unwrap();
+    assert_eq!(
+        next_event(&mut rx).await,
+        ProviderEvent::PermissionRequested {
+            id: "p-2".to_owned(),
+            tool: "shell".to_owned(),
+            detail: "rm -rf".to_owned(),
+        }
+    );
+    session
+        .respond_permission("p-2", PermissionDecision::Deny)
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_turn(&mut rx).await,
+        vec![ProviderEvent::TurnFailed {
+            message: "permission denied by user".to_owned(),
+        }]
+    );
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn error_exit_cancel_and_closed_session_behaviours() {
+    let provider = FakeProvider::new(FakeScenario {
+        turns: vec![
+            FakeTurn {
+                steps: vec![FakeStep::Error {
+                    message: "boom".to_owned(),
+                    delay_ms: 0,
+                }],
+            },
+            FakeTurn {
+                steps: vec![FakeStep::Exit {
+                    code: Some(3),
+                    delay_ms: 0,
+                }],
+            },
+            FakeTurn {
+                steps: vec![
+                    text("début"),
+                    FakeStep::TextDelta {
+                        text: "tard".to_owned(),
+                        delay_ms: 5_000,
+                    },
+                    FakeStep::Complete {
+                        usage: None,
+                        delay_ms: 0,
+                    },
+                ],
+            },
+        ],
+    });
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = provider.start_session(params(), tx).await.unwrap();
+    session.send_turn("1".to_owned()).await.unwrap();
+    assert_eq!(
+        collect_turn(&mut rx).await,
+        vec![ProviderEvent::TurnFailed {
+            message: "boom".to_owned(),
+        }]
+    );
+    session.shutdown().await.unwrap();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = provider.start_session(params(), tx).await.unwrap();
+    session.send_turn("2".to_owned()).await.unwrap();
+    assert_eq!(
+        collect_turn(&mut rx).await,
+        vec![ProviderEvent::Exited { code: Some(3) }]
+    );
+    session.shutdown().await.unwrap();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = provider.start_session(params(), tx).await.unwrap();
+    session.send_turn("3".to_owned()).await.unwrap();
+    assert_eq!(
+        next_event(&mut rx).await,
+        ProviderEvent::TextDelta("début".to_owned())
+    );
+    session.cancel().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err(),
+        "plus aucun événement après cancel"
+    );
+    session.shutdown().await.unwrap();
+    assert_eq!(
+        session.send_turn("après".to_owned()).await,
+        Err(ProviderError::SessionClosed)
+    );
+}
+
+#[tokio::test]
+async fn scenario_file_and_provider_registry_from_config() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let scenario_path = dir.path().join("scenario.json");
+    std::fs::write(
+        &scenario_path,
+        r#"{"turns":[{"steps":[{"type":"textDelta","text":"depuis fichier"},{"type":"complete"}]}]}"#,
+    )
+    .unwrap();
+
+    let toml_source = format!(
+        "[providers.fake]\nenabled = true\nscenario = '{}'\n",
+        scenario_path.display()
+    );
+    let config = ProvidersConfig::from_toml_str(&toml_source).unwrap();
+    assert_eq!(
+        config.providers.get("fake"),
+        Some(&ProviderConfig {
+            enabled: Some(true),
+            command: None,
+            args: Vec::new(),
+            scenario: Some(scenario_path.display().to_string()),
+        })
+    );
+
+    let registry = ProviderRegistry::from_config(&config).unwrap();
+    let list = registry.list();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, "fake");
+    assert!(list[0].available);
+    assert!(registry.get("fake").is_some());
+    assert!(registry.get("inconnu").is_none());
+
+    let provider = registry.get("fake").unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = provider.start_session(params(), tx).await.unwrap();
+    session.send_turn("x".to_owned()).await.unwrap();
+    assert_eq!(
+        collect_turn(&mut rx).await,
+        vec![
+            ProviderEvent::TextDelta("depuis fichier".to_owned()),
+            ProviderEvent::TurnCompleted { usage: None },
+        ]
+    );
+    session.shutdown().await.unwrap();
+
+    // Scénario introuvable → erreur explicite.
+    let missing = ProvidersConfig {
+        providers: [(
+            "fake".to_owned(),
+            ProviderConfig {
+                enabled: Some(true),
+                scenario: Some(dir.path().join("absent.json").display().to_string()),
+                ..ProviderConfig::default()
+            },
+        )]
+        .into_iter()
+        .collect(),
+    };
+    assert!(matches!(
+        ProviderRegistry::from_config(&missing),
+        Err(ProviderError::ScenarioIo(_))
+    ));
+
+    // Scénario invalide → erreur de parsing.
+    let invalid_path = dir.path().join("invalid.json");
+    std::fs::write(&invalid_path, "{not json").unwrap();
+    let invalid = ProvidersConfig {
+        providers: [(
+            "fake".to_owned(),
+            ProviderConfig {
+                enabled: Some(true),
+                scenario: Some(invalid_path.display().to_string()),
+                ..ProviderConfig::default()
+            },
+        )]
+        .into_iter()
+        .collect(),
+    };
+    assert!(matches!(
+        ProviderRegistry::from_config(&invalid),
+        Err(ProviderError::InvalidScenario(_))
+    ));
+}
+
+#[test]
+fn registry_from_config_registers_acp_and_codex() {
+    use std::collections::BTreeMap;
+
+    let config = ProvidersConfig {
+        providers: BTreeMap::from([
+            (
+                "acp".to_owned(),
+                ProviderConfig {
+                    command: Some("rucher-acp-binaire-inexistant-xyz".to_owned()),
+                    args: vec!["--acp".to_owned()],
+                    ..ProviderConfig::default()
+                },
+            ),
+            (
+                "codex".to_owned(),
+                ProviderConfig {
+                    enabled: Some(true),
+                    command: Some("rucher-codex-inexistant-xyz".to_owned()),
+                    ..ProviderConfig::default()
+                },
+            ),
+        ]),
+    };
+    let registry = ProviderRegistry::from_config(&config).unwrap();
+    let list = registry.list();
+    let ids: Vec<&str> = list.iter().map(|info| info.id.as_str()).collect();
+    assert_eq!(ids, vec!["acp", "codex"]);
+    assert!(list.iter().all(|info| !info.available));
+    assert!(registry.get("acp").is_some());
+    assert!(registry.get("codex").is_some());
+}
+
+#[test]
+fn registry_with_fake_lists_capabilities() {
+    let registry = ProviderRegistry::with_fake_echo();
+    let infos = registry.list();
+    assert_eq!(infos.len(), 1);
+    let info = &infos[0];
+    assert_eq!(info.id, "fake");
+    assert_eq!(info.name, "Fake provider");
+    assert_eq!(
+        info.capabilities.permission_modes,
+        vec![
+            RuntimeMode::ReadOnly,
+            RuntimeMode::Auto,
+            RuntimeMode::FullAccess
+        ]
+    );
+    assert!(info.capabilities.steering);
+    assert!(info.capabilities.resume);
+    assert!(info.capabilities.conversation_rollback);
+    let json = serde_json::to_value(info).unwrap();
+    assert_eq!(json["id"], "fake");
+    assert!(json["capabilities"]["models"].is_array());
+    assert_eq!(json["capabilities"]["conversationRollback"], true);
+}
