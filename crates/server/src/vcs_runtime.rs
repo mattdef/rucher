@@ -1,4 +1,5 @@
 use std::path::Path;
+
 use std::sync::Arc;
 
 use rucher_core::{Command, Effect};
@@ -8,6 +9,8 @@ use rucher_store::Store;
 use rucher_vcs::Vcs;
 
 use crate::{EffectError, EffectExecutor, Orchestrator};
+
+const MAX_CHECKPOINTS_PER_THREAD: usize = 10;
 
 /// Exécuteur d'effets VCS : capture de checkpoints et rollback des fichiers.
 pub struct VcsExecutor {
@@ -71,7 +74,34 @@ impl VcsExecutor {
             )
             .await
             .map_err(|err| EffectError::new(err.to_string()))?;
+        self.prune_old_checkpoints(thread_id, path).await;
         Ok(())
+    }
+
+    async fn prune_old_checkpoints(&self, thread_id: ThreadId, worktree: &Path) {
+        let Ok(Some(detail)) = self.store.load_thread_detail(thread_id).await else {
+            return;
+        };
+        if detail.checkpoints.len() <= MAX_CHECKPOINTS_PER_THREAD {
+            return;
+        }
+        let excess = detail.checkpoints.len() - MAX_CHECKPOINTS_PER_THREAD;
+        for checkpoint in detail.checkpoints.iter().take(excess) {
+            match self
+                .vcs
+                .delete_checkpoint_ref(worktree, &checkpoint.git_ref)
+                .await
+            {
+                Ok(()) => {
+                    if let Err(err) = self.store.delete_checkpoint(checkpoint.id).await {
+                        tracing::warn!(error = %err, "failed to delete checkpoint projection");
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(git_ref = %checkpoint.git_ref, error = %err, "failed to delete checkpoint ref");
+                }
+            }
+        }
     }
 
     async fn rollback(

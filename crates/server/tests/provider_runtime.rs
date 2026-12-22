@@ -260,6 +260,13 @@ async fn fake_provider_streams_deltas_tools_and_persists_final_message() {
     .await;
     assert_eq!(detail.messages[0].content, "Salut");
     assert_eq!(detail.messages[1].content, "Bonjour monde");
+    let stored_resume = test
+        .store
+        .get_meta(format!("provider_session:{thread_id}"))
+        .await
+        .unwrap()
+        .expect("identifiant de conversation provider persisté");
+    assert!(stored_resume.contains(&format!("fake-{thread_id}")));
     assert_eq!(detail.runs[0].status, RunStatus::Completed);
     assert_eq!(detail.runs[0].usage.unwrap().input_tokens, 10);
     let activity = test

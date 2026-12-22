@@ -1879,9 +1879,11 @@ dependencies = [
  "rucher-store",
  "rucher-tui",
  "rucher-vcs",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-util",
+ "toml",
 ]
 
 [[package]]

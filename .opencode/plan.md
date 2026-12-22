@@ -476,3 +476,15 @@ rucher/
 - Rollback : hook `Provider::rollback_conversation` appelé avant la restauration Git.
 - Tests réels ACP/Codex ajoutés en `#[ignore]` (activation par variables d'environnement).
 - Limites documentées restantes : pas de virtualisation/throttle TUI dédié, PTY sans resize dynamique/`tui-term`, mode `rucher` par défaut via sous-processus `serve`, adaptateurs réels à revalider, CI non exécutée.
+
+### Mise à jour (reliquat P0–P2)
+
+- Validation CI : premier run GitHub Actions → `ubuntu-latest` et `windows-latest` verts ; `macos-latest` annulé par l'infrastructure après ~15 min (aucun échec de step).
+- Providers : identifiant de conversation persisté par thread (`meta` clé `provider_session:<thread>`) et repassé en `resume_id` (fake/ACP/Codex) ; hook rollback appelé avant Git.
+- CLI : `rucher` sans sous-commande démarre serveur + TUI in-process ; `attach --pair` mémorise le jeton (`~/.rucher/tokens.json`, 0600 Unix) ; `host`/`port` lus depuis `[server]` de `config.toml`.
+- Client : `ClientState` (threads, runs actifs, permissions, streaming, activité) alimenté par notifications/snapshots.
+- RPC/VCS : méthode `thread.archive` (worktree supprimé, refus si sale sauf force), purge des checkpoints au-delà de 10/thread, suppression des projections.
+- TUI : défilement des panneaux aide/diff/activité.
+- PTY : redimensionnement dynamique + rendu cellules/couleurs/attributs vt100.
+- Store : métadonnées `meta`, suppression de checkpoints, purge outbox (`acked`/`dead`) au démarrage de l'orchestrateur.
+- Restent documentés : virtualisation/throttle transcript TUI, snapshots d'écrans TUI, tests CLI `assert_cmd`, stderr provider vers activité, reprise/rollback réels à valider agents installés, CI macOS à confirmer, tests shell PTY automatisés.

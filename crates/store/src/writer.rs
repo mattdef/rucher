@@ -3,8 +3,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rucher_core::{Effect, Event, ThreadState};
-use rucher_protocol::{ActivityEntry, Project, RunId, ThreadDetail, ThreadId};
+use rucher_protocol::{ActivityEntry, CheckpointId, Project, RunId, ThreadDetail, ThreadId};
 use rusqlite::Connection;
+use rusqlite::OptionalExtension;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::StoreError;
@@ -86,6 +87,22 @@ enum Request {
     DiscardRunEffects {
         thread_id: ThreadId,
         run_id: RunId,
+        reply: Reply<usize>,
+    },
+    SetMeta {
+        key: String,
+        value: String,
+        reply: Reply<()>,
+    },
+    GetMeta {
+        key: String,
+        reply: Reply<Option<String>>,
+    },
+    DeleteCheckpoint {
+        id: rucher_protocol::CheckpointId,
+        reply: Reply<()>,
+    },
+    PurgeOutbox {
         reply: Reply<usize>,
     },
 }
@@ -262,6 +279,28 @@ impl Store {
         .await
     }
 
+    /// Stocke une valeur de métadonnées serveur (upsert).
+    pub async fn set_meta(&self, key: String, value: String) -> Result<(), StoreError> {
+        self.request(|reply| Request::SetMeta { key, value, reply })
+            .await
+    }
+
+    /// Lit une valeur de métadonnées serveur.
+    pub async fn get_meta(&self, key: String) -> Result<Option<String>, StoreError> {
+        self.request(|reply| Request::GetMeta { key, reply }).await
+    }
+
+    /// Supprime une projection de checkpoint (après suppression de sa ref Git).
+    pub async fn delete_checkpoint(&self, id: CheckpointId) -> Result<(), StoreError> {
+        self.request(|reply| Request::DeleteCheckpoint { id, reply })
+            .await
+    }
+
+    /// Purge les effets outbox acquittés ou morts.
+    pub async fn purge_outbox(&self) -> Result<usize, StoreError> {
+        self.request(|reply| Request::PurgeOutbox { reply }).await
+    }
+
     /// Test uniquement : fait échouer le prochain commit avant toute écriture.
     #[cfg(test)]
     pub(crate) fn fail_next_commit(&self) {
@@ -343,6 +382,41 @@ fn handle_request(
             reply,
         } => {
             let _ = reply.send(outbox::discard_run_effects(conn, thread_id, run_id));
+        }
+        Request::SetMeta { key, value, reply } => {
+            let result = conn
+                .execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    rusqlite::params![key, value],
+                )
+                .map(|_| ())
+                .map_err(StoreError::from);
+            let _ = reply.send(result);
+        }
+        Request::GetMeta { key, reply } => {
+            let result = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    rusqlite::params![key],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(StoreError::from);
+            let _ = reply.send(result);
+        }
+        Request::DeleteCheckpoint { id, reply } => {
+            let result = conn
+                .execute(
+                    "DELETE FROM checkpoints WHERE id = ?1",
+                    rusqlite::params![id.to_string()],
+                )
+                .map(|_| ())
+                .map_err(StoreError::from);
+            let _ = reply.send(result);
+        }
+        Request::PurgeOutbox { reply } => {
+            let _ = reply.send(outbox::purge_finished(conn));
         }
     }
 }

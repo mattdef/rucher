@@ -231,6 +231,12 @@ pub(crate) fn retry_outbox(
     })
 }
 
+/// Supprime les effets terminés (acquittés ou morts) pour borner la table outbox.
+pub(crate) fn purge_finished(conn: &Connection) -> Result<usize, StoreError> {
+    let changed = conn.execute("DELETE FROM outbox WHERE state IN ('acked', 'dead')", [])?;
+    Ok(changed)
+}
+
 /// Au démarrage : retire de la circulation les effets loués par un process mort.
 ///
 /// Ils passent à l'état `dead` et ne sont jamais rejoués.

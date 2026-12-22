@@ -117,6 +117,7 @@ pub struct CodexSession {
     client: RpcClient,
     events: mpsc::UnboundedSender<ProviderEvent>,
     state: Arc<Mutex<CodexState>>,
+    resume_id: String,
     supervisor: tokio::sync::Mutex<Option<SupervisedChild>>,
     event_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
 }
@@ -165,7 +166,7 @@ impl CodexSession {
         };
 
         let state = Arc::new(Mutex::new(CodexState {
-            thread_id,
+            thread_id: thread_id.clone(),
             turn_id: None,
             cancelled: false,
             turn_active: false,
@@ -182,6 +183,7 @@ impl CodexSession {
             client,
             events,
             state,
+            resume_id: thread_id,
             supervisor: tokio::sync::Mutex::new(supervisor),
             event_task: tokio::sync::Mutex::new(Some(handle)),
         })
@@ -189,6 +191,10 @@ impl CodexSession {
 }
 
 impl ProviderSession for CodexSession {
+    fn resume_id(&self) -> Option<String> {
+        Some(self.resume_id.clone())
+    }
+
     fn send_turn(&self, prompt: String) -> ProviderFuture<'_, Result<(), ProviderError>> {
         let client = self.client.clone();
         let events = self.events.clone();

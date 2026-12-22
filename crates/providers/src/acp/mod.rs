@@ -111,6 +111,7 @@ pub struct AcpSession {
     client: RpcClient,
     events: mpsc::UnboundedSender<ProviderEvent>,
     state: Arc<Mutex<AcpState>>,
+    resume_id: String,
     supervisor: tokio::sync::Mutex<Option<SupervisedChild>>,
     event_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
 }
@@ -150,7 +151,7 @@ impl AcpSession {
         };
 
         let state = Arc::new(Mutex::new(AcpState {
-            session_id,
+            session_id: session_id.clone(),
             cancelled: false,
             turn_active: false,
             pending_permissions: HashMap::new(),
@@ -166,6 +167,7 @@ impl AcpSession {
             client,
             events,
             state,
+            resume_id: session_id,
             supervisor: tokio::sync::Mutex::new(supervisor),
             event_task: tokio::sync::Mutex::new(Some(handle)),
         })
@@ -173,6 +175,10 @@ impl AcpSession {
 }
 
 impl ProviderSession for AcpSession {
+    fn resume_id(&self) -> Option<String> {
+        Some(self.resume_id.clone())
+    }
+
     fn send_turn(&self, prompt: String) -> ProviderFuture<'_, Result<(), ProviderError>> {
         let client = self.client.clone();
         let events = self.events.clone();

@@ -206,6 +206,8 @@ async fn run_actor(
 async fn recover(store: &Store) -> Result<HashMap<ThreadId, ThreadState>, OrchestratorError> {
     // Effets loués par un process mort : jamais rejoués.
     store.discard_leased_outbox().await?;
+    // Borne la table outbox : les effets terminés/morts ne servent plus.
+    let _ = store.purge_outbox().await?;
 
     let loaded = store.load_thread_states().await?;
     let mut states = HashMap::with_capacity(loaded.len());

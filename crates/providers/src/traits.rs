@@ -114,4 +114,9 @@ pub trait ProviderSession: Send + Sync {
     fn rollback(&self, _turns: usize) -> ProviderFuture<'_, Result<(), ProviderError>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// Identifiant de conversation/thread provider à persister pour `resume`.
+    fn resume_id(&self) -> Option<String> {
+        None
+    }
 }

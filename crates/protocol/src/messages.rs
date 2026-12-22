@@ -157,6 +157,15 @@ pub struct ThreadRollbackParams {
     pub checkpoint_id: CheckpointId,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadArchiveParams {
+    pub thread_id: ThreadId,
+    /// Force la suppression du worktree même s'il est sale.
+    #[serde(default)]
+    pub force: bool,
+}
+
 // --- permission.respond ---------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

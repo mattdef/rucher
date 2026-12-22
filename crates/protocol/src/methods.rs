@@ -14,6 +14,7 @@ pub mod method_names {
     pub const THREAD_SEND: &str = "thread.send";
     pub const THREAD_STOP: &str = "thread.stop";
     pub const THREAD_ROLLBACK: &str = "thread.rollback";
+    pub const THREAD_ARCHIVE: &str = "thread.archive";
     pub const PERMISSION_RESPOND: &str = "permission.respond";
     pub const THREAD_DIFF: &str = "thread.diff";
     pub const THREAD_COMMIT: &str = "thread.commit";
@@ -33,6 +34,7 @@ pub mod method_names {
         THREAD_SEND,
         THREAD_STOP,
         THREAD_ROLLBACK,
+        THREAD_ARCHIVE,
         PERMISSION_RESPOND,
         THREAD_DIFF,
         THREAD_COMMIT,
@@ -79,6 +81,7 @@ pub enum Method {
     ThreadSend,
     ThreadStop,
     ThreadRollback,
+    ThreadArchive,
     PermissionRespond,
     ThreadDiff,
     ThreadCommit,
@@ -102,6 +105,7 @@ impl Method {
             method_names::THREAD_SEND => Self::ThreadSend,
             method_names::THREAD_STOP => Self::ThreadStop,
             method_names::THREAD_ROLLBACK => Self::ThreadRollback,
+            method_names::THREAD_ARCHIVE => Self::ThreadArchive,
             method_names::PERMISSION_RESPOND => Self::PermissionRespond,
             method_names::THREAD_DIFF => Self::ThreadDiff,
             method_names::THREAD_COMMIT => Self::ThreadCommit,
@@ -125,6 +129,7 @@ impl Method {
             Self::ThreadSend => method_names::THREAD_SEND,
             Self::ThreadStop => method_names::THREAD_STOP,
             Self::ThreadRollback => method_names::THREAD_ROLLBACK,
+            Self::ThreadArchive => method_names::THREAD_ARCHIVE,
             Self::PermissionRespond => method_names::PERMISSION_RESPOND,
             Self::ThreadDiff => method_names::THREAD_DIFF,
             Self::ThreadCommit => method_names::THREAD_COMMIT,

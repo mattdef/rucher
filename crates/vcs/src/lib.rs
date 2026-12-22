@@ -386,6 +386,17 @@ impl Vcs {
         Ok(())
     }
 
+    /// Supprime une ref de checkpoint (purge des plus anciens).
+    pub async fn delete_checkpoint_ref(
+        &self,
+        worktree: &Path,
+        git_ref: &str,
+    ) -> Result<(), VcsError> {
+        let _guard = self.repo_lock(worktree).await?.lock_owned().await;
+        run_git(worktree, &["update-ref", "-d", git_ref], None).await?;
+        Ok(())
+    }
+
     /// Diff entre un checkpoint et l'arbre de travail courant.
     pub async fn diff_from_checkpoint(
         &self,

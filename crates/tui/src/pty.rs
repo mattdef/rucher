@@ -2,15 +2,19 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use tokio::sync::mpsc;
 
 /// Terminal PTY local au process TUI (non partagé par le serveur).
 pub struct PtySession {
     parser: vt100::Parser,
     writer: Box<dyn Write + Send>,
-    _master: Box<dyn MasterPty + Send>,
+    master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    rows: u16,
+    cols: u16,
 }
 
 impl PtySession {
@@ -55,9 +59,11 @@ impl PtySession {
         Ok(Self {
             parser: vt100::Parser::new(nonzero(rows), nonzero(cols), 0),
             writer,
-            _master: pair.master,
+            master: pair.master,
             child,
             rx,
+            rows,
+            cols,
         })
     }
 
@@ -74,9 +80,71 @@ impl PtySession {
         }
     }
 
-    pub fn contents(&self) -> String {
-        self.parser.screen().contents()
+    pub fn resize(&mut self, rows: u16, cols: u16) {
+        let rows = rows.max(1);
+        let cols = cols.max(1);
+        if rows == self.rows && cols == self.cols {
+            return;
+        }
+        self.rows = rows;
+        self.cols = cols;
+        let _ = self.master.resize(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+        self.parser.set_size(nonzero(rows), nonzero(cols));
     }
+
+    /// Lignes stylées (couleurs/attributs) de l'écran vt100 courant.
+    pub fn render_lines(&self) -> Vec<Line<'static>> {
+        let screen = self.parser.screen();
+        let mut lines = Vec::with_capacity(self.rows as usize);
+        for row in 0..self.rows {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut text = String::new();
+            let mut style = Style::default();
+            for col in 0..self.cols {
+                let Some(cell) = screen.cell(row, col) else {
+                    continue;
+                };
+                let cell_style = cell_style(cell);
+                if cell_style != style && !text.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut text), style));
+                }
+                style = cell_style;
+                text.push_str(cell.contents());
+            }
+            if !text.is_empty() {
+                spans.push(Span::styled(text, style));
+            }
+            lines.push(Line::from(spans));
+        }
+        lines
+    }
+}
+
+fn cell_style(cell: &vt100::Cell) -> Style {
+    let mut style = Style::default();
+    style = match cell.fgcolor() {
+        vt100::Color::Default => style,
+        vt100::Color::Idx(index) => style.fg(Color::Indexed(index)),
+        vt100::Color::Rgb(r, g, b) => style.fg(Color::Rgb(r, g, b)),
+    };
+    if cell.bold() {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    if cell.italic() {
+        style = style.add_modifier(Modifier::ITALIC);
+    }
+    if cell.underline() {
+        style = style.add_modifier(Modifier::UNDERLINED);
+    }
+    if cell.inverse() {
+        style = style.add_modifier(Modifier::REVERSED);
+    }
+    style
 }
 
 impl Drop for PtySession {

@@ -410,6 +410,15 @@ async fn pairing_flow_ws_auth_and_fake_run_over_rpc() {
         .unwrap();
     assert!(activity["entries"].is_array());
 
+    // Archivage : worktree supprimé si besoin, thread retiré des projections.
+    let archived = ws
+        .call("thread.archive", json!({"threadId": thread_id}))
+        .await
+        .unwrap();
+    assert_eq!(archived["status"], "idle");
+    let list_after_archive = ws.call("thread.list", json!({})).await.unwrap();
+    assert!(list_after_archive["threads"].as_array().unwrap().is_empty());
+
     // Jeton lecture seule : les méthodes d'écriture sont refusées.
     let read_only = server.auth.issue_token(Scopes::READ);
     let mut read_ws = connect_ws(server.addr, &read_only).await.unwrap();

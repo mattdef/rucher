@@ -70,6 +70,7 @@ pub struct App {
     thinking: HashMap<rucher_protocol::RunId, String>,
     pending_permission: Option<PermissionRequest>,
     overlay: Overlay,
+    overlay_scroll: u16,
     new_thread: NewThreadState,
     commit_message: String,
     composer: String,
@@ -100,6 +101,7 @@ impl App {
             thinking: HashMap::new(),
             pending_permission: None,
             overlay: Overlay::None,
+            overlay_scroll: 0,
             new_thread: NewThreadState::default(),
             commit_message: String::new(),
             composer: String::new(),
@@ -240,6 +242,14 @@ pub async fn run_attach(addr: &str, token: &str) -> Result<(), Box<dyn std::erro
                 }
                 () = tokio::time::sleep(Duration::from_millis(120)) => {
                     if let Some(pty) = app.pty.as_mut() {
+                        if app.pty_active
+                            && let Ok(size) = terminal.size()
+                        {
+                            pty.resize(
+                                size.height.saturating_sub(5).max(1),
+                                size.width.saturating_sub(4).max(1),
+                            );
+                        }
                         pty.pump();
                     }
                     let connected = client.is_connected();
@@ -281,12 +291,17 @@ async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
         return;
     }
     match app.overlay {
-        Overlay::Help | Overlay::Diff | Overlay::Activity => {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+        Overlay::Help | Overlay::Diff | Overlay::Activity => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
                 app.overlay = Overlay::None;
+                app.overlay_scroll = 0;
             }
-            return;
-        }
+            KeyCode::Up => app.overlay_scroll = app.overlay_scroll.saturating_sub(1),
+            KeyCode::Down => app.overlay_scroll = app.overlay_scroll.saturating_add(1),
+            KeyCode::PageUp => app.overlay_scroll = app.overlay_scroll.saturating_sub(10),
+            KeyCode::PageDown => app.overlay_scroll = app.overlay_scroll.saturating_add(10),
+            _ => {}
+        },
         Overlay::Permission => {
             let Some(permission) = app.pending_permission.clone() else {
                 app.overlay = Overlay::None;
@@ -782,13 +797,8 @@ fn draw(frame: &mut Frame, app: &App) {
     if app.pty_active
         && let Some(pty) = &app.pty
     {
-        let terminal_lines: Vec<Line> = pty
-            .contents()
-            .lines()
-            .map(|line| Line::from(line.to_owned()))
-            .collect();
         frame.render_widget(
-            Paragraph::new(terminal_lines)
+            Paragraph::new(pty.render_lines())
                 .block(Block::bordered().title(" Terminal PTY local (Ctrl+T revenir) ")),
             chunks[0],
         );
@@ -1045,7 +1055,8 @@ fn draw_overlay(frame: &mut Frame, app: &App) {
     frame.render_widget(
         Paragraph::new(content)
             .block(Block::bordered().title(title))
-            .wrap(Wrap { trim: false }),
+            .wrap(Wrap { trim: false })
+            .scroll((app.overlay_scroll, 0)),
         popup,
     );
 }

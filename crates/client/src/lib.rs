@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use futures_util::{SinkExt, StreamExt};
 use rucher_protocol::{
-    ErrorCode, InitializeParams, InitializeResult, Method, Notification, PROTOCOL_VERSION, RpcError,
+    ActivityEntry, ErrorCode, InitializeParams, InitializeResult, Method, Notification,
+    NotificationMethod, PROTOCOL_VERSION, PermissionId, PermissionRequest, PermissionResolved,
+    RpcError, RunCompleted, RunDelta, RunId, RunStarted, ThreadDetail, ThreadId, ThreadSummary,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -211,6 +213,89 @@ impl Client {
         let result: InitializeResult = serde_json::from_value(value)?;
         result.validate().map_err(ClientError::Rpc)?;
         Ok(result)
+    }
+}
+
+/// Cache d'état client alimenté par les notifications serveur et les snapshots.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientState {
+    pub threads: HashMap<ThreadId, ThreadSummary>,
+    pub active_runs: HashMap<ThreadId, RunId>,
+    pub permissions: HashMap<PermissionId, PermissionRequest>,
+    pub streaming: HashMap<RunId, String>,
+    pub activity: Vec<ActivityEntry>,
+}
+
+impl ClientState {
+    /// Réinitialise le cache (ex. avant refetch complet après reconnexion).
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Intègre une vue complète de thread (`thread.get`/`thread.create`).
+    pub fn apply_thread_detail(&mut self, detail: ThreadDetail) {
+        let thread_id = detail.summary.id;
+        let active_run = detail.summary.active_run.as_ref().map(|run| run.id);
+        self.threads.insert(thread_id, detail.summary);
+        for permission in detail.pending_permissions {
+            self.permissions.insert(permission.id, permission);
+        }
+        if let Some(run_id) = active_run {
+            self.active_runs.insert(thread_id, run_id);
+        }
+    }
+
+    /// Applique une notification poussée par le serveur.
+    pub fn apply_notification(&mut self, notification: &Notification) {
+        match notification.method {
+            NotificationMethod::ThreadUpdated => {
+                if let Ok(thread) = notification.params_as::<ThreadSummary>() {
+                    self.threads.insert(thread.id, thread);
+                }
+            }
+            NotificationMethod::RunStarted => {
+                if let Ok(payload) = notification.params_as::<RunStarted>() {
+                    self.active_runs.insert(payload.thread.id, payload.run.id);
+                    self.threads.insert(payload.thread.id, payload.thread);
+                }
+            }
+            NotificationMethod::RunDelta => {
+                if let Ok(delta) = notification.params_as::<RunDelta>() {
+                    self.streaming
+                        .entry(delta.run_id)
+                        .or_default()
+                        .push_str(&delta.delta);
+                }
+            }
+            NotificationMethod::RunCompleted => {
+                if let Ok(payload) = notification.params_as::<RunCompleted>() {
+                    self.streaming.remove(&payload.run.id);
+                    if payload.run.status.is_terminal() {
+                        self.active_runs.remove(&payload.thread.id);
+                    }
+                    self.threads.insert(payload.thread.id, payload.thread);
+                }
+            }
+            NotificationMethod::PermissionRequested => {
+                if let Ok(permission) = notification.params_as::<PermissionRequest>() {
+                    self.permissions.insert(permission.id, permission);
+                }
+            }
+            NotificationMethod::PermissionResolved => {
+                if let Ok(payload) = notification.params_as::<PermissionResolved>() {
+                    self.permissions.remove(&payload.permission_id);
+                }
+            }
+            NotificationMethod::ActivityAppended => {
+                if let Ok(entry) = notification.params_as::<ActivityEntry>() {
+                    self.activity.push(entry);
+                    if self.activity.len() > 500 {
+                        self.activity.remove(0);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 

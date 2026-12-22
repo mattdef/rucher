@@ -69,10 +69,11 @@ Prérequis : Rust stable `1.99.1` (épinglé par `rust-toolchain.toml`), `git` ;
 ## État / limites connues
 
 - Rendu Markdown du transcript avec coloration syntaxique des blocs de code (`pulldown-cmark` + `syntect`), blocs non fermés gérés ; pas encore de virtualisation ni de throttle dédié.
-- Le terminal PTY (`Ctrl+T`, shell local au process TUI) utilise `portable-pty` + `vt100` ; pas de redimensionnement dynamique ni `tui-term`.
-- Le mode `rucher` sans sous-commande démarre `rucher serve` dans un sous-processus (pas encore embarqué dans le même process).
-- Le rollback appelle le hook conversationnel provider avant la restauration Git (implémentation par défaut : succès ; à câbler dans les adaptateurs réels).
-- Les adaptateurs ACP/Codex sont validés par fixtures ; tests réels `#[ignore]` fournis (`RUCHER_TEST_ACP_COMMAND`, `RUCHER_TEST_CODEX_COMMAND`). La CI multi-OS est définie mais n'a pas encore été exécutée sur GitHub.
+- Le terminal PTY (`Ctrl+T`, shell local au process TUI) utilise `portable-pty` + `vt100` avec redimensionnement dynamique et rendu cellules/couleurs ; pas de `tui-term` ni test automatisé de session shell.
+- `rucher` sans sous-commande démarre désormais serveur + TUI dans le même process ; `attach --pair` mémorise le jeton dans `~/.rucher/tokens.json` (0600 Unix).
+- Reprise provider : l’identifiant de conversation (fake/ACP/Codex) est persisté par thread dans `meta` et repassé en `resume_id` au run suivant ; rollback conversationnel : hook appelé avant Git (succès par défaut, adaptateurs réels à câbler).
+- Archivage RPC `thread.archive`, purge des vieux checkpoints (10/thread) et des effets outbox terminés ; stderr provider pas encore remonté dans l’activité.
+- Adaptateurs ACP/Codex validés par fixtures ; tests réels `#[ignore]` fournis. La CI multi-OS est poussée mais pas encore vérifiée sur GitHub.
 
 ## Licence
 

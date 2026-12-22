@@ -214,13 +214,15 @@ impl Provider for FakeProvider {
 
     fn start_session(
         &self,
-        _params: StartSessionParams,
+        params: StartSessionParams,
         events: mpsc::UnboundedSender<ProviderEvent>,
     ) -> ProviderFuture<'_, Result<Box<dyn ProviderSession>, ProviderError>> {
         let script = Arc::clone(&self.script);
+        let resume_id = format!("fake-{}", params.thread_id);
         Box::pin(async move {
             let session = FakeSession {
                 script,
+                resume_id,
                 shared: Arc::new(FakeShared {
                     events,
                     inner: tokio::sync::Mutex::new(FakeInner::default()),
@@ -259,6 +261,7 @@ impl FakeShared {
 
 struct FakeSession {
     script: Arc<Mutex<FakeScript>>,
+    resume_id: String,
     shared: Arc<FakeShared>,
     turn_tasks: Mutex<Vec<JoinHandle<()>>>,
     closed: AtomicBool,
@@ -296,6 +299,10 @@ impl FakeSession {
 }
 
 impl ProviderSession for FakeSession {
+    fn resume_id(&self) -> Option<String> {
+        Some(self.resume_id.clone())
+    }
+
     fn send_turn(&self, prompt: String) -> ProviderFuture<'_, Result<(), ProviderError>> {
         Box::pin(async move {
             if self.closed.load(Ordering::SeqCst) {

@@ -142,13 +142,26 @@ impl ProviderRuntime {
         }
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let resume_key = format!("provider_session:{thread_id}");
+        let resume_id = self
+            .store
+            .get_meta(resume_key.clone())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok())
+            .and_then(|value| {
+                let provider = value.get("providerId")?.as_str()?;
+                let resume = value.get("resumeId")?.as_str()?;
+                (provider == provider_id).then(|| resume.to_owned())
+            });
         let params = StartSessionParams {
             thread_id,
             run_id,
             cwd,
             model_id,
             runtime_mode,
-            resume_id: None,
+            resume_id,
         };
         let session: Arc<dyn ProviderSession> = match provider.start_session(params, event_tx).await
         {
@@ -163,6 +176,14 @@ impl ProviderRuntime {
                 return Ok(());
             }
         };
+        if let Some(resume_id) = session.resume_id() {
+            let payload = serde_json::json!({
+                "providerId": provider_id,
+                "resumeId": resume_id,
+            })
+            .to_string();
+            let _ = self.store.set_meta(resume_key, payload).await;
+        }
 
         let active = Arc::new(ActiveSession {
             session: Arc::clone(&session),

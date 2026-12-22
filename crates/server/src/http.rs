@@ -593,6 +593,40 @@ async fn dispatch(
             let detail = thread_detail(state, params.thread_id).await?;
             to_value(&detail.summary)
         }
+        Method::ThreadArchive => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: rucher_protocol::ThreadArchiveParams = parse_params(request)?;
+            let detail = thread_detail(state, params.thread_id).await?;
+            if detail.summary.active_run.is_some() {
+                return Err(protocol_error(
+                    ErrorCode::InvalidState,
+                    "thread occupé par un run actif",
+                ));
+            }
+            if let Some(worktree) = &detail.summary.worktree {
+                let projections = state.store.load_projections().await.map_err(store_error)?;
+                let project = projections
+                    .projects
+                    .into_iter()
+                    .find(|project| project.id == detail.summary.project_id)
+                    .ok_or_else(|| {
+                        protocol_error(ErrorCode::NotFound, "projet du thread introuvable")
+                    })?;
+                state
+                    .vcs
+                    .remove_worktree(&project, params.thread_id, params.force)
+                    .await
+                    .map_err(vcs_error)?;
+                let _ = worktree;
+            }
+            state
+                .orchestrator
+                .archive_thread(params.thread_id)
+                .await
+                .map_err(orchestrator_error)?;
+            let detail = thread_detail(state, params.thread_id).await?;
+            to_value(&detail.summary)
+        }
         Method::PermissionRespond => {
             check_scopes(scopes, Scopes::OPERATE)?;
             let params: PermissionRespondParams = parse_params(request)?;

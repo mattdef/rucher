@@ -2,7 +2,6 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use rucher_providers::{ProviderRegistry, ProvidersConfig};
@@ -40,10 +39,12 @@ enum Commands {
 
 #[derive(Debug, clap::Args)]
 struct ServeArgs {
-    #[arg(long, default_value = "127.0.0.1")]
-    host: String,
-    #[arg(long, default_value_t = 7878)]
-    port: u16,
+    /// Défaut : config.toml [server].host puis 127.0.0.1
+    #[arg(long)]
+    host: Option<String>,
+    /// Défaut : config.toml [server].port puis 7878
+    #[arg(long)]
+    port: Option<u16>,
     #[arg(long)]
     data_dir: Option<PathBuf>,
 }
@@ -80,44 +81,50 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 }
 
-async fn cmd_default() -> Result<(), Box<dyn Error>> {
-    let data_dir = resolve_data_dir()?;
-    let info_path = server_json_path(&data_dir);
-    let mut spawned: Option<std::process::Child> = None;
-    if !info_path.exists() {
-        let exe = std::env::current_exe()?;
-        let child = std::process::Command::new(exe).arg("serve").spawn()?;
-        spawned = Some(child);
-        for _ in 0..60 {
-            if info_path.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-    let result = async {
-        if !info_path.exists() {
-            return Err(fail("serveur local introuvable après démarrage"));
-        }
-        let info = read_server_info(&info_path)?;
-        let addr = format!("127.0.0.1:{}", info.port);
-        rucher_tui::run_attach(&addr, &info.admin_token).await
-    }
-    .await;
-    if let Some(mut child) = spawned {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    result
+#[derive(Debug, Default, serde::Deserialize)]
+struct ServerSection {
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
 }
 
-async fn cmd_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
-    let data_dir = match args.data_dir {
-        Some(path) => path,
-        None => resolve_data_dir()?,
-    };
-    let _lock = InstanceLock::acquire(&data_dir)?;
+#[derive(Debug, Default, serde::Deserialize)]
+struct FileConfig {
+    #[serde(default)]
+    server: ServerSection,
+}
 
+fn load_server_defaults(
+    path: &std::path::Path,
+) -> Result<(Option<String>, Option<u16>), Box<dyn Error>> {
+    if !path.exists() {
+        return Ok((None, None));
+    }
+    let config: FileConfig = toml::from_str(&std::fs::read_to_string(path)?)
+        .map_err(|err| fail(format!("config invalide: {err}")))?;
+    Ok((config.server.host, config.server.port))
+}
+
+struct LocalServer {
+    addr: std::net::SocketAddr,
+    listener: TcpListener,
+    state: Arc<AppState>,
+    orchestrator: Orchestrator,
+    provider_handles: rucher_server::WorkerHandles,
+    vcs_handles: rucher_server::WorkerHandles,
+    shutdown: CancellationToken,
+    admin_token: String,
+    info_path: PathBuf,
+    _lock: InstanceLock,
+}
+
+async fn start_local_server(
+    data_dir: PathBuf,
+    host: String,
+    port: u16,
+) -> Result<LocalServer, Box<dyn Error>> {
+    let lock = InstanceLock::acquire(&data_dir)?;
     let config_path = resolve_config_path()?;
     let providers_config = if config_path.exists() {
         ProvidersConfig::from_toml_str(&std::fs::read_to_string(&config_path)?)?
@@ -135,7 +142,6 @@ async fn cmd_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     let store = Store::open(database_path(&data_dir))?;
     let vcs = Arc::new(Vcs::new(data_dir.join("worktrees")));
     let orchestrator = Orchestrator::start(store.clone()).await?;
-
     let runtime = Arc::new(ProviderRuntime::new(
         registry.clone(),
         orchestrator.clone(),
@@ -169,10 +175,10 @@ async fn cmd_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         Arc::new(auth),
     ));
 
-    let listener = match TcpListener::bind((args.host.as_str(), args.port)).await {
+    let listener = match TcpListener::bind((host.as_str(), port)).await {
         Ok(listener) => listener,
-        Err(err) if args.port != 0 && err.kind() == std::io::ErrorKind::AddrInUse => {
-            TcpListener::bind((args.host.as_str(), 0)).await?
+        Err(err) if port != 0 && err.kind() == std::io::ErrorKind::AddrInUse => {
+            TcpListener::bind((host.as_str(), 0)).await?
         }
         Err(err) => return Err(Box::new(err)),
     };
@@ -183,37 +189,113 @@ async fn cmd_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         &ServerInfo {
             port: addr.port(),
             pid: std::process::id(),
-            admin_token,
+            admin_token: admin_token.clone(),
         },
     )?;
-    println!(
-        "Rucher écoute sur http://{addr} (ws://{addr}/ws) — données : {}",
-        data_dir.display()
-    );
-
-    let signal_orchestrator = orchestrator.clone();
-    let signal_shutdown = shutdown.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            publish_stopping(&signal_orchestrator, Some("signal".to_owned()));
-            signal_shutdown.cancel();
-        }
-    });
-
-    let wait_shutdown = {
-        let token = shutdown.clone();
-        async move { token.cancelled().await }
-    };
-    let serve_result = serve_with_shutdown(listener, state, wait_shutdown).await;
-
-    provider_handles.shutdown().await;
-    vcs_handles.shutdown().await;
-    let _ = orchestrator.shutdown().await;
-    let _ = std::fs::remove_file(&info_path);
-    serve_result?;
-    Ok(())
+    Ok(LocalServer {
+        addr,
+        listener,
+        state,
+        orchestrator,
+        provider_handles,
+        vcs_handles,
+        shutdown,
+        admin_token,
+        info_path,
+        _lock: lock,
+    })
 }
 
+impl LocalServer {
+    fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
+    fn cancellation(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
+    async fn run(self) -> Result<(), Box<dyn Error>> {
+        println!(
+            "Rucher écoute sur http://{} (ws://{}/ws)",
+            self.addr, self.addr
+        );
+        let LocalServer {
+            listener,
+            state,
+            orchestrator,
+            provider_handles,
+            vcs_handles,
+            shutdown,
+            info_path,
+            _lock,
+            ..
+        } = self;
+        let signal_orchestrator = orchestrator.clone();
+        let signal_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                publish_stopping(&signal_orchestrator, Some("signal".to_owned()));
+                signal_shutdown.cancel();
+            }
+        });
+        let wait_shutdown = {
+            let token = shutdown.clone();
+            async move { token.cancelled().await }
+        };
+        let serve_result = serve_with_shutdown(listener, state, wait_shutdown).await;
+        provider_handles.shutdown().await;
+        vcs_handles.shutdown().await;
+        let _ = orchestrator.shutdown().await;
+        let _ = std::fs::remove_file(&info_path);
+        drop(_lock);
+        serve_result?;
+        Ok(())
+    }
+}
+
+async fn cmd_default() -> Result<(), Box<dyn Error>> {
+    let data_dir = resolve_data_dir()?;
+    let info_path = server_json_path(&data_dir);
+    if info_path.exists() {
+        let info = read_server_info(&info_path)?;
+        return rucher_tui::run_attach(&format!("127.0.0.1:{}", info.port), &info.admin_token)
+            .await;
+    }
+    let (cfg_host, cfg_port) = load_server_defaults(&resolve_config_path()?)?;
+    let server = start_local_server(
+        data_dir,
+        cfg_host.unwrap_or_else(|| "127.0.0.1".to_owned()),
+        cfg_port.unwrap_or(7878),
+    )
+    .await?;
+    let addr = format!("127.0.0.1:{}", server.port());
+    let token = server.admin_token.clone();
+    let cancel = server.cancellation();
+    let handle = tokio::spawn(async move {
+        if let Err(err) = server.run().await {
+            eprintln!("serveur local arrêté: {err}");
+        }
+    });
+    let result = rucher_tui::run_attach(&addr, &token).await;
+    cancel.cancel();
+    let _ = handle.await;
+    result
+}
+
+async fn cmd_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
+    let data_dir = match args.data_dir {
+        Some(path) => path,
+        None => resolve_data_dir()?,
+    };
+    let (cfg_host, cfg_port) = load_server_defaults(&resolve_config_path()?)?;
+    let host = args
+        .host
+        .or(cfg_host)
+        .unwrap_or_else(|| "127.0.0.1".to_owned());
+    let port = args.port.or(cfg_port).unwrap_or(7878);
+    start_local_server(data_dir, host, port).await?.run().await
+}
 async fn http_post_json(
     addr: &str,
     path: &str,
@@ -282,18 +364,57 @@ async fn cmd_attach(args: AttachArgs) -> Result<(), Box<dyn Error>> {
         if status != 200 {
             return Err(fail(format!("pairing refusé (HTTP {status}) : {body}")));
         }
-        body["token"]
+        let token = body["token"]
             .as_str()
             .ok_or_else(|| fail("réponse sans jeton"))?
-            .to_owned()
+            .to_owned();
+        save_stored_token(&args.address, &token)?;
+        token
     } else if let Some(token) = args.token {
         token
+    } else if let Some(token) = load_stored_token(&args.address)? {
+        token
     } else {
-        return Err(fail("--token ou --pair <code> est requis"));
+        return Err(fail(
+            "--token ou --pair <code> est requis (aucun jeton mémorisé)",
+        ));
     };
 
-    let _ = &token;
     rucher_tui::run_attach(&args.address, &token).await
+}
+
+fn tokens_path() -> Result<PathBuf, Box<dyn Error>> {
+    Ok(resolve_data_dir()?.join("tokens.json"))
+}
+
+fn load_stored_token(addr: &str) -> Result<Option<String>, Box<dyn Error>> {
+    let path = tokens_path()?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let map: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(&std::fs::read_to_string(&path)?).unwrap_or_default();
+    Ok(map.get(addr).cloned())
+}
+
+fn save_stored_token(addr: &str, token: &str) -> Result<(), Box<dyn Error>> {
+    let path = tokens_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut map: std::collections::BTreeMap<String, String> = if path.exists() {
+        serde_json::from_str(&std::fs::read_to_string(&path)?).unwrap_or_default()
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    map.insert(addr.to_owned(), token.to_owned());
+    std::fs::write(&path, serde_json::to_string_pretty(&map)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 fn cmd_doctor() -> Result<(), Box<dyn Error>> {
