@@ -18,9 +18,17 @@ args = ["--acp"]
 
 [providers.codex]
 enabled = true
-command = "codex"
+# command absent ou "auto" : auto-détection (recommandé)
+# ordre : command explicite > PATH (codex) > alias WindowsApps > package Store
+# OpenAI.Codex (version la plus récente) > bundles macOS
+# command = "codex"                                  # force le PATH
+# command = 'C:\...\codex.exe'                       # force un binaire précis
 args = ["app-server"]
 ```
+
+`rucher doctor` affiche la source retenue (`config`, `path`, `windows-alias`, `windows-store`, `macos-app`).
+Si le package Store est mis à jour, le chemin versionné change : en mode `auto`, Rucher relit le
+package au probe/au démarrage suivant (et retente une résolution si le binaire a disparu).
 
 - `acp` lance `command` + `args` en JSON-RPC 2.0 sur stdio (handshake `initialize`, `session/new`/`session/load`, `session/prompt`).
 - `codex` lance `codex app-server` (ou `command`/`args`) : `initialize`, `thread/start`/`thread/resume`, `turn/start`, `turn/interrupt`.

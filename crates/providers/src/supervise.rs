@@ -230,26 +230,5 @@ impl Drop for SupervisedChild {
 
 /// Vrai si `program` est résolvable (chemin direct ou via `PATH`).
 pub(crate) fn command_exists(program: &str) -> bool {
-    let path = Path::new(program);
-    if program.contains('/') || program.contains('\\') {
-        return path.is_file();
-    }
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&paths).any(|dir| {
-        if dir.join(program).is_file() {
-            return true;
-        }
-        #[cfg(windows)]
-        {
-            ["exe", "cmd", "bat", "com"]
-                .iter()
-                .any(|ext| dir.join(format!("{program}.{ext}")).is_file())
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
-    })
+    crate::binary::find_in_path(program).is_some()
 }

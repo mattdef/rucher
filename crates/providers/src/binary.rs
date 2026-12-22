@@ -1,0 +1,276 @@
+//! Résolution du binaire Codex : configuration explicite, `PATH`, alias Store,
+//! package Windows Store `OpenAI.Codex`, bundles macOS.
+
+use std::path::{Path, PathBuf};
+
+/// Commande résolue et sa provenance (`config`, `path`, `windows-alias`,
+/// `windows-store`, `macos-app`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCommand {
+    pub program: String,
+    pub source: &'static str,
+}
+
+/// Cherche `program` dans le `PATH` (gère `PATHEXT` sous Windows).
+pub fn find_in_path(program: &str) -> Option<PathBuf> {
+    let path = Path::new(program);
+    if program.contains('/') || program.contains('\\') {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        let direct = dir.join(program);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        #[cfg(windows)]
+        if path.extension().is_none() {
+            let exts =
+                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+            for ext in exts.split(';') {
+                let ext = ext.trim();
+                if ext.is_empty() {
+                    continue;
+                }
+                let candidate = dir.join(format!("{program}{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_explicit(command: &str) -> Result<ResolvedCommand, String> {
+    let command = command.trim();
+    let path = Path::new(command);
+    if command.contains('/') || command.contains('\\') || path.is_absolute() {
+        if path.is_file() {
+            return Ok(ResolvedCommand {
+                program: command.to_owned(),
+                source: "config",
+            });
+        }
+        return Err(format!("binaire Codex introuvable: {command}"));
+    }
+    if let Some(found) = find_in_path(command) {
+        return Ok(ResolvedCommand {
+            program: found.to_string_lossy().into_owned(),
+            source: "config",
+        });
+    }
+    Err(format!("binaire Codex introuvable: {command}"))
+}
+
+/// Résout le binaire Codex.
+///
+/// `configured` : chemin/nom explicite, ou `None`/`"auto"` pour l'auto-détection.
+/// En mode auto : `PATH` → alias `WindowsApps\codex.exe` → package Store
+/// `OpenAI.Codex` (version la plus récente) → bundles macOS.
+pub fn resolve_codex_command(configured: Option<&str>) -> Result<ResolvedCommand, String> {
+    if let Some(command) = configured
+        .map(str::trim)
+        .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"))
+    {
+        return resolve_explicit(command);
+    }
+
+    let mut attempts: Vec<&str> = Vec::new();
+    if let Some(found) = find_in_path("codex") {
+        return Ok(ResolvedCommand {
+            program: found.to_string_lossy().into_owned(),
+            source: "path",
+        });
+    }
+    attempts.push("PATH");
+
+    #[cfg(windows)]
+    {
+        if let Some(resolved) = resolve_windows_alias() {
+            return Ok(resolved);
+        }
+        attempts.push("alias WindowsApps");
+        if let Some(exe) = discover_windows_store_codex() {
+            return Ok(ResolvedCommand {
+                program: exe.to_string_lossy().into_owned(),
+                source: "windows-store",
+            });
+        }
+        attempts.push("package Store OpenAI.Codex");
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(resolved) = resolve_macos_bundle() {
+            return Ok(resolved);
+        }
+        attempts.push("bundles macOS");
+    }
+
+    Err(format!(
+        "binaire Codex introuvable (essayé : {})",
+        attempts.join(", ")
+    ))
+}
+
+#[cfg(windows)]
+fn resolve_windows_alias() -> Option<ResolvedCommand> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let dir = PathBuf::from(local).join("Microsoft").join("WindowsApps");
+    for name in ["codex.exe", "codex.cmd", "codex.bat"] {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(ResolvedCommand {
+                program: candidate.to_string_lossy().into_owned(),
+                source: "windows-alias",
+            });
+        }
+    }
+    None
+}
+
+/// Clé de tri numérique des dossiers `OpenAI.Codex_<version>_<arch>__<publisher>`.
+#[cfg(any(windows, test))]
+fn package_version_key(name: &str) -> Vec<u64> {
+    name.strip_prefix("OpenAI.Codex_")
+        .and_then(|rest| rest.split('_').next())
+        .map(|version| {
+            version
+                .split('.')
+                .filter_map(|part| part.parse::<u64>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Découvre le `codex.exe` du package Windows Store `OpenAI.Codex` le plus récent.
+#[cfg(windows)]
+pub fn discover_windows_store_codex() -> Option<PathBuf> {
+    let mut candidates: Vec<(Vec<u64>, PathBuf)> = Vec::new();
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for key in ["ProgramFiles", "ProgramW6432"] {
+        if let Some(root) = std::env::var_os(key) {
+            let root = PathBuf::from(root);
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+    }
+    if roots.is_empty() {
+        roots.push(PathBuf::from(r"C:\Program Files"));
+    }
+    for root in roots {
+        let apps = root.join("WindowsApps");
+        let Ok(entries) = std::fs::read_dir(&apps) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("OpenAI.Codex_") {
+                continue;
+            }
+            let exe = entry.path().join("app").join("resources").join("codex.exe");
+            if exe.is_file() {
+                candidates.push((package_version_key(&name), exe));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    if let Some((_, exe)) = candidates.pop() {
+        return Some(exe);
+    }
+
+    // Fallback si `Program Files\WindowsApps` n'est pas lisible.
+    let powershell = std::env::var_os("SystemRoot")
+        .map(|root| {
+            PathBuf::from(root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+    let output = std::process::Command::new(powershell)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-AppxPackage -Name 'OpenAI.Codex' | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let location = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if location.is_empty() {
+        return None;
+    }
+    let exe = PathBuf::from(location)
+        .join("app")
+        .join("resources")
+        .join("codex.exe");
+    exe.is_file().then_some(exe)
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_bundle() -> Option<ResolvedCommand> {
+    let mut candidates = vec![
+        PathBuf::from("/Applications/ChatGPT.app/Contents/Resources/codex"),
+        PathBuf::from("/Applications/Codex.app/Contents/Resources/codex"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates
+            .push(PathBuf::from(home).join("Applications/ChatGPT.app/Contents/Resources/codex"));
+    }
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Some(ResolvedCommand {
+                program: candidate.to_string_lossy().into_owned(),
+                source: "macos-app",
+            });
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_versions_sort_numerically() {
+        assert!(
+            package_version_key("OpenAI.Codex_26.1218.5643.0_x64__p")
+                > package_version_key("OpenAI.Codex_9.9.0.0_x64__p")
+        );
+        assert!(
+            package_version_key("OpenAI.Codex_26.1218.5643.0_x64__p")
+                > package_version_key("OpenAI.Codex_26.1217.9999.9_x64__p")
+        );
+        assert!(package_version_key("autre").is_empty());
+    }
+
+    #[test]
+    fn explicit_path_wins_and_missing_explicit_errors() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let exe = dir.path().join("codex.exe");
+        std::fs::write(&exe, b"stub").unwrap();
+        let resolved = resolve_codex_command(Some(&exe.to_string_lossy())).unwrap();
+        assert_eq!(resolved.source, "config");
+        assert_eq!(Path::new(&resolved.program), exe);
+        let err = resolve_codex_command(Some("rucher-codex-inexistant-xyz")).unwrap_err();
+        assert!(err.contains("introuvable"));
+    }
+
+    #[test]
+    fn find_in_path_handles_absolute_paths() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("outil.exe");
+        std::fs::write(&file, b"stub").unwrap();
+        assert_eq!(find_in_path(&file.to_string_lossy()), Some(file.clone()));
+        assert_eq!(find_in_path("outil-inexistant-xyz"), None);
+    }
+}

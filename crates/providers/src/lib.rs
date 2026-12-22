@@ -4,6 +4,7 @@
 //! les noms et particularités des providers restent confinés dans cette crate.
 
 mod acp;
+mod binary;
 mod codex;
 mod error;
 mod fake;
@@ -15,6 +16,7 @@ mod traits;
 mod win_job;
 
 pub use acp::AcpProvider;
+pub use binary::{ResolvedCommand, find_in_path, resolve_codex_command};
 pub use codex::CodexProvider;
 pub use error::ProviderError;
 pub use fake::{FakeProvider, FakeScenario, FakeStep, FakeTurn, fake_provider_info};

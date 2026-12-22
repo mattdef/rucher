@@ -6,8 +6,9 @@ pub mod wire;
 mod tests;
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rucher_protocol::{
     ModelInfo, PermissionDecision, ProviderCapabilities, ProviderInfo, RuntimeMode,
@@ -16,68 +17,156 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::binary::{ResolvedCommand, resolve_codex_command};
 use crate::error::ProviderError;
 use crate::jsonrpc_stdio::{Incoming, JsonRpcError, RpcClient, RpcConnection, spawn_jsonrpc};
 use crate::registry::ProviderConfig;
-use crate::supervise::{SupervisedChild, command_exists};
+use crate::supervise::SupervisedChild;
 use crate::traits::{Provider, ProviderEvent, ProviderFuture, ProviderSession, StartSessionParams};
 
+const AUTO_REFRESH_TTL: Duration = Duration::from_secs(5);
+
+struct CodexCache {
+    resolved: Option<ResolvedCommand>,
+    detail: String,
+    last_attempt: Instant,
+}
+
+fn codex_info(available: bool, detail: Option<String>) -> ProviderInfo {
+    ProviderInfo {
+        id: "codex".to_owned(),
+        name: "Codex app-server".to_owned(),
+        available,
+        detail,
+        capabilities: ProviderCapabilities {
+            models: vec![ModelInfo::new("codex-default", "Codex (défaut)")],
+            resume: true,
+            permission_modes: vec![
+                RuntimeMode::ReadOnly,
+                RuntimeMode::Auto,
+                RuntimeMode::FullAccess,
+            ],
+            steering: false,
+            conversation_rollback: false,
+        },
+    }
+}
+
+fn update_cache(
+    cache: &Mutex<CodexCache>,
+    result: Result<ResolvedCommand, String>,
+) -> Result<ResolvedCommand, String> {
+    let mut guard = cache.lock().unwrap();
+    guard.last_attempt = Instant::now();
+    match &result {
+        Ok(resolved) => {
+            guard.resolved = Some(resolved.clone());
+            guard.detail = format!("source: {}", resolved.source);
+        }
+        Err(err) => {
+            guard.resolved = None;
+            guard.detail = err.clone();
+        }
+    }
+    result
+}
+
 /// Provider Codex app-server (`codex app-server` par défaut).
+///
+/// En mode `auto` (aucune `command` configurée), résout dynamiquement le binaire :
+/// `PATH` → alias `WindowsApps` → package Store `OpenAI.Codex` (version la plus
+/// récente) → bundles macOS. Le cache est revalidé si le chemin disparaît.
 pub struct CodexProvider {
-    command: String,
+    configured: Option<String>,
     args: Vec<String>,
-    info: ProviderInfo,
+    cache: Arc<Mutex<CodexCache>>,
 }
 
 impl CodexProvider {
+    /// Provider avec une commande explicite (chemin ou nom résolu dans `PATH`).
     pub fn new(command: impl Into<String>, mut args: Vec<String>) -> Self {
         let command = command.into();
         if args.is_empty() {
             args.push("app-server".to_owned());
         }
-        let available = command_exists(&command);
-        let detail = (!available).then(|| format!("binaire introuvable: {command}"));
-        let info = ProviderInfo {
-            id: "codex".to_owned(),
-            name: "Codex app-server".to_owned(),
-            available,
-            detail,
-            capabilities: ProviderCapabilities {
-                models: vec![ModelInfo::new("codex-default", "Codex (défaut)")],
-                resume: true,
-                permission_modes: vec![
-                    RuntimeMode::ReadOnly,
-                    RuntimeMode::Auto,
-                    RuntimeMode::FullAccess,
-                ],
-                steering: false,
-                conversation_rollback: false,
-            },
-        };
+        let configured = (!command.trim().is_empty()).then_some(command);
+        Self::with_configuration(configured, args)
+    }
+
+    /// Provider avec auto-détection du binaire Codex.
+    pub fn auto() -> Self {
+        Self::with_configuration(None, vec!["app-server".to_owned()])
+    }
+
+    fn with_configuration(configured: Option<String>, args: Vec<String>) -> Self {
+        let cache = Arc::new(Mutex::new(CodexCache {
+            resolved: None,
+            detail: String::new(),
+            last_attempt: Instant::now(),
+        }));
+        let initial = resolve_codex_command(configured.as_deref());
+        let _ = update_cache(&cache, initial);
         Self {
-            command,
+            configured,
             args,
-            info,
+            cache,
         }
     }
 
-    /// Construit depuis `[providers.codex]` ; commande par défaut `codex app-server`.
+    /// Construit depuis `[providers.codex]` ; `command` absent ou `"auto"` →
+    /// auto-détection, sinon commande explicite.
     pub fn from_config(config: &ProviderConfig) -> Self {
-        Self::new(
-            config.command.clone().unwrap_or_else(|| "codex".to_owned()),
-            config.args.clone(),
-        )
+        let configured = config
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"))
+            .map(str::to_owned);
+        let mut args = config.args.clone();
+        if args.is_empty() {
+            args.push("app-server".to_owned());
+        }
+        Self::with_configuration(configured, args)
     }
 
-    /// Commande et arguments effectivement lancés (diagnostic/doctor).
+    /// Commande configurée (`"auto"` si auto-détection) et arguments.
     pub fn command_line(&self) -> (&str, &[String]) {
-        (&self.command, &self.args)
+        (self.configured.as_deref().unwrap_or("auto"), &self.args)
+    }
+
+    /// Provenance du binaire résolu (`config`, `path`, `windows-alias`,
+    /// `windows-store`, `macos-app`).
+    pub fn resolution_source(&self) -> Option<&'static str> {
+        self.refresh_if_needed();
+        self.cache
+            .lock()
+            .unwrap()
+            .resolved
+            .as_ref()
+            .map(|resolved| resolved.source)
+    }
+
+    fn refresh_if_needed(&self) {
+        let needs = {
+            let guard = self.cache.lock().unwrap();
+            match &guard.resolved {
+                Some(resolved) => !Path::new(&resolved.program).is_file(),
+                None => guard.last_attempt.elapsed() >= AUTO_REFRESH_TTL,
+            }
+        };
+        if !needs {
+            return;
+        }
+        let result = resolve_codex_command(self.configured.as_deref());
+        let _ = update_cache(&self.cache, result);
     }
 }
 
 impl Provider for CodexProvider {
     fn info(&self) -> ProviderInfo {
-        self.info.clone()
+        self.refresh_if_needed();
+        let guard = self.cache.lock().unwrap();
+        codex_info(guard.resolved.is_some(), Some(guard.detail.clone()))
     }
 
     fn start_session(
@@ -85,25 +174,37 @@ impl Provider for CodexProvider {
         params: StartSessionParams,
         events: mpsc::UnboundedSender<ProviderEvent>,
     ) -> ProviderFuture<'_, Result<Box<dyn ProviderSession>, ProviderError>> {
-        let command = self.command.clone();
+        let configured = self.configured.clone();
         let args = self.args.clone();
-        let info = self.info.clone();
+        let cache = Arc::clone(&self.cache);
         Box::pin(async move {
-            if !info.available {
-                return Err(ProviderError::Unavailable(
-                    info.detail
-                        .unwrap_or_else(|| format!("Codex indisponible: {command}")),
-                ));
-            }
-            let (supervisor, pipes) =
-                SupervisedChild::spawn(&command, &args, Some(params.cwd.as_path())).await?;
+            // Résolution fraîche à chaque session : suit une mise à jour du package Store.
+            let mut resolved = update_cache(&cache, resolve_codex_command(configured.as_deref()))
+                .map_err(ProviderError::Unavailable)?;
+            let cwd = params.cwd.clone();
+            let spawn_result =
+                SupervisedChild::spawn(&resolved.program, &args, Some(cwd.as_path())).await;
+            let (supervisor, pipes) = match spawn_result {
+                Ok(pair) => pair,
+                Err(first_error) => {
+                    // Le binaire a pu être remplacé entre la résolution et le spawn.
+                    let retry = update_cache(&cache, resolve_codex_command(configured.as_deref()));
+                    match retry {
+                        Ok(again) if again.program != resolved.program => {
+                            resolved = again;
+                            SupervisedChild::spawn(&resolved.program, &args, Some(cwd.as_path()))
+                                .await?
+                        }
+                        _ => return Err(first_error),
+                    }
+                }
+            };
             let conn = spawn_jsonrpc(pipes.stdout, pipes.stdin);
             let session = CodexSession::connect(conn, Some(supervisor), events, &params).await?;
             Ok(Box::new(session) as Box<dyn ProviderSession>)
         })
     }
 }
-
 struct CodexState {
     thread_id: String,
     turn_id: Option<String>,

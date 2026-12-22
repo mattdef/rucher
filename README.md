@@ -74,6 +74,7 @@ Prérequis : Rust stable `1.99.1` (épinglé par `rust-toolchain.toml`), `git` ;
 - Reprise provider : l’identifiant de conversation (fake/ACP/Codex) est persisté par thread dans `meta` et repassé en `resume_id` au run suivant ; rollback conversationnel : hook appelé avant Git (succès par défaut, adaptateurs réels à câbler).
 - Archivage RPC `thread.archive`, purge des vieux checkpoints (10/thread) et des effets outbox terminés ; stderr provider pas encore remonté dans l’activité.
 - Adaptateurs ACP/Codex validés par fixtures ; tests réels `#[ignore]` fournis. Codex réel testé sur Windows le 22/12/2026 (Codex CLI 0.180.0-alpha.5/WindowsApps) : tour simple OK, exécution de commande PowerShell + création de fichier en `FullAccess` OK, scénario Rucher complet (orchestrateur → Codex → fichier dans worktree → checkpoint Git → commit) OK. En mode `Auto`/`workspace-write`, la même commande a échoué sous le sandbox Windows de Codex (aucune approbation demandée) ; privilégier `FullAccess` ou vérifier le sandbox Codex sur la machine.
+- **Résolution auto du binaire Codex** : sans `command` (ou `command = "auto"`), Rucher résout `config explicite > PATH > alias WindowsApps > package Store OpenAI.Codex (version la plus récente) > bundles macOS`, revalide si le chemin disparaît et retente après échec de spawn. `rucher doctor` affiche la source (`windows-store` sur cette machine).
 - La CI multi-OS est poussée : `ubuntu-latest` et `windows-latest` verts, `macos-latest` annulé par l'infrastructure (pas d'échec de step).
 
 ## Licence

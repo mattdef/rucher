@@ -327,11 +327,12 @@ async fn fixture_turn_failed_maps_error_message() {
 #[tokio::test]
 #[ignore = "lance réellement Codex app-server (chatgpt connecté requis)"]
 async fn real_codex_simple_turn() {
-    let Ok(command) = std::env::var("RUCHER_TEST_CODEX_COMMAND") else {
-        eprintln!("RUCHER_TEST_CODEX_COMMAND non défini : test ignoré");
-        return;
+    let provider = match std::env::var("RUCHER_TEST_CODEX_COMMAND") {
+        Ok(command) if !command.trim().is_empty() && !command.eq_ignore_ascii_case("auto") => {
+            CodexProvider::new(command, vec!["app-server".to_owned()])
+        }
+        _ => CodexProvider::auto(),
     };
-    let provider = CodexProvider::new(command, vec!["app-server".to_owned()]);
     assert!(provider.info().available, "{:?}", provider.info().detail);
     let cwd = std::env::var("RUCHER_TEST_CODEX_CWD")
         .map(PathBuf::from)
