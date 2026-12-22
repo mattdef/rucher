@@ -39,6 +39,14 @@ impl AcpProvider {
         Self::with_identity("vibe", "Mistral Vibe", "vibe", command, args, false)
     }
 
+    /// Provider OpenCode (`opencode acp`), avec reprise `session/load`.
+    pub fn opencode(command: impl Into<String>, mut args: Vec<String>) -> Self {
+        if args.is_empty() {
+            args.push("acp".to_owned());
+        }
+        Self::with_identity("opencode", "OpenCode", "opencode", command, args, true)
+    }
+
     fn with_identity(
         id: &str,
         name: &str,
@@ -151,22 +159,39 @@ impl AcpSession {
             .map_err(|err| rpc_error("initialize", err))?;
 
         let session_id = if let Some(resume_id) = params.resume_id.clone() {
-            client
+            let loaded = client
                 .request(
                     wire::SESSION_LOAD,
                     wire::session_load_params(&resume_id, &cwd),
                 )
                 .await
                 .map_err(|err| rpc_error("session/load", err))?;
+            if let Some(mode) = wire::select_mode_value(&loaded, params.runtime_mode) {
+                let _ = client
+                    .request(
+                        wire::SESSION_SET_CONFIG_OPTION,
+                        wire::session_set_config_option_params(&resume_id, "mode", &mode),
+                    )
+                    .await;
+            }
             resume_id
         } else {
             let result = client
                 .request(wire::SESSION_NEW, wire::session_new_params(&cwd))
                 .await
                 .map_err(|err| rpc_error("session/new", err))?;
-            wire::extract_session_id(&result).ok_or_else(|| {
+            let session_id = wire::extract_session_id(&result).ok_or_else(|| {
                 ProviderError::Protocol("ACP session/new sans sessionId".to_owned())
-            })?
+            })?;
+            if let Some(mode) = wire::select_mode_value(&result, params.runtime_mode) {
+                let _ = client
+                    .request(
+                        wire::SESSION_SET_CONFIG_OPTION,
+                        wire::session_set_config_option_params(&session_id, "mode", &mode),
+                    )
+                    .await;
+            }
+            session_id
         };
 
         let state = Arc::new(Mutex::new(AcpState {

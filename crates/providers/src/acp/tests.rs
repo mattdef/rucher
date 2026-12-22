@@ -429,6 +429,197 @@ async fn probe_vibe_acp_handshake() {
     session.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+#[ignore = "lance réellement `opencode acp` (OpenCode installé/authentifié requis)"]
+async fn real_opencode_acp_simple_turn() {
+    let program = match std::env::var("RUCHER_TEST_OPENCODE_COMMAND") {
+        Ok(command) if !command.trim().is_empty() && !command.eq_ignore_ascii_case("auto") => {
+            command
+        }
+        _ => {
+            crate::binary::resolve_opencode_command(None)
+                .expect("opencode introuvable")
+                .program
+        }
+    };
+    let provider = AcpProvider::opencode(program, vec!["acp".to_owned()]);
+    assert!(
+        provider.info().available,
+        "opencode introuvable: {:?}",
+        provider.info().detail
+    );
+    let dir = tempfile::TempDir::new().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut session_params = params(None);
+    session_params.cwd = dir.path().to_path_buf();
+    let session = provider
+        .start_session(session_params, tx)
+        .await
+        .expect("start_session ACP OpenCode réel");
+    session
+        .send_turn("Réponds uniquement par le mot OK.".to_owned())
+        .await
+        .expect("send_turn OpenCode");
+    let mut events = Vec::new();
+    let result = timeout(Duration::from_secs(180), async {
+        while let Some(event) = rx.recv().await {
+            eprintln!("opencode event: {event:?}");
+            match &event {
+                ProviderEvent::PermissionRequested { id, .. } => {
+                    session
+                        .respond_permission(id, PermissionDecision::AllowOnce)
+                        .await
+                        .expect("respond_permission");
+                }
+                ProviderEvent::TurnCompleted { .. } | ProviderEvent::TurnFailed { .. } => {
+                    events.push(event);
+                    break;
+                }
+                _ => events.push(event),
+            }
+        }
+    })
+    .await;
+    let _ = session.shutdown().await;
+    result.expect("timeout OpenCode ACP");
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::TurnCompleted { .. })),
+        "aucun TurnCompleted OpenCode: {events:?}"
+    );
+    let text: String = events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::TextDelta(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        text.to_uppercase().contains("OK"),
+        "texte OpenCode: {text:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "lance réellement `opencode acp` avec outil/permission"]
+async fn real_opencode_acp_tool_command_on_machine() {
+    let program = match std::env::var("RUCHER_TEST_OPENCODE_COMMAND") {
+        Ok(command) if !command.trim().is_empty() && !command.eq_ignore_ascii_case("auto") => {
+            command
+        }
+        _ => {
+            crate::binary::resolve_opencode_command(None)
+                .expect("opencode introuvable")
+                .program
+        }
+    };
+    let provider = AcpProvider::opencode(program, vec!["acp".to_owned()]);
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "fichier de test\n").unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut session_params = params(None);
+    session_params.cwd = dir.path().to_path_buf();
+    let session = provider
+        .start_session(session_params, tx)
+        .await
+        .expect("start_session OpenCode réel");
+    session
+        .send_turn(
+            "Dans le répertoire courant, crée le fichier opencode_real_test.txt contenant exactement OK \
+             avec une commande shell, puis réponds DONE."
+                .to_owned(),
+        )
+        .await
+        .expect("send_turn OpenCode");
+    let mut approvals = 0usize;
+    let result = timeout(Duration::from_secs(180), async {
+        while let Some(event) = rx.recv().await {
+            eprintln!("opencode tool event: {event:?}");
+            match &event {
+                ProviderEvent::PermissionRequested { id, .. } => {
+                    approvals += 1;
+                    session
+                        .respond_permission(id, PermissionDecision::AllowOnce)
+                        .await
+                        .expect("respond_permission");
+                }
+                ProviderEvent::TurnCompleted { .. } | ProviderEvent::TurnFailed { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    let _ = session.shutdown().await;
+    result.expect("timeout OpenCode outil");
+    let created = dir.path().join("opencode_real_test.txt");
+    eprintln!(
+        "approvals={approvals}, file_exists={}, content={:?}",
+        created.exists(),
+        std::fs::read_to_string(&created).ok()
+    );
+    assert!(
+        created.exists(),
+        "OpenCode n'a pas créé le fichier via commande"
+    );
+    assert_eq!(std::fs::read_to_string(&created).unwrap().trim(), "OK");
+}
+
+#[tokio::test]
+#[ignore = "sonde réelle `opencode acp` (session/load)"]
+async fn probe_opencode_acp_session_load() {
+    let program = match std::env::var("RUCHER_TEST_OPENCODE_COMMAND") {
+        Ok(command) if !command.trim().is_empty() && !command.eq_ignore_ascii_case("auto") => {
+            command
+        }
+        _ => {
+            crate::binary::resolve_opencode_command(None)
+                .expect("opencode introuvable")
+                .program
+        }
+    };
+    let provider = AcpProvider::opencode(program, vec!["acp".to_owned()]);
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut session_params = params(None);
+    session_params.cwd = dir.path().to_path_buf();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = provider
+        .start_session(session_params.clone(), tx)
+        .await
+        .expect("session OpenCode");
+    let resume_id = session.resume_id().expect("sessionId OpenCode");
+    session
+        .send_turn("Réponds uniquement par OK.".to_owned())
+        .await
+        .unwrap();
+    let _ = timeout(Duration::from_secs(120), async {
+        while let Some(event) = rx.recv().await {
+            if matches!(
+                event,
+                ProviderEvent::TurnCompleted { .. } | ProviderEvent::TurnFailed { .. }
+            ) {
+                break;
+            }
+        }
+    })
+    .await;
+    session.shutdown().await.unwrap();
+
+    session_params.resume_id = Some(resume_id.clone());
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let resumed = provider.start_session(session_params, tx2).await;
+    match resumed {
+        Ok(session) => {
+            eprintln!("opencode session/load OK: {resume_id}");
+            session.shutdown().await.unwrap();
+        }
+        Err(err) => {
+            eprintln!("opencode session/load ERREUR: {err}");
+            panic!("session/load OpenCode échoué: {err}");
+        }
+    }
+}
+
 #[test]
 fn missing_binary_marks_provider_unavailable() {
     let provider = AcpProvider::new("rucher-acp-binaire-inexistant-xyz", Vec::new());

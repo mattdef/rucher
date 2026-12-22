@@ -507,3 +507,12 @@ rucher/
 - Validation réelle : `probe_vibe_acp_handshake` (initialize + session/new + sessionId) OK en ~8 s ; `real_vibe_acp_simple_turn` atteint `session/prompt` puis échoue sur la clé `MISTRAL_API_KEY` invalide de `~/.vibe/.env` (« Invalid API key »). Aucune clé n'est stockée par Rucher ; mettre une clé valide (`vibe --setup` ou `~/.vibe/.env`) pour valider un tour complet.
 - `rucher doctor` avec `[providers.vibe] enabled = true` affiche `provider vibe : disponible`.
 - Le `vibe-app-server` du bundle Desktop n'est pas un agent ACP et n'est pas utilisé.
+
+### Compatibilité OpenCode (23/12/2026)
+
+- OpenCode installé sur le PC (v2.6.7, npm global, `opencode.exe` sous `AppData\Roaming\npm\node_modules\@opencode\cli\bin`), agent ACP `opencode acp`.
+- Ajout du provider `opencode` (`AcpProvider::opencode`, nom `OpenCode`, modèle `opencode-default`, `resume=true`) ; auto-détection npm global Windows → PATH → `~/.opencode/bin`.
+- Modes ACP : lecture de `configOptions` (`id/category = mode`) ; `session/set_config_option` appliqué (`ReadOnly → plan`, `Auto/FullAccess → build`). Corrige le `default_agent = "plan"` de la config OpenCode locale qui empêchait les écritures.
+- `find_in_path` Windows corrigé : priorité aux extensions `PATHEXT` (évite de sélectionner le script npm sans extension).
+- Tests réels validés : `real_opencode_acp_simple_turn` (OK ~6 s), `real_opencode_acp_tool_command_on_machine` (outils `execute` + Permission, fichier `opencode_real_test.txt` = `OK` créé sur le PC), `probe_opencode_acp_session_load` (`session/load` OK).
+- `rucher doctor` avec `[providers.opencode] enabled = true` affiche `provider opencode : disponible`.

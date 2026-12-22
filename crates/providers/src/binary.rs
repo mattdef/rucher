@@ -19,23 +19,34 @@ pub fn find_in_path(program: &str) -> Option<PathBuf> {
     }
     let paths = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&paths) {
-        let direct = dir.join(program);
-        if direct.is_file() {
-            return Some(direct);
-        }
         #[cfg(windows)]
-        if path.extension().is_none() {
-            let exts =
-                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
-            for ext in exts.split(';') {
-                let ext = ext.trim();
-                if ext.is_empty() {
-                    continue;
+        {
+            if path.extension().is_none() {
+                let exts =
+                    std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+                for ext in exts.split(';') {
+                    let ext = ext.trim();
+                    if ext.is_empty() {
+                        continue;
+                    }
+                    let candidate = dir.join(format!("{program}{ext}"));
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
                 }
-                let candidate = dir.join(format!("{program}{ext}"));
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+                // Ne pas retenir un script sans extension (shim POSIX npm) sur Windows.
+                continue;
+            }
+            let candidate = dir.join(program);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let candidate = dir.join(program);
+            if candidate.is_file() {
+                return Some(candidate);
             }
         }
     }
@@ -162,6 +173,99 @@ pub fn resolve_vibe_acp_command(configured: Option<&str>) -> Result<ResolvedComm
         "binaire Vibe (vibe-acp) introuvable (essayé : {})",
         attempts.join(", ")
     ))
+}
+
+/// Résout le binaire OpenCode (commande `opencode acp`).
+///
+/// En mode auto : installation npm globale Windows (`node_modules/@opencode/cli/bin/opencode.exe`
+/// pointée par un shim `opencode.cmd` dans le `PATH`) → `PATH` → `~/.opencode/bin`.
+pub fn resolve_opencode_command(configured: Option<&str>) -> Result<ResolvedCommand, String> {
+    if let Some(command) = configured
+        .map(str::trim)
+        .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"))
+    {
+        let path = Path::new(command);
+        if command.contains('/') || command.contains('\\') || path.is_absolute() {
+            if path.is_file() {
+                return Ok(ResolvedCommand {
+                    program: command.to_owned(),
+                    source: "config",
+                });
+            }
+            return Err(format!("binaire OpenCode introuvable: {command}"));
+        }
+        if let Some(found) = find_in_path(command) {
+            return Ok(ResolvedCommand {
+                program: found.to_string_lossy().into_owned(),
+                source: "config",
+            });
+        }
+        return Err(format!("binaire OpenCode introuvable: {command}"));
+    }
+
+    let mut attempts: Vec<&str> = Vec::new();
+    #[cfg(windows)]
+    if let Some(exe) = discover_opencode_npm_exe() {
+        return Ok(ResolvedCommand {
+            program: exe.to_string_lossy().into_owned(),
+            source: "npm",
+        });
+    }
+    attempts.push("npm global");
+    if let Some(found) = find_in_path("opencode") {
+        return Ok(ResolvedCommand {
+            program: found.to_string_lossy().into_owned(),
+            source: "path",
+        });
+    }
+    attempts.push("PATH");
+    for key in ["USERPROFILE", "HOME"] {
+        if let Some(home) = std::env::var_os(key) {
+            let dir = PathBuf::from(home).join(".opencode").join("bin");
+            let names: &[&str] = if cfg!(windows) {
+                &["opencode.exe", "opencode.cmd", "opencode"]
+            } else {
+                &["opencode"]
+            };
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Ok(ResolvedCommand {
+                        program: candidate.to_string_lossy().into_owned(),
+                        source: "user-install",
+                    });
+                }
+            }
+        }
+    }
+    attempts.push("~/.opencode/bin");
+    Err(format!(
+        "binaire OpenCode introuvable (essayé : {})",
+        attempts.join(", ")
+    ))
+}
+
+#[cfg(windows)]
+fn discover_opencode_npm_exe() -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        let has_shim = ["opencode.cmd", "opencode.ps1", "opencode"]
+            .iter()
+            .any(|shim| dir.join(shim).is_file());
+        if !has_shim {
+            continue;
+        }
+        let exe = dir
+            .join("node_modules")
+            .join("@opencode")
+            .join("cli")
+            .join("bin")
+            .join("opencode.exe");
+        if exe.is_file() {
+            return Some(exe);
+        }
+    }
+    None
 }
 
 fn discover_vibe_uv_acp() -> Option<PathBuf> {
@@ -355,6 +459,18 @@ mod tests {
         assert_eq!(resolved.source, "config");
         assert_eq!(Path::new(&resolved.program), exe);
         let err = resolve_vibe_acp_command(Some("vibe-acp-inexistant-xyz")).unwrap_err();
+        assert!(err.contains("introuvable"));
+    }
+
+    #[test]
+    fn opencode_explicit_resolution_and_missing_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let exe = dir.path().join("opencode.exe");
+        std::fs::write(&exe, b"stub").unwrap();
+        let resolved = resolve_opencode_command(Some(&exe.to_string_lossy())).unwrap();
+        assert_eq!(resolved.source, "config");
+        assert_eq!(Path::new(&resolved.program), exe);
+        let err = resolve_opencode_command(Some("opencode-inexistant-xyz")).unwrap_err();
         assert!(err.contains("introuvable"));
     }
 

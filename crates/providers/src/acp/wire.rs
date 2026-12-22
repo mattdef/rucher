@@ -1,6 +1,6 @@
 //! Noms de méthodes et mapping ACP → `ProviderEvent`, isolés du reste du code.
 
-use rucher_protocol::PermissionDecision;
+use rucher_protocol::{PermissionDecision, RuntimeMode};
 use serde_json::{Value, json};
 
 use crate::traits::ProviderEvent;
@@ -10,6 +10,7 @@ pub const SESSION_NEW: &str = "session/new";
 pub const SESSION_LOAD: &str = "session/load";
 pub const SESSION_PROMPT: &str = "session/prompt";
 pub const SESSION_CANCEL: &str = "session/cancel";
+pub const SESSION_SET_CONFIG_OPTION: &str = "session/set_config_option";
 pub const SESSION_UPDATE: &str = "session/update";
 pub const REQUEST_PERMISSION: &str = "session/request_permission";
 
@@ -41,6 +42,44 @@ pub fn prompt_params(session_id: &str, prompt: &str) -> Value {
 
 pub fn session_cancel_params(session_id: &str) -> Value {
     json!({ "sessionId": session_id })
+}
+
+pub fn session_set_config_option_params(session_id: &str, config_id: &str, value: &str) -> Value {
+    json!({
+        "sessionId": session_id,
+        "configId": config_id,
+        "value": value
+    })
+}
+
+/// Choisit le mode ACP (`configOptions` id/category `mode`) adapté au `RuntimeMode`
+/// Rucher : `ReadOnly` → `plan`, `Auto`/`FullAccess` → `build`/`code`/`default`.
+/// Retourne `None` si aucun mode applicable n'est proposé ou s'il est déjà courant.
+pub fn select_mode_value(result: &Value, runtime_mode: RuntimeMode) -> Option<String> {
+    let options = result.get("configOptions").and_then(Value::as_array)?;
+    let mode_option = options.iter().find(|option| {
+        option.get("id").and_then(Value::as_str) == Some("mode")
+            || option.get("category").and_then(Value::as_str) == Some("mode")
+    })?;
+    let current = mode_option
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let values: Vec<&str> = mode_option
+        .get("options")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|option| option.get("value").and_then(Value::as_str))
+        .collect();
+    let preferred: &[&str] = match runtime_mode {
+        RuntimeMode::ReadOnly => &["plan", "read-only", "ask"],
+        RuntimeMode::Auto | RuntimeMode::FullAccess => &["build", "code", "default", "auto"],
+    };
+    preferred
+        .iter()
+        .find(|candidate| values.contains(candidate))
+        .map(|candidate| (*candidate).to_owned())
+        .filter(|mode| mode != current)
 }
 
 pub fn extract_session_id(result: &Value) -> Option<String> {
@@ -223,6 +262,28 @@ mod tests {
             .is_empty()
         );
         assert!(map_session_update(&json!({"sessionUpdate": "futureUpdate"})).is_empty());
+    }
+
+    #[test]
+    fn selects_mode_from_config_options() {
+        let result = json!({
+            "sessionId": "s1",
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "currentValue": "plan",
+                "options": [
+                    {"name": "Plan", "value": "plan"},
+                    {"name": "Build", "value": "build"}
+                ]
+            }]
+        });
+        assert_eq!(
+            select_mode_value(&result, RuntimeMode::Auto),
+            Some("build".to_owned())
+        );
+        assert_eq!(select_mode_value(&result, RuntimeMode::ReadOnly), None);
+        assert!(select_mode_value(&json!({"sessionId": "s1"}), RuntimeMode::Auto).is_none());
     }
 
     #[test]

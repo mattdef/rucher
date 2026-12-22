@@ -74,6 +74,33 @@ args = []
   (`capabilities.resume = false`) : chaque run ouvre une nouvelle session Vibe ;
   Vibe conserve ses sessions dans `~/.vibe`.
 
+## OpenCode (ACP)
+
+OpenCode expose un agent ACP avec `opencode acp` (installé via npm/`opencode-ai`,
+authentifié par `opencode auth login`). Rucher le détecte automatiquement :
+
+- installation npm globale Windows (`node_modules/@opencode/cli/bin/opencode.exe`
+  pointée par un shim `opencode.cmd`/`opencode.ps1` dans le `PATH`) ;
+- sinon `opencode` dans le `PATH` ;
+- sinon `~/.opencode/bin/opencode(.exe)`.
+
+```toml
+[providers.opencode]
+enabled = true
+# command absent ou "auto" : détection automatique
+# args omis = ["acp"]
+args = ["acp"]
+```
+
+- **Modes** : OpenCode peut démarrer en mode `plan` (ex. `default_agent = "plan"` dans
+  `opencode.jsonc`). L’adaptateur ACP lit `configOptions` (`mode`) et applique
+  `session/set_config_option` : `ReadOnly` → `plan`, `Auto`/`FullAccess` → `build`.
+- **Modèle** : `opencode-default` côté Rucher = modèle/agent par défaut de la config
+  OpenCode (`session/new` renvoie aussi la liste des modèles dans `configOptions`,
+  non exposée pour l’instant dans le sélecteur Rucher).
+- **Reprise** : `session/load` est activé (`capabilities.resume = true`) et validé
+  sur OpenCode v2.6.7.
+
 ## Serveur
 
 ```toml

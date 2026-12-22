@@ -140,6 +140,25 @@ impl ProviderRegistry {
                 vibe_config.args.clone(),
             )));
         }
+        if let Some(opencode_config) = config.providers.get("opencode")
+            && opencode_config.enabled.unwrap_or(true)
+        {
+            let configured = opencode_config
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
+            let program = match crate::binary::resolve_opencode_command(configured) {
+                Ok(resolved) => resolved.program,
+                Err(_) => configured.unwrap_or("opencode").to_owned(),
+            };
+            let args = if opencode_config.args.is_empty() {
+                vec!["acp".to_owned()]
+            } else {
+                opencode_config.args.clone()
+            };
+            registry.register(Arc::new(AcpProvider::opencode(program, args)));
+        }
         Ok(registry)
     }
 }
