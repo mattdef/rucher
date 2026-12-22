@@ -16,7 +16,7 @@ mod traits;
 mod win_job;
 
 pub use acp::AcpProvider;
-pub use binary::{ResolvedCommand, find_in_path, resolve_codex_command};
+pub use binary::{ResolvedCommand, find_in_path, resolve_codex_command, resolve_vibe_acp_command};
 pub use codex::CodexProvider;
 pub use error::ProviderError;
 pub use fake::{FakeProvider, FakeScenario, FakeStep, FakeTurn, fake_provider_info};

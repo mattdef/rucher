@@ -50,6 +50,30 @@ type = "complete"
 usage = { inputTokens = 10, outputTokens = 4 }
 ```
 
+## Mistral Vibe (ACP)
+
+Vibe expose un agent ACP via `vibe-acp` (installé par `uv tool install mistral-vibe`,
+shims dans `~/.local/bin`, souvent absent du `PATH`). Rucher le détecte automatiquement
+en mode `auto` : `PATH` puis `~/.local/bin/vibe-acp(.exe)` et
+`%APPDATA%\uv\tools\mistral-vibe\{Scripts,bin}\vibe-acp.exe`. Le `vibe-app-server` du
+bundle Desktop n'est pas un agent ACP et n'est pas utilisé.
+
+```toml
+[providers.vibe]
+enabled = true
+# command absent ou "auto" : détection automatique de vibe-acp
+# command = 'C:\Users\moi\.local\bin\vibe-acp.exe'  # override explicite
+args = []
+```
+
+- Authentification : Rucher ne stocke aucun secret ; Vibe lit `MISTRAL_API_KEY` dans
+  `~/.vibe/.env` (ou via `vibe --setup`). Une clé invalide fait échouer les prompts
+  (`ACP prompt failed: ... Invalid API key`).
+- Modèle : `vibe-default` côté Rucher = modèle actif de `~/.vibe/config.toml`.
+- `session/load` (reprise conversationnelle) n'est pas activé pour Vibe
+  (`capabilities.resume = false`) : chaque run ouvre une nouvelle session Vibe ;
+  Vibe conserve ses sessions dans `~/.vibe`.
+
 ## Serveur
 
 ```toml

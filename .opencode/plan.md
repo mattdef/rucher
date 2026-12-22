@@ -498,3 +498,12 @@ rucher/
   - `server/tests/real_codex.rs` : orchestrateur + provider runtime + VCS avec Codex réel → fichier créé dans le worktree, checkpoint Git capturé (`real_rucher.txt` = `OK`), branche inchangée, commit via `rucher-vcs` (OK).
 - Correctif issu du test réel : fallback de `Vcs::remove_worktree(force)` (suppression du répertoire + `git worktree prune`) si `git worktree remove --force` échoue.
 - Schéma Codex généré localement (`app-server generate-json-schema`) et comparé : `initialize`, `thread/start`, `turn/start`, `turn/interrupt`, notifications `item/*`, approbations `*/requestApproval` conformes ; `model` omis quand `codex-default`.
+
+### Compatibilité Mistral Vibe (23/12/2026)
+
+- Vibe expose un agent ACP via `vibe-acp` (installé sur la machine avec `uv tool install mistral-vibe`, shims dans `~/.local/bin`).
+- Ajout du provider `vibe` (`AcpProvider::vibe`, `Mistral Vibe`, modèle `vibe-default`, `resume=false`) et résolution auto `PATH` → `~/.local/bin` → `%APPDATA%\uv\tools\mistral-vibe\{Scripts,bin}` ; override possible par `[providers.vibe] command`.
+- `ProviderRuntime` ne persiste/renvoie `resume_id` que si `capabilities.resume` est vrai.
+- Validation réelle : `probe_vibe_acp_handshake` (initialize + session/new + sessionId) OK en ~8 s ; `real_vibe_acp_simple_turn` atteint `session/prompt` puis échoue sur la clé `MISTRAL_API_KEY` invalide de `~/.vibe/.env` (« Invalid API key »). Aucune clé n'est stockée par Rucher ; mettre une clé valide (`vibe --setup` ou `~/.vibe/.env`) pour valider un tour complet.
+- `rucher doctor` avec `[providers.vibe] enabled = true` affiche `provider vibe : disponible`.
+- Le `vibe-app-server` du bundle Desktop n'est pas un agent ACP et n'est pas utilisé.

@@ -341,6 +341,94 @@ async fn fixture_cancel_sends_session_cancel_and_suppresses_completion() {
     session.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+#[ignore = "lance réellement vibe-acp (Vibe CLI authentifié requis)"]
+async fn real_vibe_acp_simple_turn() {
+    let exe = std::env::var("RUCHER_TEST_VIBE_ACP_COMMAND").unwrap_or_else(|_| {
+        let home = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".to_owned());
+        format!("{home}\\.local\\bin\\vibe-acp.exe")
+    });
+    let provider = AcpProvider::new(exe.clone(), Vec::new());
+    assert!(
+        provider.info().available,
+        "vibe-acp introuvable: {:?}",
+        provider.info().detail
+    );
+    let dir = tempfile::TempDir::new().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut session_params = params(None);
+    session_params.cwd = dir.path().to_path_buf();
+    let session = provider
+        .start_session(session_params, tx)
+        .await
+        .expect("start_session ACP Vibe réel");
+    session
+        .send_turn("Réponds uniquement par le mot OK.".to_owned())
+        .await
+        .expect("send_turn Vibe");
+    let mut events = Vec::new();
+    let result = timeout(Duration::from_secs(120), async {
+        while let Some(event) = rx.recv().await {
+            eprintln!("vibe event: {event:?}");
+            match &event {
+                ProviderEvent::PermissionRequested { id, .. } => {
+                    session
+                        .respond_permission(id, PermissionDecision::AllowOnce)
+                        .await
+                        .expect("respond_permission");
+                }
+                ProviderEvent::TurnCompleted { .. } | ProviderEvent::TurnFailed { .. } => {
+                    events.push(event);
+                    break;
+                }
+                _ => events.push(event),
+            }
+        }
+    })
+    .await;
+    let _ = session.shutdown().await;
+    result.expect("timeout Vibe ACP");
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::TurnCompleted { .. })),
+        "aucun TurnCompleted Vibe: {events:?}"
+    );
+    let text: String = events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::TextDelta(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(text.to_uppercase().contains("OK"), "texte Vibe: {text:?}");
+}
+
+#[tokio::test]
+#[ignore = "sonde réelle vibe-acp (handshake + session/new)"]
+async fn probe_vibe_acp_handshake() {
+    let exe = std::env::var("RUCHER_TEST_VIBE_ACP_COMMAND").unwrap_or_else(|_| {
+        let home = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".to_owned());
+        format!("{home}\\.local\\bin\\vibe-acp.exe")
+    });
+    let provider = AcpProvider::vibe(exe, Vec::new());
+    assert!(
+        provider.info().available,
+        "vibe-acp introuvable: {:?}",
+        provider.info().detail
+    );
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut session_params = params(None);
+    session_params.cwd = dir.path().to_path_buf();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = provider
+        .start_session(session_params, tx)
+        .await
+        .expect("handshake + session/new Vibe");
+    assert!(session.resume_id().is_some());
+    session.shutdown().await.unwrap();
+}
+
 #[test]
 fn missing_binary_marks_provider_unavailable() {
     let provider = AcpProvider::new("rucher-acp-binaire-inexistant-xyz", Vec::new());

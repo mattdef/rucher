@@ -31,17 +31,36 @@ pub struct AcpProvider {
 
 impl AcpProvider {
     pub fn new(command: impl Into<String>, args: Vec<String>) -> Self {
+        Self::with_identity("acp", "ACP agent", "acp", command, args, true)
+    }
+
+    /// Provider Mistral Vibe (`vibe-acp`), sans reprise `session/load` pour l'instant.
+    pub fn vibe(command: impl Into<String>, args: Vec<String>) -> Self {
+        Self::with_identity("vibe", "Mistral Vibe", "vibe", command, args, false)
+    }
+
+    fn with_identity(
+        id: &str,
+        name: &str,
+        model_prefix: &str,
+        command: impl Into<String>,
+        args: Vec<String>,
+        resume: bool,
+    ) -> Self {
         let command = command.into();
         let available = command_exists(&command);
         let detail = (!available).then(|| format!("binaire introuvable: {command}"));
         let info = ProviderInfo {
-            id: "acp".to_owned(),
-            name: "ACP agent".to_owned(),
+            id: id.to_owned(),
+            name: name.to_owned(),
             available,
             detail,
             capabilities: ProviderCapabilities {
-                models: vec![ModelInfo::new("acp-default", "ACP (défaut)")],
-                resume: true,
+                models: vec![ModelInfo::new(
+                    format!("{model_prefix}-default"),
+                    format!("{name} (défaut)"),
+                )],
+                resume,
                 permission_modes: vec![
                     RuntimeMode::ReadOnly,
                     RuntimeMode::Auto,

@@ -411,6 +411,36 @@ async fn scenario_file_and_provider_registry_from_config() {
 }
 
 #[test]
+fn registry_from_config_registers_vibe_with_explicit_binary() {
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let exe = dir.path().join("vibe-acp.exe");
+    std::fs::write(&exe, b"stub").unwrap();
+    let config = ProvidersConfig {
+        providers: BTreeMap::from([(
+            "vibe".to_owned(),
+            ProviderConfig {
+                enabled: Some(true),
+                command: Some(exe.to_string_lossy().into_owned()),
+                args: Vec::new(),
+                scenario: None,
+            },
+        )]),
+    };
+    let registry = ProviderRegistry::from_config(&config).unwrap();
+    let infos = registry.list();
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].id, "vibe");
+    assert_eq!(infos[0].name, "Mistral Vibe");
+    assert!(infos[0].available);
+    assert!(!infos[0].capabilities.resume);
+    assert_eq!(infos[0].capabilities.models[0].id, "vibe-default");
+    let provider = registry.get("vibe").unwrap();
+    assert_eq!(provider.info().id, "vibe");
+}
+
+#[test]
 fn registry_from_config_registers_acp_and_codex() {
     use std::collections::BTreeMap;
 

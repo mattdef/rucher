@@ -123,6 +123,23 @@ impl ProviderRegistry {
         {
             registry.register(Arc::new(CodexProvider::from_config(codex_config)));
         }
+        if let Some(vibe_config) = config.providers.get("vibe")
+            && vibe_config.enabled.unwrap_or(true)
+        {
+            let configured = vibe_config
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
+            let program = match crate::binary::resolve_vibe_acp_command(configured) {
+                Ok(resolved) => resolved.program,
+                Err(_) => configured.unwrap_or("vibe-acp").to_owned(),
+            };
+            registry.register(Arc::new(AcpProvider::vibe(
+                program,
+                vibe_config.args.clone(),
+            )));
+        }
         Ok(registry)
     }
 }

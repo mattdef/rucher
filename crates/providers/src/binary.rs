@@ -114,6 +114,87 @@ pub fn resolve_codex_command(configured: Option<&str>) -> Result<ResolvedCommand
     ))
 }
 
+/// Résout `vibe-acp` (Mistral Vibe en mode ACP).
+///
+/// `configured` : chemin/nom explicite ou `None`/`"auto"`. En mode auto :
+/// `PATH` → shims `uv` (`~/.local/bin/vibe-acp`, `%APPDATA%\uv\tools\mistral-vibe\...`).
+/// (Le `vibe-app-server` du bundle Desktop n'est pas un agent ACP.)
+pub fn resolve_vibe_acp_command(configured: Option<&str>) -> Result<ResolvedCommand, String> {
+    if let Some(command) = configured
+        .map(str::trim)
+        .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"))
+    {
+        let path = Path::new(command);
+        if command.contains('/') || command.contains('\\') || path.is_absolute() {
+            if path.is_file() {
+                return Ok(ResolvedCommand {
+                    program: command.to_owned(),
+                    source: "config",
+                });
+            }
+            return Err(format!("binaire Vibe (vibe-acp) introuvable: {command}"));
+        }
+        if let Some(found) = find_in_path(command) {
+            return Ok(ResolvedCommand {
+                program: found.to_string_lossy().into_owned(),
+                source: "config",
+            });
+        }
+        return Err(format!("binaire Vibe (vibe-acp) introuvable: {command}"));
+    }
+
+    let mut attempts: Vec<&str> = Vec::new();
+    if let Some(found) = find_in_path("vibe-acp") {
+        return Ok(ResolvedCommand {
+            program: found.to_string_lossy().into_owned(),
+            source: "path",
+        });
+    }
+    attempts.push("PATH");
+    if let Some(found) = discover_vibe_uv_acp() {
+        return Ok(ResolvedCommand {
+            program: found.to_string_lossy().into_owned(),
+            source: "uv-tools",
+        });
+    }
+    attempts.push("uv tools (~/.local/bin)");
+    Err(format!(
+        "binaire Vibe (vibe-acp) introuvable (essayé : {})",
+        attempts.join(", ")
+    ))
+}
+
+fn discover_vibe_uv_acp() -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for key in ["USERPROFILE", "HOME"] {
+        if let Some(home) = std::env::var_os(key) {
+            let dir = PathBuf::from(home).join(".local").join("bin");
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let tools = PathBuf::from(appdata).join("uv").join("tools");
+        dirs.push(tools.join("mistral-vibe").join("Scripts"));
+        dirs.push(tools.join("mistral-vibe").join("bin"));
+    }
+    let names: &[&str] = if cfg!(windows) {
+        &["vibe-acp.exe", "vibe-acp.cmd", "vibe-acp"]
+    } else {
+        &["vibe-acp"]
+    };
+    for dir in dirs {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
 fn resolve_windows_alias() -> Option<ResolvedCommand> {
     let local = std::env::var_os("LOCALAPPDATA")?;
@@ -262,6 +343,18 @@ mod tests {
         assert_eq!(resolved.source, "config");
         assert_eq!(Path::new(&resolved.program), exe);
         let err = resolve_codex_command(Some("rucher-codex-inexistant-xyz")).unwrap_err();
+        assert!(err.contains("introuvable"));
+    }
+
+    #[test]
+    fn vibe_explicit_resolution_and_missing_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let exe = dir.path().join("vibe-acp.exe");
+        std::fs::write(&exe, b"stub").unwrap();
+        let resolved = resolve_vibe_acp_command(Some(&exe.to_string_lossy())).unwrap();
+        assert_eq!(resolved.source, "config");
+        assert_eq!(Path::new(&resolved.program), exe);
+        let err = resolve_vibe_acp_command(Some("vibe-acp-inexistant-xyz")).unwrap_err();
         assert!(err.contains("introuvable"));
     }
 

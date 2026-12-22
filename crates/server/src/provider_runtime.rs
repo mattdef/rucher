@@ -131,7 +131,8 @@ impl ProviderRuntime {
             .await;
             return Ok(());
         };
-        if !provider.info().available {
+        let provider_info = provider.info();
+        if !provider_info.available {
             self.fail_run(
                 thread_id,
                 run_id,
@@ -143,18 +144,21 @@ impl ProviderRuntime {
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let resume_key = format!("provider_session:{thread_id}");
-        let resume_id = self
-            .store
-            .get_meta(resume_key.clone())
-            .await
-            .ok()
-            .flatten()
-            .and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok())
-            .and_then(|value| {
-                let provider = value.get("providerId")?.as_str()?;
-                let resume = value.get("resumeId")?.as_str()?;
-                (provider == provider_id).then(|| resume.to_owned())
-            });
+        let resume_id = if provider_info.capabilities.resume {
+            self.store
+                .get_meta(resume_key.clone())
+                .await
+                .ok()
+                .flatten()
+                .and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok())
+                .and_then(|value| {
+                    let provider = value.get("providerId")?.as_str()?;
+                    let resume = value.get("resumeId")?.as_str()?;
+                    (provider == provider_id).then(|| resume.to_owned())
+                })
+        } else {
+            None
+        };
         let params = StartSessionParams {
             thread_id,
             run_id,
@@ -176,7 +180,9 @@ impl ProviderRuntime {
                 return Ok(());
             }
         };
-        if let Some(resume_id) = session.resume_id() {
+        if provider_info.capabilities.resume
+            && let Some(resume_id) = session.resume_id()
+        {
             let payload = serde_json::json!({
                 "providerId": provider_id,
                 "resumeId": resume_id,
