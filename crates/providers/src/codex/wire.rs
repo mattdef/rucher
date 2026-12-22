@@ -44,12 +44,15 @@ pub fn sandbox_policy(mode: RuntimeMode) -> (&'static str, &'static str) {
 
 pub fn thread_start_params(cwd: &str, model: &str, mode: RuntimeMode) -> Value {
     let (approval_policy, sandbox) = sandbox_policy(mode);
-    json!({
+    let mut params = json!({
         "cwd": cwd,
-        "model": model,
         "approvalPolicy": approval_policy,
         "sandbox": sandbox
-    })
+    });
+    if !model.is_empty() && model != "codex-default" {
+        params["model"] = json!(model);
+    }
+    params
 }
 
 pub fn thread_resume_params(thread_id: &str, cwd: &str, model: &str, mode: RuntimeMode) -> Value {

@@ -488,3 +488,13 @@ rucher/
 - PTY : redimensionnement dynamique + rendu cellules/couleurs/attributs vt100.
 - Store : métadonnées `meta`, suppression de checkpoints, purge outbox (`acked`/`dead`) au démarrage de l'orchestrateur.
 - Restent documentés : virtualisation/throttle transcript TUI, snapshots d'écrans TUI, tests CLI `assert_cmd`, stderr provider vers activité, reprise/rollback réels à valider agents installés, CI macOS à confirmer, tests shell PTY automatisés.
+
+### Tests réels Codex (22/12/2026)
+
+- Codex installé : `OpenAI.Codex 26.1218.5643.0` (WindowsApps), binaire `app\resources\codex.exe`, CLI `0.180.0-alpha.5`, connecté via ChatGPT.
+- Tests réels ajoutés et exécutés (`#[ignore]`) :
+  - `codex::tests::real_codex_simple_turn` : tour « réponds OK » → `TurnStarted`, `TextDelta("OK")`, `TurnCompleted` en ~4 s.
+  - `codex::tests::real_codex_tool_command_on_machine` : création réelle de `codex_real_test.txt` par commande PowerShell (OK en `FullAccess` ; échec de la commande en `Auto`/`workspace-write` sous sandbox Windows).
+  - `server/tests/real_codex.rs` : orchestrateur + provider runtime + VCS avec Codex réel → fichier créé dans le worktree, checkpoint Git capturé (`real_rucher.txt` = `OK`), branche inchangée, commit via `rucher-vcs` (OK).
+- Correctif issu du test réel : fallback de `Vcs::remove_worktree(force)` (suppression du répertoire + `git worktree prune`) si `git worktree remove --force` échoue.
+- Schéma Codex généré localement (`app-server generate-json-schema`) et comparé : `initialize`, `thread/start`, `turn/start`, `turn/interrupt`, notifications `item/*`, approbations `*/requestApproval` conformes ; `model` omis quand `codex-default`.

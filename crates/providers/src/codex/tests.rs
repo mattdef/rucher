@@ -324,6 +324,137 @@ async fn fixture_turn_failed_maps_error_message() {
     agent.await.unwrap();
 }
 
+#[tokio::test]
+#[ignore = "lance réellement Codex app-server (chatgpt connecté requis)"]
+async fn real_codex_simple_turn() {
+    let Ok(command) = std::env::var("RUCHER_TEST_CODEX_COMMAND") else {
+        eprintln!("RUCHER_TEST_CODEX_COMMAND non défini : test ignoré");
+        return;
+    };
+    let provider = CodexProvider::new(command, vec!["app-server".to_owned()]);
+    assert!(provider.info().available, "{:?}", provider.info().detail);
+    let cwd = std::env::var("RUCHER_TEST_CODEX_CWD")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut session_params = params(None);
+    session_params.cwd = cwd;
+    let session = provider
+        .start_session(session_params, tx)
+        .await
+        .expect("start_session codex réel");
+    session
+        .send_turn("Réponds uniquement par le mot OK.".to_owned())
+        .await
+        .expect("send_turn");
+    let mut events = Vec::new();
+    let result = timeout(Duration::from_secs(180), async {
+        while let Some(event) = rx.recv().await {
+            eprintln!("codex event: {event:?}");
+            match &event {
+                ProviderEvent::PermissionRequested { id, .. } => {
+                    session
+                        .respond_permission(id, PermissionDecision::Deny)
+                        .await
+                        .expect("respond_permission");
+                }
+                ProviderEvent::TurnCompleted { .. }
+                | ProviderEvent::TurnFailed { .. }
+                | ProviderEvent::Exited { .. } => {
+                    events.push(event);
+                    break;
+                }
+                _ => events.push(event),
+            }
+        }
+    })
+    .await;
+    let _ = session.shutdown().await;
+    result.expect("timeout codex réel");
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::TurnCompleted { .. })),
+        "aucun TurnCompleted : {events:?}"
+    );
+    let text: String = events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::TextDelta(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(text.to_uppercase().contains("OK"), "texte reçu: {text:?}");
+}
+
+#[tokio::test]
+#[ignore = "lance réellement Codex avec exécution de commande locale"]
+async fn real_codex_tool_command_on_machine() {
+    let Ok(command) = std::env::var("RUCHER_TEST_CODEX_COMMAND") else {
+        eprintln!("RUCHER_TEST_CODEX_COMMAND non défini : test ignoré");
+        return;
+    };
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "fichier de test\n").unwrap();
+    let provider = CodexProvider::new(command, vec!["app-server".to_owned()]);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut session_params = params(None);
+    session_params.cwd = dir.path().to_path_buf();
+    session_params.runtime_mode = RuntimeMode::FullAccess;
+    let session = provider
+        .start_session(session_params, tx)
+        .await
+        .expect("start_session codex réel");
+    session
+        .send_turn(
+            "Dans le répertoire courant, crée le fichier codex_real_test.txt contenant exactement OK \
+             (utilise une commande shell), puis réponds DONE."
+                .to_owned(),
+        )
+        .await
+        .expect("send_turn");
+    let mut approvals = 0usize;
+    let mut tools = Vec::new();
+    let result = timeout(Duration::from_secs(240), async {
+        while let Some(event) = rx.recv().await {
+            eprintln!("codex tool event: {event:?}");
+            match &event {
+                ProviderEvent::PermissionRequested { id, .. } => {
+                    approvals += 1;
+                    session
+                        .respond_permission(id, PermissionDecision::AllowOnce)
+                        .await
+                        .expect("respond_permission");
+                }
+                ProviderEvent::ToolCallStarted { name, .. }
+                | ProviderEvent::ToolCallFinished { id: name, .. } => tools.push(name.clone()),
+                ProviderEvent::TurnCompleted { .. } | ProviderEvent::TurnFailed { .. } => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    let _ = session.shutdown().await;
+    result.expect("timeout codex réel avec outil");
+    let created = dir.path().join("codex_real_test.txt");
+    eprintln!(
+        "approvals={approvals}, tools={tools:?}, file_exists={}, content={:?}",
+        created.exists(),
+        std::fs::read_to_string(&created).ok()
+    );
+    assert!(
+        created.exists(),
+        "Codex n'a pas créé le fichier via commande"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&created).unwrap().trim(),
+        "OK",
+        "contenu inattendu"
+    );
+}
+
 #[test]
 fn codex_provider_defaults_to_app_server_and_reports_unavailable() {
     let provider = CodexProvider::new("rucher-codex-inexistant-xyz", Vec::new());

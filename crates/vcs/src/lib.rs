@@ -177,6 +177,13 @@ impl Vcs {
         args.push(&path_str);
         let status = git_status(root, &args).await?;
         if !status.success() {
+            if force {
+                // Certains fichiers non suivis/verrous empêchent `worktree remove --force` :
+                // fallback suppression du répertoire puis prune des métadonnées Git.
+                let _ = std::fs::remove_dir_all(&path);
+                let _ = run_git(root, &["worktree", "prune"], None).await;
+                return Ok(());
+            }
             return Err(git_failure("git worktree remove", &status));
         }
         Ok(())
