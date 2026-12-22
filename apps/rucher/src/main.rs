@@ -4,13 +4,14 @@ use std::process::Command;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
+use rucher_protocol::{Project, ProjectId};
 use rucher_providers::{ProviderRegistry, ProvidersConfig};
 use rucher_server::{
     AppState, AuthState, EffectWorker, InstanceLock, Orchestrator, ProviderRuntime, ServerInfo,
-    VcsExecutor, WorkerConfig, publish_stopping, read_server_info, serve_with_shutdown,
+    VcsExecutor, WorkerConfig, now_ms, publish_stopping, read_server_info, serve_with_shutdown,
     server_json_path, write_server_info,
 };
-use rucher_store::{Store, database_path, resolve_config_path, resolve_data_dir};
+use rucher_store::{Store, StoreError, database_path, resolve_config_path, resolve_data_dir};
 use rucher_vcs::Vcs;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,6 +36,29 @@ enum Commands {
     Pair(PairArgs),
     /// Diagnostique l'installation (outils, config, providers).
     Doctor,
+    /// Gère les projets (dépôts Git) enregistrés.
+    Project(ProjectArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct ProjectArgs {
+    #[command(subcommand)]
+    action: ProjectAction,
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum ProjectAction {
+    /// Enregistre un dépôt Git comme projet (idempotent par chemin).
+    Add {
+        path: PathBuf,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Liste les projets enregistrés.
+    List {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, clap::Args)]
@@ -77,6 +101,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some(Commands::Attach(args)) => cmd_attach(args).await,
         Some(Commands::Pair(args)) => cmd_pair(args).await,
         Some(Commands::Doctor) => cmd_doctor(),
+        Some(Commands::Project(args)) => cmd_project(args).await,
         None => cmd_default().await,
     }
 }
@@ -415,6 +440,77 @@ fn save_stored_token(addr: &str, token: &str) -> Result<(), Box<dyn Error>> {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
+}
+
+async fn cmd_project(args: ProjectArgs) -> Result<(), Box<dyn Error>> {
+    match args.action {
+        ProjectAction::Add { path, data_dir } => {
+            let data_dir = match data_dir {
+                Some(path) => path,
+                None => resolve_data_dir()?,
+            };
+            let vcs = Vcs::new(data_dir.join("worktrees"));
+            let root = vcs
+                .resolve_project_root(&path)
+                .await
+                .map_err(|err| fail(format!("dépôt Git invalide: {err}")))?;
+            let root_path = root.to_string_lossy().into_owned();
+            let store = Store::open(database_path(&data_dir))?;
+            if let Some(existing) = store
+                .find_project_by_path(root_path.clone())
+                .await
+                .map_err(|err| fail(err.to_string()))?
+            {
+                println!(
+                    "Projet déjà enregistré : {} ({})",
+                    existing.name, existing.path
+                );
+                return Ok(());
+            }
+            let project = Project {
+                id: ProjectId::new(),
+                name: root
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("project")
+                    .to_owned(),
+                path: root_path,
+                created_at: now_ms(),
+            };
+            match store.insert_project(project.clone()).await {
+                Ok(()) => {
+                    println!(
+                        "Projet ajouté : {} ({}) [{}]",
+                        project.name, project.path, project.id
+                    );
+                    Ok(())
+                }
+                Err(StoreError::ProjectAlreadyExists(_)) => {
+                    println!("Projet déjà enregistré : {}", project.path);
+                    Ok(())
+                }
+                Err(err) => Err(fail(format!("insertion projet échouée: {err}"))),
+            }
+        }
+        ProjectAction::List { data_dir } => {
+            let data_dir = match data_dir {
+                Some(path) => path,
+                None => resolve_data_dir()?,
+            };
+            let store = Store::open(database_path(&data_dir))?;
+            let projections = store
+                .load_projections()
+                .await
+                .map_err(|err| fail(err.to_string()))?;
+            if projections.projects.is_empty() {
+                println!("Aucun projet enregistré.");
+            }
+            for project in projections.projects {
+                println!("{}\t{}\t{}", project.id, project.name, project.path);
+            }
+            Ok(())
+        }
+    }
 }
 
 fn cmd_doctor() -> Result<(), Box<dyn Error>> {

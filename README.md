@@ -17,26 +17,40 @@ rucher serve [--host 127.0.0.1] [--port 7878]
 rucher pair                              # génère un code de pairing local (TTL 5 min, usage unique)
 rucher attach <hôte:port> --pair <code>  # ou --token <jeton>
 rucher doctor                            # versions git/gh, config, providers, répertoires
+rucher project add <chemin>              # enregistre un dépôt Git (idempotent par chemin)
+rucher project list                      # liste les projets enregistrés
 ```
+
+`rucher` sans sous-commande démarre le serveur local s'il n'y en a pas déjà un (sinon
+s'attache au serveur existant via `~/.rucher/server.json`) puis ouvre la TUI. Un projet
+peut aussi être ajouté directement dans la TUI avec `Ctrl+P` (saisie du chemin du dépôt Git).
 
 Configuration : `~/.config/rucher/config.toml` (voir [docs/config.md](docs/config.md)).
 Données : `~/.rucher` (base SQLite, `server.json`, worktrees). Sécurité : [docs/security.md](docs/security.md).
 
 ## Keybindings TUI
 
+La TUI fonctionne en deux modes : **édition** (par défaut, toute la saisie va dans le
+composer) et **navigation** (`Échap`, pour utiliser les raccourcis sans bloquer les
+lettres dans le message). En navigation, `Entrée`, `Tab` ou le fait de taper un
+caractère revient en édition.
+
 | Touche | Action |
 |---|---|
-| `↑` / `↓` | Sélectionner un thread |
-| `Entrée` | Envoyer le message |
+| `Entrée` | En édition : envoyer le message · En navigation : reprendre la saisie |
 | `Ctrl+J` / `Alt+Entrée` | Nouvelle ligne dans le composer |
-| `Ctrl+N` | Nouveau thread (projet, provider, modèle, worktree) |
+| `Échap` | En édition → navigation · En navigation → effacer le statut / fermer overlay |
+| `↑` / `↓` | Sélectionner un thread (navigation) |
+| `Ctrl+N` | Nouveau thread (projet, provider, modèle, mode ReadOnly/Auto/FullAccess, worktree) |
+| `Ctrl+P` | Ajouter un projet (chemin d'un dépôt Git), depuis la TUI principale ou `Ctrl+N` |
+| `r` | Recharger projets, providers et threads (navigation) |
+| `PgUp` / `PgDn` / `Home` / `End` | Défiler le transcript / reprendre le suivi du flux (navigation) |
 | `d` | Panneau diff du worktree |
 | `a` | Panneau activité |
 | `c` | Committer toutes les modifications (message) |
 | `p` / `P` | Push de la branche / création de PR via `gh` |
 | `o` / `s` / `r` (modale permission) | Autoriser une fois / toujours pour la session / refuser |
 | `?` | Aide |
-| `Échap` | Fermer un overlay / effacer le statut |
 | `Ctrl+T` | Terminal PTY local (ouvrir / revenir à la TUI) |
 | `Ctrl+C` | Quitter |
 
@@ -69,6 +83,7 @@ Prérequis : Rust stable `1.99.1` (épinglé par `rust-toolchain.toml`), `git` ;
 ## État / limites connues
 
 - Rendu Markdown du transcript avec coloration syntaxique des blocs de code (`pulldown-cmark` + `syntect`), blocs non fermés gérés ; pas encore de virtualisation ni de throttle dédié.
+- TUI opérationnelle : ajout de projet (`Ctrl+P`), nouveau thread avec choix du mode d'exécution (`ReadOnly`/`Auto`/`FullAccess`), modes édition/navigation pour ne plus confondre saisie et raccourcis, composer multi-ligne à hauteur dynamique, défilement du transcript (`PgUp`/`PgDn`/`Home`/`End` avec suivi automatique), rechargement à chaud (`r`), ajout de projet aussi en CLI (`rucher project add|list`).
 - Le terminal PTY (`Ctrl+T`, shell local au process TUI) utilise `portable-pty` + `vt100` avec redimensionnement dynamique et rendu cellules/couleurs ; pas de `tui-term` ni test automatisé de session shell.
 - `rucher` sans sous-commande démarre désormais serveur + TUI dans le même process ; `attach --pair` mémorise le jeton dans `~/.rucher/tokens.json` (0600 Unix).
 - Reprise provider : l’identifiant de conversation (fake/ACP/Codex) est persisté par thread dans `meta` et repassé en `resume_id` au run suivant ; rollback conversationnel : hook appelé avant Git (succès par défaut, adaptateurs réels à câbler).

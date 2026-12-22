@@ -1,6 +1,7 @@
 //! TUI terminal (ratatui/crossterm) : navigation threads, transcript streaming,
 //! composer multi-ligne, permissions, diff et activité.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -35,12 +36,14 @@ enum Overlay {
     Diff,
     Activity,
     Commit,
+    AddProject,
 }
 
 struct NewThreadState {
     project: usize,
     provider: usize,
     model: usize,
+    runtime_mode: RuntimeMode,
     worktree: bool,
     field: usize,
 }
@@ -51,6 +54,7 @@ impl Default for NewThreadState {
             project: 0,
             provider: 0,
             model: 0,
+            runtime_mode: RuntimeMode::Auto,
             worktree: false,
             field: 1,
         }
@@ -74,6 +78,12 @@ pub struct App {
     new_thread: NewThreadState,
     commit_message: String,
     composer: String,
+    composer_focused: bool,
+    new_project_path: String,
+    open_new_thread_after_project: bool,
+    transcript_follow: bool,
+    transcript_scroll: u16,
+    transcript_max_scroll: Cell<u16>,
     pty: Option<PtySession>,
     pty_active: bool,
     status: String,
@@ -105,6 +115,12 @@ impl App {
             new_thread: NewThreadState::default(),
             commit_message: String::new(),
             composer: String::new(),
+            composer_focused: true,
+            new_project_path: String::new(),
+            open_new_thread_after_project: false,
+            transcript_follow: true,
+            transcript_scroll: 0,
+            transcript_max_scroll: Cell::new(0),
             pty: None,
             pty_active: false,
             status: "Prêt".to_owned(),
@@ -154,8 +170,16 @@ impl App {
         {
             Ok(value) => match serde_json::from_value::<ThreadDetail>(value) {
                 Ok(detail) => {
+                    let same_thread = self
+                        .detail
+                        .as_ref()
+                        .is_some_and(|current| current.summary.id == detail.summary.id);
                     self.pending_permission = detail.pending_permissions.first().cloned();
                     self.detail = Some(detail);
+                    if !same_thread {
+                        self.transcript_follow = true;
+                        self.transcript_scroll = 0;
+                    }
                     if self.pending_permission.is_some()
                         && matches!(self.overlay, Overlay::None | Overlay::Permission)
                     {
@@ -290,18 +314,37 @@ async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
         }
         return;
     }
+    if ctrl
+        && key.code == KeyCode::Char('p')
+        && matches!(app.overlay, Overlay::None | Overlay::NewThread)
+    {
+        app.open_new_thread_after_project =
+            app.projects.is_empty() || matches!(app.overlay, Overlay::NewThread);
+        app.new_project_path.clear();
+        app.overlay_scroll = 0;
+        app.overlay = Overlay::AddProject;
+        app.status = "Chemin du dépôt Git à ajouter (Entrée valider, Échap annuler)".to_owned();
+        return;
+    }
     match app.overlay {
-        Overlay::Help | Overlay::Diff | Overlay::Activity => match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
-                app.overlay = Overlay::None;
-                app.overlay_scroll = 0;
+        Overlay::AddProject => {
+            handle_add_project_key(app, key, client).await;
+            return;
+        }
+        Overlay::Help | Overlay::Diff | Overlay::Activity => {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    app.overlay = Overlay::None;
+                    app.overlay_scroll = 0;
+                }
+                KeyCode::Up => app.overlay_scroll = app.overlay_scroll.saturating_sub(1),
+                KeyCode::Down => app.overlay_scroll = app.overlay_scroll.saturating_add(1),
+                KeyCode::PageUp => app.overlay_scroll = app.overlay_scroll.saturating_sub(10),
+                KeyCode::PageDown => app.overlay_scroll = app.overlay_scroll.saturating_add(10),
+                _ => {}
             }
-            KeyCode::Up => app.overlay_scroll = app.overlay_scroll.saturating_sub(1),
-            KeyCode::Down => app.overlay_scroll = app.overlay_scroll.saturating_add(1),
-            KeyCode::PageUp => app.overlay_scroll = app.overlay_scroll.saturating_sub(10),
-            KeyCode::PageDown => app.overlay_scroll = app.overlay_scroll.saturating_add(10),
-            _ => {}
-        },
+            return;
+        }
         Overlay::Permission => {
             let Some(permission) = app.pending_permission.clone() else {
                 app.overlay = Overlay::None;
@@ -380,8 +423,15 @@ async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
     }
 
     if ctrl && key.code == KeyCode::Char('n') {
-        if app.projects.is_empty() || app.providers.is_empty() {
-            app.status = "Ajoutez un projet et un provider d'abord".to_owned();
+        if app.providers.is_empty() {
+            app.status = "Aucun provider actif : configurez config.toml puis relancez rucher serve"
+                .to_owned();
+        } else if app.projects.is_empty() {
+            app.open_new_thread_after_project = true;
+            app.new_project_path.clear();
+            app.overlay_scroll = 0;
+            app.overlay = Overlay::AddProject;
+            app.status = "Aucun projet : chemin du dépôt Git à ajouter".to_owned();
         } else {
             app.new_thread = NewThreadState::default();
             app.overlay = Overlay::NewThread;
@@ -389,16 +439,57 @@ async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
         return;
     }
 
+    // Édition : toute saisie imprimable va dans le composer. Échap passe en navigation
+    // pour utiliser les raccourcis (d, a, c, p, P, r…) sans bloquer les lettres.
+    if app.composer_focused {
+        handle_composer_key(app, key, client).await;
+        return;
+    }
+
     match key.code {
+        KeyCode::Enter | KeyCode::Tab => {
+            app.composer_focused = true;
+            app.status = "Édition du message".to_owned();
+        }
+        KeyCode::Esc => app.status.clear(),
+        KeyCode::Char('r') if !ctrl => {
+            app.reload(client).await;
+            app.status = "État rechargé".to_owned();
+        }
+        KeyCode::PageUp => {
+            let max = app.transcript_max_scroll.get();
+            if app.transcript_follow {
+                app.transcript_follow = false;
+                app.transcript_scroll = max.saturating_sub(10);
+            } else {
+                app.transcript_scroll = app.transcript_scroll.saturating_sub(10);
+            }
+        }
+        KeyCode::PageDown => {
+            let max = app.transcript_max_scroll.get();
+            app.transcript_scroll = app.transcript_scroll.saturating_add(10);
+            if app.transcript_scroll >= max {
+                app.transcript_scroll = 0;
+                app.transcript_follow = true;
+            }
+        }
+        KeyCode::Home => {
+            app.transcript_follow = false;
+            app.transcript_scroll = 0;
+        }
+        KeyCode::End => {
+            app.transcript_follow = true;
+            app.transcript_scroll = 0;
+        }
         KeyCode::Char('?') => app.overlay = Overlay::Help,
-        KeyCode::Char('c') => {
+        KeyCode::Char('c') if !ctrl => {
             if app.selected_thread().is_some() {
                 app.overlay = Overlay::Commit;
             } else {
                 app.status = "Aucun thread sélectionné".to_owned();
             }
         }
-        KeyCode::Char('p') => {
+        KeyCode::Char('p') if !ctrl => {
             if let Some(thread) = app.selected_thread() {
                 match client
                     .call(Method::ThreadPush, Some(json!({ "threadId": thread.id })))
@@ -428,7 +519,7 @@ async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
                 }
             }
         }
-        KeyCode::Char('d') => {
+        KeyCode::Char('d') if !ctrl => {
             if let Some(thread) = app.selected_thread() {
                 match client
                     .call(Method::ThreadDiff, Some(json!({ "threadId": thread.id })))
@@ -445,7 +536,7 @@ async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
                 }
             }
         }
-        KeyCode::Char('a') => {
+        KeyCode::Char('a') if !ctrl => {
             if let Some(thread) = app.selected_thread() {
                 match client
                     .call(Method::ActivityList, Some(json!({ "threadId": thread.id })))
@@ -462,21 +553,43 @@ async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
                 }
             }
         }
-        KeyCode::Up => {
+        KeyCode::Up if app.overlay == Overlay::None => {
             if app.selected > 0 {
                 app.selected -= 1;
+                app.composer.clear();
                 if let Some(thread) = app.selected_thread() {
                     app.load_thread(client, thread.id).await;
                 }
             }
         }
-        KeyCode::Down => {
+        KeyCode::Down if app.overlay == Overlay::None => {
             if app.selected + 1 < app.threads.len() {
                 app.selected += 1;
+                app.composer.clear();
                 if let Some(thread) = app.selected_thread() {
                     app.load_thread(client, thread.id).await;
                 }
             }
+        }
+        // En navigation, commencer à taper bascule en édition et insère le caractère.
+        KeyCode::Char(ch) if !ctrl && !alt => {
+            app.composer_focused = true;
+            app.composer.push(ch);
+            app.status = "Édition du message".to_owned();
+        }
+        _ => {}
+    }
+}
+
+async fn handle_composer_key(app: &mut App, key: KeyEvent, client: &Client) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Esc => {
+            app.composer_focused = false;
+            app.status =
+                "Navigation : raccourcis actifs (Entrée ou saisie pour revenir au message)"
+                    .to_owned();
         }
         KeyCode::Enter => {
             if alt {
@@ -514,15 +627,10 @@ async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
             }
         }
         KeyCode::Char('j') if ctrl => app.composer.push('\n'),
-        KeyCode::Char(ch) => {
-            if !ctrl {
-                app.composer.push(ch);
-            }
-        }
+        KeyCode::Char(ch) if !ctrl && !alt => app.composer.push(ch),
         KeyCode::Backspace => {
             app.composer.pop();
         }
-        KeyCode::Esc => app.status.clear(),
         _ => {}
     }
 }
@@ -588,13 +696,108 @@ fn key_to_pty_bytes(key: &KeyEvent) -> Vec<u8> {
     }
 }
 
+fn cycle_runtime_mode(current: RuntimeMode, delta: isize) -> RuntimeMode {
+    const MODES: [RuntimeMode; 3] = [
+        RuntimeMode::ReadOnly,
+        RuntimeMode::Auto,
+        RuntimeMode::FullAccess,
+    ];
+    let index = MODES.iter().position(|mode| *mode == current).unwrap_or(1) as isize;
+    MODES[((index + delta).rem_euclid(MODES.len() as isize)) as usize]
+}
+
+fn runtime_mode_label(mode: RuntimeMode) -> &'static str {
+    match mode {
+        RuntimeMode::ReadOnly => "readOnly (lecture seule)",
+        RuntimeMode::Auto => "auto (sandbox/permissions)",
+        RuntimeMode::FullAccess => "fullAccess (accès complet)",
+    }
+}
+
+async fn handle_add_project_key(app: &mut App, key: KeyEvent, client: &Client) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Esc => {
+            app.new_project_path.clear();
+            if app.open_new_thread_after_project
+                && !app.projects.is_empty()
+                && !app.providers.is_empty()
+            {
+                app.new_thread = NewThreadState::default();
+                app.overlay = Overlay::NewThread;
+                app.status = "Sélection du projet annulée".to_owned();
+            } else {
+                app.overlay = Overlay::None;
+                app.status.clear();
+            }
+            app.open_new_thread_after_project = false;
+        }
+        KeyCode::Enter => {
+            let path = app.new_project_path.trim().to_owned();
+            if path.is_empty() {
+                app.status = "Chemin vide".to_owned();
+                return;
+            }
+            match client
+                .call(Method::ProjectAdd, Some(json!({ "path": path })))
+                .await
+            {
+                Ok(value) => match serde_json::from_value::<Project>(value) {
+                    Ok(project) => {
+                        if !app
+                            .projects
+                            .iter()
+                            .any(|existing| existing.id == project.id)
+                        {
+                            app.projects.push(project.clone());
+                        }
+                        let index = app
+                            .projects
+                            .iter()
+                            .position(|existing| existing.id == project.id)
+                            .unwrap_or_else(|| app.projects.len().saturating_sub(1));
+                        app.new_project_path.clear();
+                        app.status = format!("Projet ajouté : {} ({})", project.name, project.path);
+                        if app.open_new_thread_after_project && !app.providers.is_empty() {
+                            let provider = app
+                                .new_thread
+                                .provider
+                                .min(app.providers.len().saturating_sub(1));
+                            app.new_thread = NewThreadState {
+                                project: index,
+                                provider,
+                                ..Default::default()
+                            };
+                            app.overlay = Overlay::NewThread;
+                        } else if app.providers.is_empty() {
+                            app.overlay = Overlay::None;
+                            app.status = "Projet ajouté, mais aucun provider actif : configurez config.toml puis relancez rucher serve".to_owned();
+                        } else {
+                            app.overlay = Overlay::None;
+                        }
+                        app.open_new_thread_after_project = false;
+                    }
+                    Err(err) => app.status = format!("Réponse projet invalide: {err}"),
+                },
+                Err(err) => app.status = format!("Ajout de projet échoué: {err}"),
+            }
+        }
+        KeyCode::Backspace => {
+            app.new_project_path.pop();
+        }
+        KeyCode::Char('u') if ctrl => app.new_project_path.clear(),
+        KeyCode::Char(ch) if !ctrl => app.new_project_path.push(ch),
+        _ => {}
+    }
+}
+
 async fn handle_new_thread_key(app: &mut App, key: KeyEvent, client: &Client) {
     match key.code {
         KeyCode::Esc => app.overlay = Overlay::None,
-        KeyCode::Tab => app.new_thread.field = (app.new_thread.field + 1) % 4,
-        KeyCode::BackTab => app.new_thread.field = (app.new_thread.field + 3) % 4,
-        KeyCode::Up => app.new_thread.field = (app.new_thread.field + 3) % 4,
-        KeyCode::Down => app.new_thread.field = (app.new_thread.field + 1) % 4,
+        KeyCode::Tab => app.new_thread.field = (app.new_thread.field + 1) % 5,
+        KeyCode::BackTab => app.new_thread.field = (app.new_thread.field + 4) % 5,
+        KeyCode::Up => app.new_thread.field = (app.new_thread.field + 4) % 5,
+        KeyCode::Down => app.new_thread.field = (app.new_thread.field + 1) % 5,
         KeyCode::Left | KeyCode::Right => {
             let delta: isize = if key.code == KeyCode::Right { 1 } else { -1 };
             match app.new_thread.field {
@@ -613,6 +816,10 @@ async fn handle_new_thread_key(app: &mut App, key: KeyEvent, client: &Client) {
                     let count = app.models_for_provider().len().max(1) as isize;
                     app.new_thread.model =
                         ((app.new_thread.model as isize + delta).rem_euclid(count)) as usize;
+                }
+                3 => {
+                    app.new_thread.runtime_mode =
+                        cycle_runtime_mode(app.new_thread.runtime_mode, delta);
                 }
                 _ => app.new_thread.worktree = !app.new_thread.worktree,
             }
@@ -641,7 +848,7 @@ async fn handle_new_thread_key(app: &mut App, key: KeyEvent, client: &Client) {
                 title: Some(format!("Thread {}", app.threads.len() + 1)),
                 provider_id: provider.id,
                 model_id,
-                runtime_mode: RuntimeMode::Auto,
+                runtime_mode: app.new_thread.runtime_mode,
                 use_worktree: app.new_thread.worktree,
             };
             match client
@@ -658,6 +865,8 @@ async fn handle_new_thread_key(app: &mut App, key: KeyEvent, client: &Client) {
                         app.detail = Some(detail);
                         app.activity.clear();
                         app.overlay = Overlay::None;
+                        app.composer.clear();
+                        app.composer_focused = true;
                         app.status = "Thread créé".to_owned();
                     }
                     Err(err) => app.status = format!("Réponse invalide: {err}"),
@@ -780,6 +989,26 @@ fn upsert_thread(app: &mut App, summary: ThreadSummary) {
     }
 }
 
+fn composer_height(composer: &str, terminal_width: u16) -> u16 {
+    let inner_width = terminal_width.saturating_sub(2).max(1) as usize;
+    let lines: usize = if composer.is_empty() {
+        1
+    } else {
+        composer
+            .lines()
+            .map(|line| {
+                let width = Line::from(line).width();
+                if width == 0 {
+                    1
+                } else {
+                    width.div_ceil(inner_width)
+                }
+            })
+            .sum()
+    };
+    (lines.min(8) as u16).saturating_add(2).clamp(3, 10)
+}
+
 fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
     if area.width < 48 || area.height < 12 {
@@ -791,7 +1020,7 @@ fn draw(frame: &mut Frame, app: &App) {
         .constraints([
             Constraint::Min(5),
             Constraint::Length(1),
-            Constraint::Length(3),
+            Constraint::Length(composer_height(&app.composer, area.width)),
         ])
         .split(area);
     if app.pty_active
@@ -893,36 +1122,79 @@ fn draw(frame: &mut Frame, app: &App) {
             "Aucun thread sélectionné. Ctrl+N pour créer, ? pour l'aide.",
         ));
     }
+    let scroll_suffix = if app.transcript_follow {
+        ""
+    } else {
+        " (défilé — End pour suivre)"
+    };
     let title = app
         .detail
         .as_ref()
-        .map(|detail| format!(" {} ", detail.summary.title))
-        .unwrap_or_else(|| " Transcript ".to_owned());
-    frame.render_widget(
-        Paragraph::new(transcript)
-            .block(Block::bordered().title(title))
-            .wrap(Wrap { trim: false }),
-        main[1],
-    );
+        .map(|detail| format!(" {}{scroll_suffix} ", detail.summary.title))
+        .unwrap_or_else(|| format!(" Transcript{scroll_suffix} "));
+    let inner_width = main[1].width.saturating_sub(2).max(1) as usize;
+    let inner_height = main[1].height.saturating_sub(2).max(1) as usize;
+    let line_count: usize = transcript
+        .iter()
+        .map(|line| {
+            let width = line.width();
+            if width == 0 {
+                1
+            } else {
+                width.div_ceil(inner_width)
+            }
+        })
+        .sum();
+    let paragraph = Paragraph::new(transcript)
+        .block(Block::bordered().title(title))
+        .wrap(Wrap { trim: false });
+    let max_scroll = line_count
+        .saturating_sub(inner_height)
+        .min(u16::MAX as usize) as u16;
+    app.transcript_max_scroll.set(max_scroll);
+    let scroll_y = if app.transcript_follow {
+        max_scroll
+    } else {
+        app.transcript_scroll.min(max_scroll)
+    };
+    frame.render_widget(paragraph.scroll((scroll_y, 0)), main[1]);
 
     // Status bar
+    let hint = if app.composer_focused {
+        "Échap navigation/raccourcis · Ctrl+N thread · Ctrl+P projet · Ctrl+C quitter"
+    } else {
+        "Entrée écrire · ? aide · d diff · a activité · c commit · p push · P PR · r recharger · Ctrl+C quitter"
+    };
     let status = format!(
-        "{} | {} | ? aide · Ctrl+N nouveau · d diff · a activité · c commit · p push · P PR · Ctrl+C quitter",
+        "{} | {} | {}",
         if app.connected {
             "● connecté"
         } else {
             "○ déconnecté"
         },
-        app.status
+        app.status,
+        hint
     );
     frame.render_widget(Paragraph::new(status), chunks[1]);
 
     // Composer
+    let (composer_title, composer_color) = if app.composer_focused {
+        (
+            " Message (édition · Entrée envoyer · Ctrl+J nouvelle ligne · Échap navigation) ",
+            Color::Cyan,
+        )
+    } else {
+        (
+            " Message (navigation · Entrée ou saisie pour écrire · Échap effacer statut) ",
+            Color::DarkGray,
+        )
+    };
     frame.render_widget(
         Paragraph::new(app.composer.clone())
             .block(
                 Block::bordered()
-                    .title("Message (Entrée envoyer, Ctrl+J/Alt+Entrée nouvelle ligne)"),
+                    .title(composer_title)
+                    .border_style(Style::default().fg(composer_color)),
             )
             .wrap(Wrap { trim: false }),
         chunks[2],
@@ -946,11 +1218,15 @@ fn draw_overlay(frame: &mut Frame, app: &App) {
         Overlay::Help => (
             " Aide ",
             [
-                "Navigation",
-                "  ↑/↓        sélectionner un thread",
-                "  Entrée     envoyer le message",
-                "  Ctrl+J / Alt+Entrée  nouvelle ligne",
+                "Édition / navigation",
+                "  En édition, la saisie écrit dans le message ; Échap passe en navigation.",
+                "  En navigation, Entrée/Tab ou taper un caractère revient en édition.",
+                "  Entrée (édition) envoyer · Ctrl+J / Alt+Entrée nouvelle ligne",
+                "  ↑/↓        sélectionner un thread (navigation)",
                 "  Ctrl+N     nouveau thread",
+                "  Ctrl+P     ajouter un projet (dépôt Git)",
+                "  r          recharger projets/providers/threads",
+                "  PgUp/PgDn  défiler le transcript ; Home début ; End suivre le flux",
                 "  Ctrl+T     terminal PTY local (ouvrir / revenir)",
                 "  d          diff du worktree",
                 "  a          activité du thread",
@@ -958,7 +1234,7 @@ fn draw_overlay(frame: &mut Frame, app: &App) {
                 "  p          git push -u origin <branche>",
                 "  P          créer une PR via gh (--fill)",
                 "  ?          cette aide",
-                "  Échap      fermer / effacer le statut",
+                "  Échap      navigation (édition) / fermer overlay / effacer statut",
                 "  Ctrl+C     quitter",
                 "",
                 "Permissions : o/Entrée autoriser une fois, s toujours (session), r/Échap refuser.",
@@ -1008,6 +1284,13 @@ fn draw_overlay(frame: &mut Frame, app: &App) {
                     .join("\n")
             },
         ),
+        Overlay::AddProject => (
+            " Ajouter un projet ",
+            format!(
+                "Chemin absolu (ou relatif) d'un dépôt Git :\n\n{}▌\n\nEntrée valider · Échap annuler · Ctrl+U effacer",
+                app.new_project_path
+            ),
+        ),
         Overlay::NewThread => {
             let project = app
                 .projects
@@ -1034,7 +1317,7 @@ fn draw_overlay(frame: &mut Frame, app: &App) {
             (
                 " Nouveau thread ",
                 format!(
-                    "{} Projet   : {}\n{} Provider : {}\n{} Modèle   : {}\n{} Worktree : {}\n\nTab/↑↓ champ · ←→ valeur · w worktree · Entrée créer · Échap annuler",
+                    "{} Projet   : {}\n{} Provider : {}\n{} Modèle   : {}\n{} Mode     : {}\n{} Worktree : {}\n\nTab/↑↓ champ · ←→ valeur · w worktree · Ctrl+P projet · Entrée créer · Échap annuler",
                     marker(0),
                     project,
                     marker(1),
@@ -1042,6 +1325,8 @@ fn draw_overlay(frame: &mut Frame, app: &App) {
                     marker(2),
                     model,
                     marker(3),
+                    runtime_mode_label(app.new_thread.runtime_mode),
+                    marker(4),
                     if app.new_thread.worktree {
                         "oui"
                     } else {
@@ -1103,10 +1388,64 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     #[test]
+    fn runtime_mode_cycles_and_labels() {
+        assert_eq!(
+            cycle_runtime_mode(RuntimeMode::Auto, 1),
+            RuntimeMode::FullAccess
+        );
+        assert_eq!(
+            cycle_runtime_mode(RuntimeMode::ReadOnly, -1),
+            RuntimeMode::FullAccess
+        );
+        assert!(runtime_mode_label(RuntimeMode::FullAccess).contains("fullAccess"));
+    }
+
+    #[test]
+    fn composer_height_grows_and_caps() {
+        assert_eq!(composer_height("", 80), 3);
+        assert_eq!(composer_height("a\nb\nc", 80), 5);
+        assert_eq!(composer_height(&"x".repeat(300), 80), 6);
+        assert_eq!(composer_height(&"ligne\n".repeat(40), 80), 10);
+    }
+
+    fn rendered_text(terminal: &Terminal<TestBackend>) -> String {
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
     fn renders_main_layout_and_overlays_without_panic() {
-        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(120, 34)).unwrap();
         let mut app = App::new();
         terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let text = rendered_text(&terminal);
+        assert!(text.contains("édition"));
+        assert!(!text.contains("Ajouter un projet"));
+        app.composer_focused = false;
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        assert!(rendered_text(&terminal).contains("navigation"));
+        app.composer_focused = true;
+
+        app.overlay = Overlay::AddProject;
+        app.new_project_path = "D:\\Temp\\demo".to_owned();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let text = rendered_text(&terminal);
+        assert!(text.contains("Ajouter un projet"));
+        assert!(text.contains("D:\\Temp\\demo"));
+
+        app.overlay = Overlay::NewThread;
+        app.new_thread.runtime_mode = RuntimeMode::FullAccess;
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let text = rendered_text(&terminal);
+        assert!(text.contains("Nouveau thread"));
+        assert!(text.contains("Mode"));
+        assert!(text.contains("fullAccess"));
+
         for overlay in [
             Overlay::Help,
             Overlay::NewThread,
@@ -1114,6 +1453,7 @@ mod tests {
             Overlay::Diff,
             Overlay::Activity,
             Overlay::Commit,
+            Overlay::AddProject,
         ] {
             app.overlay = overlay;
             terminal.draw(|frame| draw(frame, &app)).unwrap();

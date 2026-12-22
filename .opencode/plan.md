@@ -516,3 +516,11 @@ rucher/
 - `find_in_path` Windows corrigé : priorité aux extensions `PATHEXT` (évite de sélectionner le script npm sans extension).
 - Tests réels validés : `real_opencode_acp_simple_turn` (OK ~6 s), `real_opencode_acp_tool_command_on_machine` (outils `execute` + Permission, fichier `opencode_real_test.txt` = `OK` créé sur le PC), `probe_opencode_acp_session_load` (`session/load` OK).
 - `rucher doctor` avec `[providers.opencode] enabled = true` affiche `provider opencode : disponible`.
+
+### TUI opérationnelle (23/12/2026)
+
+- Ajout de projet : overlay `Ctrl+P` (saisie du chemin, appel RPC `project.add`, gestion des erreurs, passage direct au thread si demandé, retour à `Ctrl+N` sur Échap), et CLI `rucher project add <chemin>` / `rucher project list`.
+- Nouveau thread : sélecteur de mode d'exécution `ReadOnly` / `Auto` / `FullAccess` (transmis dans `ThreadCreateParams.runtime_mode`), en plus de projet/provider/modèle/worktree.
+- Saisie : modes édition (défaut, toutes les lettres vont au composer) et navigation (`Échap`, raccourcis `d/a/c/p/P/r/?/PgUp/PgDn` etc. ; `Entrée`/`Tab`/saisie reviennent en édition) ; corrige les raccourcis qui interceptaient les lettres pendant la rédaction.
+- Confort : composer multi-ligne à hauteur dynamique, défilement du transcript avec suivi automatique (`PgUp/PgDn/Home/End`), rechargement à chaud (`r`), conservation du défilement sur les rechargements du même thread, fermeture correcte des overlays sans fuite de touche, `Ctrl+N` guidant vers l'ajout de projet si aucun projet, effacement du brouillon au changement/création de thread.
+- Tests : rendu TUI (modes édition/navigation, overlays Ajouter un projet et Nouveau thread avec mode), hauteur du composer, cycle des modes ; CLI validée sur un dépôt Git temporaire.
