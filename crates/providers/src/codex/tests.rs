@@ -85,7 +85,7 @@ async fn fixture_streams_deltas_tools_approval_and_usage() {
         let start = read_request(&mut agent_lines).await;
         assert_eq!(start["method"], "thread/start");
         assert_eq!(start["params"]["cwd"], "/tmp/projet-test");
-        assert_eq!(start["params"]["model"], "codex-default");
+        assert!(start["params"].get("model").is_none());
         assert_eq!(start["params"]["approvalPolicy"], "on-request");
         assert_eq!(start["params"]["sandbox"], "workspace-write");
         write_json(
