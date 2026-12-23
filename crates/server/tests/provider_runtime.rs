@@ -25,6 +25,7 @@ fn temp_store() -> (TempDir, Store, Project) {
             name: "demo".to_owned(),
             path: "/repos/demo".to_owned(),
             created_at: 1_000,
+            is_git: true,
         },
     )
 }

@@ -1,5 +1,6 @@
 ---
 source: crates/protocol/tests/protocol.rs
+assertion_line: 516
 expression: response
 ---
 {
@@ -10,6 +11,7 @@ expression: response
       {
         "createdAt": 1780000000000,
         "id": "0190a5c0-0000-7000-8000-000000000001",
+        "isGit": true,
         "name": "rucher",
         "path": "/home/dev/src/rucher"
       }

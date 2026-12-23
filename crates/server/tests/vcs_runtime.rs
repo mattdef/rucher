@@ -71,6 +71,7 @@ async fn fake_run_captures_checkpoint_on_hidden_git_ref() {
         name: "demo".to_owned(),
         path: root.to_string_lossy().into_owned(),
         created_at: 1,
+        is_git: true,
     };
     let store = Store::open(data.path().join("rucher.db")).unwrap();
     store.insert_project(project.clone()).await.unwrap();

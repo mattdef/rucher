@@ -26,6 +26,8 @@ pub enum VcsError {
     Io(#[from] std::io::Error),
     #[error("not a git repository: {0}")]
     NotARepo(String),
+    #[error("not a directory: {0}")]
+    NotADirectory(String),
     #[error("worktree is dirty (use force to remove it)")]
     DirtyWorktree,
     #[error("nothing to commit")]
@@ -41,6 +43,14 @@ pub enum VcsError {
 pub struct CheckpointRef {
     pub commit: String,
     pub git_ref: String,
+}
+
+/// Projet résolu : racine Git si le répertoire est dans un dépôt, sinon le
+/// répertoire canonique lui-même (`is_git = false`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedProject {
+    pub path: PathBuf,
+    pub is_git: bool,
 }
 
 struct CmdOutput {
@@ -93,6 +103,29 @@ impl Vcs {
         }
         let root = PathBuf::from(out.stdout.trim());
         root.canonicalize().map_err(VcsError::Io)
+    }
+
+    /// Résout un chemin de projet : racine du dépôt Git s'il s'agit d'un dépôt,
+    /// sinon répertoire local canonique (`is_git = false`). Refuse les fichiers
+    /// et les chemins inexistants.
+    pub async fn resolve_project(&self, path: &Path) -> Result<ResolvedProject, VcsError> {
+        let canonical = path
+            .canonicalize()
+            .map_err(|_| VcsError::NotADirectory(path.display().to_string()))?;
+        if !canonical.is_dir() {
+            return Err(VcsError::NotADirectory(path.display().to_string()));
+        }
+        match self.resolve_project_root(&canonical).await {
+            Ok(root) => Ok(ResolvedProject {
+                path: root,
+                is_git: true,
+            }),
+            Err(VcsError::NotARepo(_)) => Ok(ResolvedProject {
+                path: canonical,
+                is_git: false,
+            }),
+            Err(err) => Err(err),
+        }
     }
 
     fn worktree_path(&self, project: &Project, thread_id: ThreadId) -> PathBuf {

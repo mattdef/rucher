@@ -140,6 +140,26 @@ impl App {
             .unwrap_or_default()
     }
 
+    fn new_thread_project_is_git(&self) -> bool {
+        self.projects
+            .get(self.new_thread.project)
+            .is_some_and(|project| project.is_git)
+    }
+
+    fn normalize_new_thread_worktree(&mut self) {
+        if !self.new_thread_project_is_git() {
+            self.new_thread.worktree = false;
+        }
+    }
+
+    fn project_kind(project: &Project) -> &'static str {
+        if project.is_git {
+            "dépôt Git"
+        } else {
+            "répertoire local"
+        }
+    }
+
     async fn reload(&mut self, client: &Client) {
         match fetch_snapshot(client).await {
             Ok((providers, projects, threads)) => {
@@ -323,7 +343,9 @@ async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
         app.new_project_path.clear();
         app.overlay_scroll = 0;
         app.overlay = Overlay::AddProject;
-        app.status = "Chemin du dépôt Git à ajouter (Entrée valider, Échap annuler)".to_owned();
+        app.status =
+            "Chemin d'un répertoire local ou d'un dépôt Git à ajouter (Entrée valider, Échap annuler)"
+                .to_owned();
         return;
     }
     match app.overlay {
@@ -431,7 +453,8 @@ async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
             app.new_project_path.clear();
             app.overlay_scroll = 0;
             app.overlay = Overlay::AddProject;
-            app.status = "Aucun projet : chemin du dépôt Git à ajouter".to_owned();
+            app.status = "Aucun projet : chemin d'un répertoire local ou d'un dépôt Git à ajouter"
+                .to_owned();
         } else {
             app.new_thread = NewThreadState::default();
             app.overlay = Overlay::NewThread;
@@ -757,7 +780,11 @@ async fn handle_add_project_key(app: &mut App, key: KeyEvent, client: &Client) {
                             .position(|existing| existing.id == project.id)
                             .unwrap_or_else(|| app.projects.len().saturating_sub(1));
                         app.new_project_path.clear();
-                        app.status = format!("Projet ajouté : {} ({})", project.name, project.path);
+                        let kind = App::project_kind(&project);
+                        app.status = format!(
+                            "Projet ajouté ({kind}) : {} ({})",
+                            project.name, project.path
+                        );
                         if app.open_new_thread_after_project && !app.providers.is_empty() {
                             let provider = app
                                 .new_thread
@@ -805,6 +832,7 @@ async fn handle_new_thread_key(app: &mut App, key: KeyEvent, client: &Client) {
                     let count = app.projects.len().max(1) as isize;
                     app.new_thread.project =
                         ((app.new_thread.project as isize + delta).rem_euclid(count)) as usize;
+                    app.normalize_new_thread_worktree();
                 }
                 1 => {
                     let count = app.providers.len().max(1) as isize;
@@ -821,10 +849,25 @@ async fn handle_new_thread_key(app: &mut App, key: KeyEvent, client: &Client) {
                     app.new_thread.runtime_mode =
                         cycle_runtime_mode(app.new_thread.runtime_mode, delta);
                 }
-                _ => app.new_thread.worktree = !app.new_thread.worktree,
+                _ => {
+                    if app.new_thread_project_is_git() {
+                        app.new_thread.worktree = !app.new_thread.worktree;
+                    } else {
+                        app.new_thread.worktree = false;
+                        app.status =
+                            "Worktree indisponible pour un répertoire local sans Git".to_owned();
+                    }
+                }
             }
         }
-        KeyCode::Char('w') => app.new_thread.worktree = !app.new_thread.worktree,
+        KeyCode::Char('w') => {
+            if app.new_thread_project_is_git() {
+                app.new_thread.worktree = !app.new_thread.worktree;
+            } else {
+                app.new_thread.worktree = false;
+                app.status = "Worktree indisponible pour un répertoire local sans Git".to_owned();
+            }
+        }
         KeyCode::Enter => {
             let Some(project) = app.projects.get(app.new_thread.project).cloned() else {
                 app.status = "Aucun projet".to_owned();
@@ -849,7 +892,7 @@ async fn handle_new_thread_key(app: &mut App, key: KeyEvent, client: &Client) {
                 provider_id: provider.id,
                 model_id,
                 runtime_mode: app.new_thread.runtime_mode,
-                use_worktree: app.new_thread.worktree,
+                use_worktree: app.new_thread.worktree && project.is_git,
             };
             match client
                 .call(
@@ -1228,11 +1271,11 @@ fn draw_overlay(frame: &mut Frame, app: &App) {
                 "  r          recharger projets/providers/threads",
                 "  PgUp/PgDn  défiler le transcript ; Home début ; End suivre le flux",
                 "  Ctrl+T     terminal PTY local (ouvrir / revenir)",
-                "  d          diff du worktree",
+                "  d          diff du worktree Git",
                 "  a          activité du thread",
-                "  c          committer toutes les modifications (message)",
-                "  p          git push -u origin <branche>",
-                "  P          créer une PR via gh (--fill)",
+                "  c          committer toutes les modifications (message, worktree Git)",
+                "  p          git push -u origin <branche> (worktree Git)",
+                "  P          créer une PR via gh (--fill) (worktree Git)",
                 "  ?          cette aide",
                 "  Échap      navigation (édition) / fermer overlay / effacer statut",
                 "  Ctrl+C     quitter",
@@ -1287,16 +1330,26 @@ fn draw_overlay(frame: &mut Frame, app: &App) {
         Overlay::AddProject => (
             " Ajouter un projet ",
             format!(
-                "Chemin absolu (ou relatif) d'un dépôt Git :\n\n{}▌\n\nEntrée valider · Échap annuler · Ctrl+U effacer",
+                "Chemin absolu (ou relatif) d'un répertoire local ou d'un dépôt Git :\n\n{}▌\n\nEntrée valider · Échap annuler · Ctrl+U effacer",
                 app.new_project_path
             ),
         ),
         Overlay::NewThread => {
-            let project = app
-                .projects
-                .get(app.new_thread.project)
-                .map(|project| project.name.clone())
+            let project = app.projects.get(app.new_thread.project);
+            let project_label = project
+                .map(|project| {
+                    format!(
+                        "{} [{}]",
+                        project.name,
+                        if project.is_git {
+                            "dépôt Git"
+                        } else {
+                            "répertoire local"
+                        }
+                    )
+                })
                 .unwrap_or_else(|| "—".to_owned());
+            let project_is_git = project.is_some_and(|project| project.is_git);
             let provider = app
                 .providers
                 .get(app.new_thread.provider)
@@ -1314,12 +1367,19 @@ fn draw_overlay(frame: &mut Frame, app: &App) {
                     " "
                 }
             };
+            let worktree_label = if !project_is_git {
+                "indisponible (répertoire local sans Git)"
+            } else if app.new_thread.worktree {
+                "oui"
+            } else {
+                "non"
+            };
             (
                 " Nouveau thread ",
                 format!(
                     "{} Projet   : {}\n{} Provider : {}\n{} Modèle   : {}\n{} Mode     : {}\n{} Worktree : {}\n\nTab/↑↓ champ · ←→ valeur · w worktree · Ctrl+P projet · Entrée créer · Échap annuler",
                     marker(0),
-                    project,
+                    project_label,
                     marker(1),
                     provider,
                     marker(2),
@@ -1327,11 +1387,7 @@ fn draw_overlay(frame: &mut Frame, app: &App) {
                     marker(3),
                     runtime_mode_label(app.new_thread.runtime_mode),
                     marker(4),
-                    if app.new_thread.worktree {
-                        "oui"
-                    } else {
-                        "non"
-                    }
+                    worktree_label
                 ),
             )
         }
@@ -1439,12 +1495,22 @@ mod tests {
         assert!(text.contains("D:\\Temp\\demo"));
 
         app.overlay = Overlay::NewThread;
+        app.projects.push(Project {
+            id: rucher_protocol::ProjectId::new(),
+            name: "local".to_owned(),
+            path: "D:\\local".to_owned(),
+            created_at: 0,
+            is_git: false,
+        });
         app.new_thread.runtime_mode = RuntimeMode::FullAccess;
+        app.new_thread.worktree = true;
         terminal.draw(|frame| draw(frame, &app)).unwrap();
         let text = rendered_text(&terminal);
         assert!(text.contains("Nouveau thread"));
         assert!(text.contains("Mode"));
         assert!(text.contains("fullAccess"));
+        assert!(text.contains("répertoire local"));
+        assert!(text.contains("indisponible"));
 
         for overlay in [
             Overlay::Help,

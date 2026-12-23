@@ -66,7 +66,7 @@ pub struct Usage {
     pub output_tokens: u64,
 }
 
-/// Projet enregistré (dépôt Git).
+/// Projet enregistré (dépôt Git ou répertoire local).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Project {
@@ -74,6 +74,10 @@ pub struct Project {
     pub name: String,
     pub path: String,
     pub created_at: i64,
+    /// `true` si le chemin est un dépôt Git (worktrees, checkpoints, diff/commit/PR) ;
+    /// `false` pour un répertoire local simple (agent exécuté directement dedans).
+    #[serde(default)]
+    pub is_git: bool,
 }
 
 /// Worktree Git associé à un thread.

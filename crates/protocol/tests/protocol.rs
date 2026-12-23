@@ -66,6 +66,7 @@ fn project() -> Project {
         name: "rucher".to_owned(),
         path: "/home/dev/src/rucher".to_owned(),
         created_at: TS,
+        is_git: true,
     }
 }
 

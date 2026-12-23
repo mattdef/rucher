@@ -298,6 +298,10 @@ fn vcs_error(err: VcsError) -> RpcError {
             ErrorCode::InvalidParams,
             format!("dépôt Git introuvable: {path}"),
         ),
+        VcsError::NotADirectory(path) => protocol_error(
+            ErrorCode::InvalidParams,
+            format!("répertoire introuvable ou invalide: {path}"),
+        ),
         VcsError::DirtyWorktree => {
             protocol_error(ErrorCode::Conflict, "worktree sale : forcer la suppression")
         }
@@ -369,7 +373,12 @@ async fn thread_worktree(
         .worktree
         .as_ref()
         .map(|worktree| std::path::PathBuf::from(&worktree.path))
-        .ok_or_else(|| protocol_error(ErrorCode::InvalidState, "thread sans worktree"))?;
+        .ok_or_else(|| {
+            protocol_error(
+                ErrorCode::InvalidState,
+                "thread sans worktree Git (projet local ou worktree désactivé)",
+            )
+        })?;
     Ok((detail, path))
 }
 
@@ -420,11 +429,12 @@ async fn dispatch(
         Method::ProjectAdd => {
             check_scopes(scopes, Scopes::OPERATE)?;
             let params: ProjectAddParams = parse_params(request)?;
-            let root = state
+            let resolved = state
                 .vcs
-                .resolve_project_root(Path::new(&params.path))
+                .resolve_project(Path::new(&params.path))
                 .await
                 .map_err(vcs_error)?;
+            let root = resolved.path;
             let root_path = root.to_string_lossy().into_owned();
             if let Some(existing) = state
                 .store
@@ -443,6 +453,7 @@ async fn dispatch(
                     .to_owned(),
                 path: root_path,
                 created_at: now_ms(),
+                is_git: resolved.is_git,
             };
             match state.store.insert_project(project.clone()).await {
                 Ok(()) => to_value(&project),
@@ -501,6 +512,12 @@ async fn dispatch(
             }
             let thread_id = ThreadId::new();
             let worktree = if params.use_worktree {
+                if !project.is_git {
+                    return Err(protocol_error(
+                        ErrorCode::InvalidParams,
+                        "worktree indisponible pour un projet local sans Git (useWorktree=false)",
+                    ));
+                }
                 Some(
                     state
                         .vcs

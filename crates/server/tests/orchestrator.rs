@@ -25,6 +25,7 @@ async fn insert_project(store: &Store) -> Project {
         name: "demo".to_owned(),
         path: "/repos/demo".to_owned(),
         created_at: 1_000,
+        is_git: true,
     };
     store.insert_project(project.clone()).await.unwrap();
     project

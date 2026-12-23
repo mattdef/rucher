@@ -24,6 +24,7 @@ fn new_project(path: &str) -> Project {
         name: "demo".to_owned(),
         path: path.to_owned(),
         created_at: T0,
+        is_git: true,
     }
 }
 
@@ -454,6 +455,19 @@ async fn projects_are_unique_by_path() {
         store.insert_project(duplicate).await,
         Err(StoreError::ProjectAlreadyExists(path)) if path == "/repos/unique"
     ));
+
+    let mut local = new_project("/local/notes");
+    local.is_git = false;
+    store.insert_project(local.clone()).await.unwrap();
+    assert_eq!(
+        store
+            .find_project_by_path("/local/notes".to_owned())
+            .await
+            .unwrap(),
+        Some(local.clone())
+    );
+    let projections = store.load_projections().await.unwrap();
+    assert!(projections.projects.contains(&local));
 }
 
 async fn setup_thread(store: &Store) -> ThreadId {

@@ -436,3 +436,88 @@ async fn pairing_flow_ws_auth_and_fake_run_over_rpc() {
     assert_eq!(denied["code"], -32001);
     let _ = &server.state;
 }
+
+#[tokio::test]
+async fn local_directory_project_runs_without_git_and_rejects_worktree() {
+    let server = start_server().await;
+    let local = TempDir::new().unwrap();
+    std::fs::write(local.path().join("notes.txt"), "local\n").unwrap();
+
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": 1}))
+        .await
+        .unwrap();
+    let project = ws
+        .call(
+            "project.add",
+            json!({"path": local.path().to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(project["isGit"], false);
+    let project_id = project["id"].as_str().unwrap().to_owned();
+
+    let err = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project_id,
+                "providerId": "fake",
+                "modelId": "fake-fast",
+                "runtimeMode": "auto",
+                "useWorktree": true
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("projet local sans Git")
+    );
+
+    let detail = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project_id,
+                "title": "Local",
+                "providerId": "fake",
+                "modelId": "fake-fast",
+                "runtimeMode": "auto",
+                "useWorktree": false
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(detail.get("worktree").is_none());
+    let thread_id = detail["id"].as_str().unwrap().to_owned();
+
+    let sent = ws
+        .call(
+            "thread.send",
+            json!({"threadId": thread_id, "content": "Salut"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["queued"], false);
+    let completed = ws
+        .notification("run.completed", |params| {
+            params["run"]["status"] == "completed" && params["message"]["content"] == "Bonjour"
+        })
+        .await;
+    assert_eq!(completed["params"]["run"]["status"], "completed");
+
+    let diff_err = ws
+        .call("thread.diff", json!({"threadId": thread_id}))
+        .await
+        .unwrap_err();
+    assert!(
+        diff_err["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("worktree Git")
+    );
+    let _ = &local;
+}

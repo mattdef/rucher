@@ -450,12 +450,13 @@ pub(crate) fn insert_project(conn: &Connection, project: &Project) -> Result<(),
         return Err(StoreError::ProjectAlreadyExists(project.path.clone()));
     }
     conn.execute(
-        "INSERT INTO projects (id, name, path, created_at) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO projects (id, name, path, created_at, is_git) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
             project.id.to_string(),
             project.name,
             project.path,
-            project.created_at
+            project.created_at,
+            i64::from(project.is_git)
         ],
     )?;
     Ok(())
@@ -467,7 +468,7 @@ pub(crate) fn find_project_by_path(
 ) -> Result<Option<Project>, StoreError> {
     let raw = conn
         .query_row(
-            "SELECT id, name, path, created_at FROM projects WHERE path = ?1",
+            "SELECT id, name, path, created_at, is_git FROM projects WHERE path = ?1",
             params![path],
             |row| {
                 Ok((
@@ -475,16 +476,18 @@ pub(crate) fn find_project_by_path(
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
                 ))
             },
         )
         .optional()?;
-    raw.map(|(id, name, path, created_at)| {
+    raw.map(|(id, name, path, created_at, is_git)| {
         Ok(Project {
             id: parse_id(&id)?,
             name,
             path,
             created_at,
+            is_git: is_git != 0,
         })
     })
     .transpose()
@@ -507,24 +510,27 @@ pub(crate) fn load_projections(conn: &Connection) -> Result<Projections, StoreEr
 }
 
 fn load_projects(conn: &Connection) -> Result<Vec<Project>, StoreError> {
-    let mut stmt =
-        conn.prepare("SELECT id, name, path, created_at FROM projects ORDER BY created_at, rowid")?;
+    let mut stmt = conn.prepare(
+        "SELECT id, name, path, created_at, is_git FROM projects ORDER BY created_at, rowid",
+    )?;
     let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
             row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
         ))
     })?;
     let mut projects = Vec::new();
     for row in rows {
-        let (id, name, path, created_at) = row?;
+        let (id, name, path, created_at, is_git) = row?;
         projects.push(Project {
             id: parse_id(&id)?,
             name,
             path,
             created_at,
+            is_git: is_git != 0,
         });
     }
     Ok(projects)

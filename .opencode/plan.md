@@ -524,3 +524,11 @@ rucher/
 - Saisie : modes édition (défaut, toutes les lettres vont au composer) et navigation (`Échap`, raccourcis `d/a/c/p/P/r/?/PgUp/PgDn` etc. ; `Entrée`/`Tab`/saisie reviennent en édition) ; corrige les raccourcis qui interceptaient les lettres pendant la rédaction.
 - Confort : composer multi-ligne à hauteur dynamique, défilement du transcript avec suivi automatique (`PgUp/PgDn/Home/End`), rechargement à chaud (`r`), conservation du défilement sur les rechargements du même thread, fermeture correcte des overlays sans fuite de touche, `Ctrl+N` guidant vers l'ajout de projet si aucun projet, effacement du brouillon au changement/création de thread.
 - Tests : rendu TUI (modes édition/navigation, overlays Ajouter un projet et Nouveau thread avec mode), hauteur du composer, cycle des modes ; CLI validée sur un dépôt Git temporaire.
+
+### Projets locaux sans Git (23/12/2026)
+
+- `Project` expose `isGit` (migration SQLite v2 : colonne `is_git` sur `projects`, défaut 1 pour les projets existants).
+- `Vcs::resolve_project` accepte un dépôt Git (racine du dépôt, `is_git=true`) ou un répertoire local existant (chemin canonique, `is_git=false`) ; fichiers/chemins inexistants refusés (`NotADirectory`).
+- `project.add` RPC et CLI `rucher project add|list` enregistrent les deux types ; `list` affiche `git`/`local`.
+- Thread sur projet local : provider exécuté directement dans le projet (`use_worktree=false`), `useWorktree=true` refusé avec message explicite ; TUI affiche `[répertoire local]` et désactive worktree ; actions `thread.diff/commit/push/pr` renvoient une erreur claire « thread sans worktree Git » ; checkpoints/rollback réservés aux worktrees Git.
+- Tests : migration/stockage projet local, résolution VCS local/fichier, RPC bout-en-bout projet local (création thread, agent fake, refus worktree, diff indisponible), rendu TUI projet local.

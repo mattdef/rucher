@@ -39,6 +39,7 @@ async fn project_for(vcs: &Vcs, dir: &TempDir) -> Project {
         name: "demo".to_owned(),
         path: root.to_string_lossy().into_owned(),
         created_at: 1_000,
+        is_git: true,
     }
 }
 
@@ -150,4 +151,23 @@ async fn non_git_directory_is_rejected() {
     let vcs = Vcs::new(dir.path().join("worktrees"));
     let err = vcs.resolve_project_root(dir.path()).await.unwrap_err();
     assert!(matches!(err, VcsError::NotARepo(_)));
+}
+
+#[tokio::test]
+async fn resolve_project_accepts_local_directory_and_rejects_file() {
+    let dir = TempDir::new().unwrap();
+    let vcs = Vcs::new(dir.path().join("worktrees"));
+    let resolved = vcs.resolve_project(dir.path()).await.unwrap();
+    assert!(!resolved.is_git);
+    assert_eq!(resolved.path, dir.path().canonicalize().unwrap());
+
+    let file = dir.path().join("note.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let err = vcs.resolve_project(&file).await.unwrap_err();
+    assert!(matches!(err, VcsError::NotADirectory(_)));
+    let err = vcs
+        .resolve_project(&dir.path().join("missing"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VcsError::NotADirectory(_)));
 }

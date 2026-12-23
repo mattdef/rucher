@@ -450,10 +450,11 @@ async fn cmd_project(args: ProjectArgs) -> Result<(), Box<dyn Error>> {
                 None => resolve_data_dir()?,
             };
             let vcs = Vcs::new(data_dir.join("worktrees"));
-            let root = vcs
-                .resolve_project_root(&path)
+            let resolved = vcs
+                .resolve_project(&path)
                 .await
-                .map_err(|err| fail(format!("dépôt Git invalide: {err}")))?;
+                .map_err(|err| fail(format!("répertoire invalide: {err}")))?;
+            let root = resolved.path;
             let root_path = root.to_string_lossy().into_owned();
             let store = Store::open(database_path(&data_dir))?;
             if let Some(existing) = store
@@ -461,8 +462,13 @@ async fn cmd_project(args: ProjectArgs) -> Result<(), Box<dyn Error>> {
                 .await
                 .map_err(|err| fail(err.to_string()))?
             {
+                let kind = if existing.is_git {
+                    "dépôt Git"
+                } else {
+                    "répertoire local"
+                };
                 println!(
-                    "Projet déjà enregistré : {} ({})",
+                    "Projet déjà enregistré ({kind}) : {} ({})",
                     existing.name, existing.path
                 );
                 return Ok(());
@@ -476,11 +482,17 @@ async fn cmd_project(args: ProjectArgs) -> Result<(), Box<dyn Error>> {
                     .to_owned(),
                 path: root_path,
                 created_at: now_ms(),
+                is_git: resolved.is_git,
             };
             match store.insert_project(project.clone()).await {
                 Ok(()) => {
+                    let kind = if project.is_git {
+                        "dépôt Git"
+                    } else {
+                        "répertoire local"
+                    };
                     println!(
-                        "Projet ajouté : {} ({}) [{}]",
+                        "Projet ajouté ({kind}) : {} ({}) [{}]",
                         project.name, project.path, project.id
                     );
                     Ok(())
@@ -506,7 +518,11 @@ async fn cmd_project(args: ProjectArgs) -> Result<(), Box<dyn Error>> {
                 println!("Aucun projet enregistré.");
             }
             for project in projections.projects {
-                println!("{}\t{}\t{}", project.id, project.name, project.path);
+                let kind = if project.is_git { "git" } else { "local" };
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    project.id, project.name, project.path, kind
+                );
             }
             Ok(())
         }
