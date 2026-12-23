@@ -22,7 +22,8 @@ expression: response
             "auto"
           ],
           "resume": true,
-          "steering": true
+          "steering": true,
+          "subagents": false
         },
         "id": "fake",
         "name": "Fake provider"

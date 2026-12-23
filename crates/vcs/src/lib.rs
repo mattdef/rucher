@@ -437,6 +437,12 @@ impl Vcs {
         Ok(())
     }
 
+    /// Nom de la branche courante d'un worktree.
+    pub async fn current_branch(&self, worktree: &Path) -> Result<String, VcsError> {
+        let out = run_git(worktree, &["rev-parse", "--abbrev-ref", "HEAD"], None).await?;
+        Ok(out.stdout.trim().to_owned())
+    }
+
     /// Diff entre un checkpoint et l'arbre de travail courant.
     pub async fn diff_from_checkpoint(
         &self,
@@ -447,6 +453,291 @@ impl Vcs {
         let out = run_git(worktree, &["diff", commit, "--no-color"], None).await?;
         Ok(out.stdout)
     }
+
+    /// Diff entre deux révisions (`to = None` compare `from` à l'arbre de travail).
+    pub async fn diff_revs(
+        &self,
+        worktree: &Path,
+        from: &str,
+        to: Option<&str>,
+    ) -> Result<DiffSummary, VcsError> {
+        let _guard = self.repo_lock(worktree).await?.lock_owned().await;
+        self.diff_revs_locked(worktree, from, to).await
+    }
+
+    async fn diff_revs_locked(
+        &self,
+        worktree: &Path,
+        from: &str,
+        to: Option<&str>,
+    ) -> Result<DiffSummary, VcsError> {
+        let mut name_args: Vec<&str> = vec!["diff", "--name-status", "-z", "--no-color", from];
+        if let Some(to) = to {
+            name_args.push(to);
+        }
+        let name_out = run_git(worktree, &name_args, None).await?;
+        let entries = parse_name_status(&name_out.stdout);
+        let mut stat_args: Vec<&str> = vec!["diff", "--numstat", "-z", "--no-color", from];
+        if let Some(to) = to {
+            stat_args.push(to);
+        }
+        let stat_out = run_git(worktree, &stat_args, None).await?;
+        let stats = parse_numstat(&stat_out.stdout);
+
+        let mut files = Vec::new();
+        for entry in entries {
+            let stat = stats.get(&entry.path);
+            let binary = stat.is_some_and(|s| s.binary);
+            let additions = stat.map(|s| s.additions).unwrap_or(0);
+            let deletions = stat.map(|s| s.deletions).unwrap_or(0);
+            let mut patch = None;
+            let mut truncated = false;
+            if !binary {
+                let mut args: Vec<&str> = vec!["diff", "--no-color", from];
+                if let Some(to) = to {
+                    args.push(to);
+                }
+                args.push("--");
+                args.push(&entry.path);
+                let diff = run_git(worktree, &args, None).await?;
+                if !diff.stdout.is_empty() {
+                    let max_chars = 16_000usize;
+                    if diff.stdout.chars().count() > max_chars {
+                        truncated = true;
+                        patch = Some(diff.stdout.chars().take(max_chars).collect());
+                    } else {
+                        patch = Some(diff.stdout);
+                    }
+                }
+            }
+            files.push(FileDiff {
+                path: entry.path,
+                old_path: entry.old_path,
+                status: entry.status,
+                additions,
+                deletions,
+                binary,
+                patch,
+                truncated,
+            });
+        }
+        if to.is_none() {
+            let status_out = run_git(worktree, &["status", "--porcelain=v2", "-z"], None).await?;
+            for entry in parse_status_entries(&status_out.stdout) {
+                if entry.status != FileStatus::Untracked
+                    || files.iter().any(|file| file.path == entry.path)
+                {
+                    continue;
+                }
+                let path = worktree.join(&entry.path);
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                let binary = bytes.iter().take(8192).any(|byte| *byte == 0);
+                let additions = if binary {
+                    0
+                } else {
+                    String::from_utf8_lossy(&bytes).lines().count() as u32
+                };
+                files.push(FileDiff {
+                    path: entry.path,
+                    old_path: None,
+                    status: FileStatus::Untracked,
+                    additions,
+                    deletions: 0,
+                    binary,
+                    patch: None,
+                    truncated: false,
+                });
+            }
+        }
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let total_additions = files.iter().map(|f| f.additions).sum();
+        let total_deletions = files.iter().map(|f| f.deletions).sum();
+        Ok(DiffSummary {
+            files,
+            total_additions,
+            total_deletions,
+        })
+    }
+
+    /// Détecte la branche de base du dépôt (`main`, `master` ou HEAD distant).
+    pub async fn detect_base_branch(&self, worktree: &Path) -> Option<String> {
+        for candidate in ["main", "master"] {
+            if run_git(
+                worktree,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{candidate}"),
+                ],
+                None,
+            )
+            .await
+            .is_ok()
+            {
+                return Some(candidate.to_owned());
+            }
+        }
+        if let Ok(out) = run_git(
+            worktree,
+            &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+            None,
+        )
+        .await
+        {
+            let branch = out.stdout.trim();
+            if !branch.is_empty() {
+                return Some(branch.strip_prefix("origin/").unwrap_or(branch).to_owned());
+            }
+        }
+        None
+    }
+
+    /// Diff de la branche courante (et du worktree) par rapport à une base.
+    pub async fn diff_against_base(
+        &self,
+        worktree: &Path,
+        base: Option<&str>,
+    ) -> Result<DiffSummary, VcsError> {
+        let _guard = self.repo_lock(worktree).await?.lock_owned().await;
+        let base = match base {
+            Some(base) if !base.trim().is_empty() => base.trim().to_owned(),
+            _ => self
+                .detect_base_branch_locked(worktree)
+                .await
+                .unwrap_or_else(|| "HEAD".to_owned()),
+        };
+        let merge_base = run_git(worktree, &["merge-base", &base, "HEAD"], None)
+            .await
+            .ok()
+            .map(|out| out.stdout.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| base.clone());
+        self.diff_revs_locked(worktree, &merge_base, None).await
+    }
+
+    async fn detect_base_branch_locked(&self, worktree: &Path) -> Option<String> {
+        for candidate in ["main", "master"] {
+            if run_git(
+                worktree,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{candidate}"),
+                ],
+                None,
+            )
+            .await
+            .is_ok()
+            {
+                return Some(candidate.to_owned());
+            }
+        }
+        None
+    }
+
+    /// Diff d'un commit précis (gère le commit racine via l'arbre vide Git).
+    pub async fn diff_commit(
+        &self,
+        worktree: &Path,
+        commit: &str,
+    ) -> Result<DiffSummary, VcsError> {
+        let _guard = self.repo_lock(worktree).await?.lock_owned().await;
+        let parent = run_git(worktree, &["rev-parse", &format!("{commit}^")], None)
+            .await
+            .ok()
+            .map(|out| out.stdout.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let to = commit.to_owned();
+        match parent {
+            Some(parent) => self.diff_revs_locked(worktree, &parent, Some(&to)).await,
+            None => {
+                const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+                self.diff_revs_locked(worktree, EMPTY_TREE, Some(&to)).await
+            }
+        }
+    }
+
+    /// Liste des N derniers commits locaux.
+    pub async fn list_commits(
+        &self,
+        worktree: &Path,
+        limit: u32,
+    ) -> Result<Vec<rucher_protocol::CommitInfo>, VcsError> {
+        let _guard = self.repo_lock(worktree).await?.lock_owned().await;
+        let limit_arg = limit.clamp(1, 200).to_string();
+        let out = run_git(
+            worktree,
+            &[
+                "log",
+                "-n",
+                &limit_arg,
+                "--pretty=format:%H%x1f%s%x1f%an%x1f%ct",
+            ],
+            None,
+        )
+        .await?;
+        let mut commits = Vec::new();
+        for line in out.stdout.lines() {
+            let parts: Vec<&str> = line.split('\u{1f}').collect();
+            if parts.len() < 4 {
+                continue;
+            }
+            commits.push(rucher_protocol::CommitInfo {
+                hash: parts[0].to_owned(),
+                summary: parts[1].to_owned(),
+                author: parts[2].to_owned(),
+                timestamp: parts[3].parse::<i64>().unwrap_or(0),
+            });
+        }
+        Ok(commits)
+    }
+}
+
+struct NameStatusEntry {
+    status: FileStatus,
+    path: String,
+    old_path: Option<String>,
+}
+
+fn parse_name_status(output: &str) -> Vec<NameStatusEntry> {
+    let mut entries = Vec::new();
+    let mut tokens = output.split('\0');
+    while let Some(token) = tokens.next() {
+        if token.is_empty() {
+            continue;
+        }
+        let status_token = token;
+        let code = status_token.chars().next().unwrap_or('M');
+        let status = match code {
+            'A' => FileStatus::Added,
+            'D' => FileStatus::Deleted,
+            'R' => FileStatus::Renamed,
+            'C' => FileStatus::Copied,
+            'T' => FileStatus::Typechange,
+            'U' => FileStatus::Conflicted,
+            'M' => FileStatus::Modified,
+            _ => FileStatus::Other,
+        };
+        if matches!(code, 'R' | 'C') {
+            let old_path = tokens.next().map(str::to_owned);
+            let new_path = tokens.next().unwrap_or_default().to_owned();
+            entries.push(NameStatusEntry {
+                status,
+                path: new_path,
+                old_path,
+            });
+        } else {
+            let path = tokens.next().unwrap_or_default().to_owned();
+            entries.push(NameStatusEntry {
+                status,
+                path,
+                old_path: None,
+            });
+        }
+    }
+    entries
 }
 
 struct StatusEntry {

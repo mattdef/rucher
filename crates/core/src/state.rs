@@ -20,7 +20,7 @@ pub enum ThreadLifecycle {
 
 use rucher_protocol::{ProjectId, RuntimeMode, WorktreeInfo};
 
-/// Configuration immuable d'un thread, fixée à sa création.
+/// Configuration d'un thread, fixée à sa création puis modifiable via `UpdateThread`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadConfig {
@@ -106,8 +106,30 @@ impl ThreadState {
                 self.id = Some(*thread_id);
                 self.config = Some(config.clone());
             }
+            Event::ThreadUpdated {
+                title,
+                provider_id,
+                model_id,
+                model_variant,
+                runtime_mode,
+                ..
+            } => {
+                if let Some(config) = self.config.as_mut() {
+                    config.title = title.clone();
+                    config.provider_id = provider_id.clone();
+                    config.model_id = model_id.clone();
+                    config.model_variant = model_variant.clone();
+                    config.runtime_mode = *runtime_mode;
+                }
+            }
+            Event::ThreadOrganized { .. } => {}
             Event::ThreadArchived { .. } => {
                 self.lifecycle = ThreadLifecycle::Archived;
+            }
+            Event::ThreadUnarchived { .. } => {
+                if self.lifecycle == ThreadLifecycle::Archived {
+                    self.lifecycle = ThreadLifecycle::Active;
+                }
             }
             Event::MessageAdded { message } => {
                 self.messages.push(message.clone());
@@ -116,11 +138,59 @@ impl ThreadState {
                 self.runs.push(run.clone());
                 self.queue.push_back(run.id);
             }
+            Event::QueuedTurnEdited {
+                run_id, content, ..
+            } => {
+                if let Some(message) = self.messages.iter_mut().find(|message| {
+                    message.run_id == Some(*run_id)
+                        && message.role == rucher_protocol::MessageRole::User
+                }) {
+                    message.content = content.clone();
+                }
+            }
+            Event::QueuedTurnRemoved { run_id, .. } => {
+                self.queue.retain(|id| id != run_id);
+                self.runs.retain(|run| run.id != *run_id);
+                self.messages
+                    .retain(|message| message.run_id != Some(*run_id));
+            }
             Event::RunPromoted { run_id, .. } => {
                 if let Some(position) = self.queue.iter().position(|id| id == run_id) {
                     self.queue.remove(position);
                 }
                 self.active_run = Some(*run_id);
+            }
+            Event::QueuedTurnPromoted { run_id, .. } => {
+                if let Some(position) = self.queue.iter().position(|id| id == run_id) {
+                    self.queue.remove(position);
+                    self.queue.push_front(*run_id);
+                }
+            }
+            Event::ThreadRewound {
+                from_message_id, ..
+            } => {
+                if let Some(index) = self
+                    .messages
+                    .iter()
+                    .position(|message| message.id == *from_message_id)
+                {
+                    let removed_messages: Vec<Message> = self.messages.drain(index..).collect();
+                    let mut removed_runs: HashSet<RunId> = HashSet::new();
+                    for message in &removed_messages {
+                        if let Some(run_id) = message.run_id {
+                            removed_runs.insert(run_id);
+                        }
+                    }
+                    self.runs.retain(|run| !removed_runs.contains(&run.id));
+                    self.queue.retain(|id| !removed_runs.contains(id));
+                    self.checkpoints
+                        .retain(|checkpoint| !removed_runs.contains(&checkpoint.run_id));
+                    self.pending_permissions
+                        .retain(|permission| !removed_runs.contains(&permission.run_id));
+                    if self.active_run.is_some_and(|id| removed_runs.contains(&id)) {
+                        self.active_run = None;
+                    }
+                }
             }
             Event::RunStarted { run_id, started_at } => {
                 if let Some(run) = self.run_mut(*run_id) {

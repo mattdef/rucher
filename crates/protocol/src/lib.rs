@@ -18,4 +18,4 @@ pub use methods::{Method, NotificationMethod, method_names, notification_names};
 pub use types::*;
 
 /// Version courante du protocole RPC.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;

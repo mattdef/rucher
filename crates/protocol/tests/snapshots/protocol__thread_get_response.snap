@@ -18,6 +18,7 @@ expression: response
         "outputTokens": 48
       }
     },
+    "archived": false,
     "checkpoints": [
       {
         "commit": "4f2c1d9a8b7e6f5a4c3b2a190807f6e5d4c3b2a1",
@@ -64,8 +65,10 @@ expression: response
         "tool": "shell"
       }
     ],
+    "pinned": false,
     "projectId": "0190a5c0-0000-7000-8000-000000000001",
     "providerId": "fake",
+    "queue": [],
     "runs": [
       {
         "createdAt": 1780000000900,
@@ -81,8 +84,11 @@ expression: response
       }
     ],
     "runtimeMode": "auto",
+    "settled": false,
     "status": "running",
+    "subagents": [],
     "title": "Test du parseur",
+    "unread": false,
     "updatedAt": 1780000005000,
     "worktree": {
       "branch": "rucher/0190a5c0",

@@ -5,10 +5,12 @@
 
 mod auth;
 mod error;
+mod fs_ops;
 mod http;
 mod orchestrator;
 mod provider_runtime;
 mod server_info;
+mod terminal;
 mod vcs_runtime;
 mod worker;
 
@@ -20,6 +22,7 @@ pub use provider_runtime::ProviderRuntime;
 pub use server_info::{
     InstanceLock, ServerInfo, read_server_info, server_json_path, write_server_info,
 };
+pub use terminal::TerminalManager;
 pub use vcs_runtime::VcsExecutor;
 pub use worker::{EffectError, EffectExecutor, EffectWorker, WorkerConfig, WorkerHandles};
 

@@ -12,15 +12,38 @@ pub mod method_names {
     pub const THREAD_CREATE: &str = "thread.create";
     pub const THREAD_LIST: &str = "thread.list";
     pub const THREAD_GET: &str = "thread.get";
+    pub const THREAD_UPDATE: &str = "thread.update";
     pub const THREAD_SEND: &str = "thread.send";
     pub const THREAD_STOP: &str = "thread.stop";
     pub const THREAD_ROLLBACK: &str = "thread.rollback";
     pub const THREAD_ARCHIVE: &str = "thread.archive";
+    pub const THREAD_UNARCHIVE: &str = "thread.unarchive";
+    pub const THREAD_ORGANIZE: &str = "thread.organize";
+    pub const THREAD_FORK: &str = "thread.fork";
+    pub const THREAD_REWIND: &str = "thread.rewind";
+    pub const THREAD_SEARCH: &str = "thread.search";
+    pub const THREAD_QUEUE_LIST: &str = "thread.queue.list";
+    pub const THREAD_QUEUE_EDIT: &str = "thread.queue.edit";
+    pub const THREAD_QUEUE_REMOVE: &str = "thread.queue.remove";
+    pub const THREAD_QUEUE_PROMOTE: &str = "thread.queue.promote";
     pub const PERMISSION_RESPOND: &str = "permission.respond";
     pub const THREAD_DIFF: &str = "thread.diff";
+    pub const THREAD_COMMITS: &str = "thread.commits";
+    pub const THREAD_CHECKPOINT_DIFF: &str = "thread.checkpointDiff";
     pub const THREAD_COMMIT: &str = "thread.commit";
     pub const THREAD_PUSH: &str = "thread.push";
     pub const THREAD_PR: &str = "thread.pr";
+    pub const FS_LIST: &str = "fs.list";
+    pub const FS_READ: &str = "fs.read";
+    pub const FS_WRITE: &str = "fs.write";
+    pub const TERMINAL_LIST: &str = "terminal.list";
+    pub const TERMINAL_CREATE: &str = "terminal.create";
+    pub const TERMINAL_INPUT: &str = "terminal.input";
+    pub const TERMINAL_RESIZE: &str = "terminal.resize";
+    pub const TERMINAL_CLOSE: &str = "terminal.close";
+    pub const SETTINGS_GET: &str = "settings.get";
+    pub const SETTINGS_UPDATE: &str = "settings.update";
+    pub const AGENT_RESTART_SESSION: &str = "agent.restartSession";
     pub const ACTIVITY_LIST: &str = "activity.list";
 
     /// Toutes les méthodes connues, dans l'ordre de déclaration.
@@ -33,15 +56,38 @@ pub mod method_names {
         THREAD_CREATE,
         THREAD_LIST,
         THREAD_GET,
+        THREAD_UPDATE,
         THREAD_SEND,
         THREAD_STOP,
         THREAD_ROLLBACK,
         THREAD_ARCHIVE,
+        THREAD_UNARCHIVE,
+        THREAD_ORGANIZE,
+        THREAD_FORK,
+        THREAD_REWIND,
+        THREAD_SEARCH,
+        THREAD_QUEUE_LIST,
+        THREAD_QUEUE_EDIT,
+        THREAD_QUEUE_REMOVE,
+        THREAD_QUEUE_PROMOTE,
         PERMISSION_RESPOND,
         THREAD_DIFF,
+        THREAD_COMMITS,
+        THREAD_CHECKPOINT_DIFF,
         THREAD_COMMIT,
         THREAD_PUSH,
         THREAD_PR,
+        FS_LIST,
+        FS_READ,
+        FS_WRITE,
+        TERMINAL_LIST,
+        TERMINAL_CREATE,
+        TERMINAL_INPUT,
+        TERMINAL_RESIZE,
+        TERMINAL_CLOSE,
+        SETTINGS_GET,
+        SETTINGS_UPDATE,
+        AGENT_RESTART_SESSION,
         ACTIVITY_LIST,
     ];
 }
@@ -55,6 +101,10 @@ pub mod notification_names {
     pub const PERMISSION_REQUESTED: &str = "permission.requested";
     pub const PERMISSION_RESOLVED: &str = "permission.resolved";
     pub const ACTIVITY_APPENDED: &str = "activity.appended";
+    pub const QUEUE_UPDATED: &str = "queue.updated";
+    pub const TERMINAL_OUTPUT: &str = "terminal.output";
+    pub const TERMINAL_EXITED: &str = "terminal.exited";
+    pub const SUBAGENT_UPDATED: &str = "subagent.updated";
     pub const SERVER_STOPPING: &str = "server.stopping";
 
     /// Toutes les notifications connues, dans l'ordre de déclaration.
@@ -66,6 +116,10 @@ pub mod notification_names {
         PERMISSION_REQUESTED,
         PERMISSION_RESOLVED,
         ACTIVITY_APPENDED,
+        QUEUE_UPDATED,
+        TERMINAL_OUTPUT,
+        TERMINAL_EXITED,
+        SUBAGENT_UPDATED,
         SERVER_STOPPING,
     ];
 }
@@ -81,15 +135,38 @@ pub enum Method {
     ThreadCreate,
     ThreadList,
     ThreadGet,
+    ThreadUpdate,
     ThreadSend,
     ThreadStop,
     ThreadRollback,
     ThreadArchive,
+    ThreadUnarchive,
+    ThreadOrganize,
+    ThreadFork,
+    ThreadRewind,
+    ThreadSearch,
+    ThreadQueueList,
+    ThreadQueueEdit,
+    ThreadQueueRemove,
+    ThreadQueuePromote,
     PermissionRespond,
     ThreadDiff,
+    ThreadCommits,
+    ThreadCheckpointDiff,
     ThreadCommit,
     ThreadPush,
     ThreadPr,
+    FsList,
+    FsRead,
+    FsWrite,
+    TerminalList,
+    TerminalCreate,
+    TerminalInput,
+    TerminalResize,
+    TerminalClose,
+    SettingsGet,
+    SettingsUpdate,
+    AgentRestartSession,
     ActivityList,
     Unknown(String),
 }
@@ -106,15 +183,38 @@ impl Method {
             method_names::THREAD_CREATE => Self::ThreadCreate,
             method_names::THREAD_LIST => Self::ThreadList,
             method_names::THREAD_GET => Self::ThreadGet,
+            method_names::THREAD_UPDATE => Self::ThreadUpdate,
             method_names::THREAD_SEND => Self::ThreadSend,
             method_names::THREAD_STOP => Self::ThreadStop,
             method_names::THREAD_ROLLBACK => Self::ThreadRollback,
             method_names::THREAD_ARCHIVE => Self::ThreadArchive,
+            method_names::THREAD_UNARCHIVE => Self::ThreadUnarchive,
+            method_names::THREAD_ORGANIZE => Self::ThreadOrganize,
+            method_names::THREAD_FORK => Self::ThreadFork,
+            method_names::THREAD_REWIND => Self::ThreadRewind,
+            method_names::THREAD_SEARCH => Self::ThreadSearch,
+            method_names::THREAD_QUEUE_LIST => Self::ThreadQueueList,
+            method_names::THREAD_QUEUE_EDIT => Self::ThreadQueueEdit,
+            method_names::THREAD_QUEUE_REMOVE => Self::ThreadQueueRemove,
+            method_names::THREAD_QUEUE_PROMOTE => Self::ThreadQueuePromote,
             method_names::PERMISSION_RESPOND => Self::PermissionRespond,
             method_names::THREAD_DIFF => Self::ThreadDiff,
+            method_names::THREAD_COMMITS => Self::ThreadCommits,
+            method_names::THREAD_CHECKPOINT_DIFF => Self::ThreadCheckpointDiff,
             method_names::THREAD_COMMIT => Self::ThreadCommit,
             method_names::THREAD_PUSH => Self::ThreadPush,
             method_names::THREAD_PR => Self::ThreadPr,
+            method_names::FS_LIST => Self::FsList,
+            method_names::FS_READ => Self::FsRead,
+            method_names::FS_WRITE => Self::FsWrite,
+            method_names::TERMINAL_LIST => Self::TerminalList,
+            method_names::TERMINAL_CREATE => Self::TerminalCreate,
+            method_names::TERMINAL_INPUT => Self::TerminalInput,
+            method_names::TERMINAL_RESIZE => Self::TerminalResize,
+            method_names::TERMINAL_CLOSE => Self::TerminalClose,
+            method_names::SETTINGS_GET => Self::SettingsGet,
+            method_names::SETTINGS_UPDATE => Self::SettingsUpdate,
+            method_names::AGENT_RESTART_SESSION => Self::AgentRestartSession,
             method_names::ACTIVITY_LIST => Self::ActivityList,
             other => Self::Unknown(other.to_owned()),
         }
@@ -131,15 +231,38 @@ impl Method {
             Self::ThreadCreate => method_names::THREAD_CREATE,
             Self::ThreadList => method_names::THREAD_LIST,
             Self::ThreadGet => method_names::THREAD_GET,
+            Self::ThreadUpdate => method_names::THREAD_UPDATE,
             Self::ThreadSend => method_names::THREAD_SEND,
             Self::ThreadStop => method_names::THREAD_STOP,
             Self::ThreadRollback => method_names::THREAD_ROLLBACK,
             Self::ThreadArchive => method_names::THREAD_ARCHIVE,
+            Self::ThreadUnarchive => method_names::THREAD_UNARCHIVE,
+            Self::ThreadOrganize => method_names::THREAD_ORGANIZE,
+            Self::ThreadFork => method_names::THREAD_FORK,
+            Self::ThreadRewind => method_names::THREAD_REWIND,
+            Self::ThreadSearch => method_names::THREAD_SEARCH,
+            Self::ThreadQueueList => method_names::THREAD_QUEUE_LIST,
+            Self::ThreadQueueEdit => method_names::THREAD_QUEUE_EDIT,
+            Self::ThreadQueueRemove => method_names::THREAD_QUEUE_REMOVE,
+            Self::ThreadQueuePromote => method_names::THREAD_QUEUE_PROMOTE,
             Self::PermissionRespond => method_names::PERMISSION_RESPOND,
             Self::ThreadDiff => method_names::THREAD_DIFF,
+            Self::ThreadCommits => method_names::THREAD_COMMITS,
+            Self::ThreadCheckpointDiff => method_names::THREAD_CHECKPOINT_DIFF,
             Self::ThreadCommit => method_names::THREAD_COMMIT,
             Self::ThreadPush => method_names::THREAD_PUSH,
             Self::ThreadPr => method_names::THREAD_PR,
+            Self::FsList => method_names::FS_LIST,
+            Self::FsRead => method_names::FS_READ,
+            Self::FsWrite => method_names::FS_WRITE,
+            Self::TerminalList => method_names::TERMINAL_LIST,
+            Self::TerminalCreate => method_names::TERMINAL_CREATE,
+            Self::TerminalInput => method_names::TERMINAL_INPUT,
+            Self::TerminalResize => method_names::TERMINAL_RESIZE,
+            Self::TerminalClose => method_names::TERMINAL_CLOSE,
+            Self::SettingsGet => method_names::SETTINGS_GET,
+            Self::SettingsUpdate => method_names::SETTINGS_UPDATE,
+            Self::AgentRestartSession => method_names::AGENT_RESTART_SESSION,
             Self::ActivityList => method_names::ACTIVITY_LIST,
             Self::Unknown(name) => name.as_str(),
         }
@@ -175,6 +298,10 @@ pub enum NotificationMethod {
     PermissionRequested,
     PermissionResolved,
     ActivityAppended,
+    QueueUpdated,
+    TerminalOutput,
+    TerminalExited,
+    SubagentUpdated,
     ServerStopping,
     Unknown(String),
 }
@@ -190,6 +317,10 @@ impl NotificationMethod {
             notification_names::PERMISSION_REQUESTED => Self::PermissionRequested,
             notification_names::PERMISSION_RESOLVED => Self::PermissionResolved,
             notification_names::ACTIVITY_APPENDED => Self::ActivityAppended,
+            notification_names::QUEUE_UPDATED => Self::QueueUpdated,
+            notification_names::TERMINAL_OUTPUT => Self::TerminalOutput,
+            notification_names::TERMINAL_EXITED => Self::TerminalExited,
+            notification_names::SUBAGENT_UPDATED => Self::SubagentUpdated,
             notification_names::SERVER_STOPPING => Self::ServerStopping,
             other => Self::Unknown(other.to_owned()),
         }
@@ -205,6 +336,10 @@ impl NotificationMethod {
             Self::PermissionRequested => notification_names::PERMISSION_REQUESTED,
             Self::PermissionResolved => notification_names::PERMISSION_RESOLVED,
             Self::ActivityAppended => notification_names::ACTIVITY_APPENDED,
+            Self::QueueUpdated => notification_names::QUEUE_UPDATED,
+            Self::TerminalOutput => notification_names::TERMINAL_OUTPUT,
+            Self::TerminalExited => notification_names::TERMINAL_EXITED,
+            Self::SubagentUpdated => notification_names::SUBAGENT_UPDATED,
             Self::ServerStopping => notification_names::SERVER_STOPPING,
             Self::Unknown(name) => name.as_str(),
         }

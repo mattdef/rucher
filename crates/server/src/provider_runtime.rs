@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use rucher_core::{Command, DomainError, Effect, Event};
 use rucher_protocol::{
     ActivityEntry, ActivityKind, DeltaKind, MessageId, MessageRole, Notification,
-    NotificationMethod, PermissionDecision, PermissionId, ProjectId, RunDelta, RunId, ThreadId,
+    NotificationMethod, PermissionDecision, PermissionId, ProjectId, RunDelta, RunId, SubagentInfo,
+    SubagentUpdated, ThreadId,
 };
 use rucher_providers::{ProviderEvent, ProviderRegistry, ProviderSession, StartSessionParams};
 use rucher_store::{NewActivity, Store};
@@ -104,12 +105,72 @@ impl ProviderRuntime {
         if !detail.runs.iter().any(|run| run.id == run_id) {
             return Ok(());
         }
-        let prompt = detail
+        let mut prompt = detail
             .messages
             .iter()
             .find(|message| message.run_id == Some(run_id) && message.role == MessageRole::User)
-            .map(|message| message.content.clone())
+            .map(|message| {
+                let mut content = message.content.clone();
+                for attachment in &message.attachments {
+                    content.push_str("\n\n");
+                    match attachment {
+                        rucher_protocol::MessageAttachment::File { path, label } => {
+                            content.push_str(&format!(
+                                "[Fichier joint: {}{}]",
+                                path,
+                                label
+                                    .as_deref()
+                                    .map(|l| format!(" ({l})"))
+                                    .unwrap_or_default()
+                            ));
+                        }
+                        rucher_protocol::MessageAttachment::Quote {
+                            path,
+                            start_line,
+                            end_line,
+                            snippet,
+                            comment,
+                        } => {
+                            content.push_str(&format!(
+                                "[Citation {path}:{start_line}-{end_line}]\n{snippet}{}",
+                                comment
+                                    .as_deref()
+                                    .map(|c| format!("\nCommentaire: {c}"))
+                                    .unwrap_or_default()
+                            ));
+                        }
+                        rucher_protocol::MessageAttachment::Thread { thread_id, title } => {
+                            content.push_str(&format!("[Thread référencé: {title} ({thread_id})]"));
+                        }
+                        rucher_protocol::MessageAttachment::Model {
+                            provider_id,
+                            model_id,
+                        } => {
+                            content
+                                .push_str(&format!("[Modèle référencé: {provider_id}/{model_id}]"));
+                        }
+                        rucher_protocol::MessageAttachment::Project {
+                            project_id,
+                            name,
+                            path,
+                        } => {
+                            content.push_str(&format!(
+                                "[Projet référencé: {name} ({path}, {project_id})]"
+                            ));
+                        }
+                        rucher_protocol::MessageAttachment::PullRequest { reference } => {
+                            content.push_str(&format!("[Pull request: {reference}]"));
+                        }
+                    }
+                }
+                content
+            })
             .unwrap_or_default();
+        let prior_messages: Vec<&rucher_protocol::Message> = detail
+            .messages
+            .iter()
+            .filter(|message| message.run_id != Some(run_id))
+            .collect();
         let provider_id = detail.summary.provider_id.clone();
         let model_id = detail.summary.model_id.clone();
         let model_variant = detail.summary.model_variant.clone();
@@ -145,21 +206,47 @@ impl ProviderRuntime {
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let resume_key = format!("provider_session:{thread_id}");
+        let stored_session = self
+            .store
+            .get_meta(resume_key.clone())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok());
+        let stored_provider = stored_session
+            .as_ref()
+            .and_then(|value| value.get("providerId").and_then(serde_json::Value::as_str));
+        let provider_changed = stored_provider.is_some_and(|stored| stored != provider_id);
         let resume_id = if provider_info.capabilities.resume {
-            self.store
-                .get_meta(resume_key.clone())
-                .await
-                .ok()
-                .flatten()
-                .and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok())
-                .and_then(|value| {
-                    let provider = value.get("providerId")?.as_str()?;
-                    let resume = value.get("resumeId")?.as_str()?;
-                    (provider == provider_id).then(|| resume.to_owned())
-                })
+            stored_session.as_ref().and_then(|value| {
+                let provider = value.get("providerId")?.as_str()?;
+                let resume = value.get("resumeId")?.as_str()?;
+                (provider == provider_id).then(|| resume.to_owned())
+            })
         } else {
             None
         };
+        // Handoff minimal quand aucune session provider n'est reprenable (changement de
+        // provider, fork, provider sans reprise) : injecter un contexte borné.
+        if resume_id.is_none() && !prior_messages.is_empty() {
+            let mut context = String::from("[Contexte des messages précédents]\n");
+            let start = prior_messages.len().saturating_sub(12);
+            for message in &prior_messages[start..] {
+                let role = match message.role {
+                    MessageRole::User => "Utilisateur",
+                    MessageRole::Assistant => "Assistant",
+                    MessageRole::System => "Système",
+                };
+                let snippet: String = message.content.chars().take(1200).collect();
+                context.push_str(&format!("{role}: {snippet}\n"));
+            }
+            context.push_str("[Fin du contexte]\n\n");
+            if context.len() > 12_000 {
+                context.truncate(12_000);
+            }
+            prompt = format!("{context}{prompt}");
+        }
+        let _ = provider_changed;
         let params = StartSessionParams {
             thread_id,
             run_id,
@@ -328,7 +415,7 @@ async fn run_event_loop(
                     &orchestrator,
                     thread_id,
                     run_id,
-                    ActivityKind::Info,
+                    ActivityKind::Tool,
                     format!("outil {name} ({id}) démarré : {summary}"),
                 )
                 .await;
@@ -340,7 +427,7 @@ async fn run_event_loop(
                     &orchestrator,
                     thread_id,
                     run_id,
-                    ActivityKind::Info,
+                    ActivityKind::Tool,
                     format!("outil {id} {status} : {summary}"),
                 )
                 .await;
@@ -404,6 +491,36 @@ async fn run_event_loop(
                 }
                 terminal = true;
                 break;
+            }
+            ProviderEvent::SubagentUpdated {
+                id,
+                name,
+                status,
+                summary,
+            } => {
+                let subagent = SubagentInfo {
+                    id,
+                    parent_run_id: Some(run_id),
+                    name,
+                    status,
+                    summary,
+                    transcript: Vec::new(),
+                };
+                if let Err(err) = store
+                    .upsert_subagent(thread_id, subagent.clone(), now_ms())
+                    .await
+                {
+                    warn!(error = %err, "failed to persist subagent");
+                }
+                let payload = SubagentUpdated {
+                    thread_id,
+                    subagent,
+                };
+                if let Ok(notification) =
+                    Notification::new(NotificationMethod::SubagentUpdated, &payload)
+                {
+                    orchestrator.publish(notification);
+                }
             }
             ProviderEvent::Exited { code } => {
                 if let Err(err) = orchestrator

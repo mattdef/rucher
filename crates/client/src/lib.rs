@@ -9,7 +9,8 @@ use futures_util::{SinkExt, StreamExt};
 use rucher_protocol::{
     ActivityEntry, ErrorCode, InitializeParams, InitializeResult, Method, Notification,
     NotificationMethod, PROTOCOL_VERSION, PermissionId, PermissionRequest, PermissionResolved,
-    RpcError, RunCompleted, RunDelta, RunId, RunStarted, ThreadDetail, ThreadId, ThreadSummary,
+    QueueUpdated, RpcError, RunCompleted, RunDelta, RunId, RunStarted, ThreadDetail, ThreadId,
+    ThreadSummary,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -223,6 +224,7 @@ pub struct ClientState {
     pub active_runs: HashMap<ThreadId, RunId>,
     pub permissions: HashMap<PermissionId, PermissionRequest>,
     pub streaming: HashMap<RunId, String>,
+    pub queue: HashMap<ThreadId, Vec<rucher_protocol::QueuedTurn>>,
     pub activity: Vec<ActivityEntry>,
 }
 
@@ -237,6 +239,7 @@ impl ClientState {
         let thread_id = detail.summary.id;
         let active_run = detail.summary.active_run.as_ref().map(|run| run.id);
         self.threads.insert(thread_id, detail.summary);
+        self.queue.insert(thread_id, detail.queue);
         for permission in detail.pending_permissions {
             self.permissions.insert(permission.id, permission);
         }
@@ -284,6 +287,11 @@ impl ClientState {
             NotificationMethod::PermissionResolved => {
                 if let Ok(payload) = notification.params_as::<PermissionResolved>() {
                     self.permissions.remove(&payload.permission_id);
+                }
+            }
+            NotificationMethod::QueueUpdated => {
+                if let Ok(payload) = notification.params_as::<QueueUpdated>() {
+                    self.queue.insert(payload.thread_id, payload.turns);
                 }
             }
             NotificationMethod::ActivityAppended => {

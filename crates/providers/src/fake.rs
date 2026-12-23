@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rucher_protocol::{
-    ModelInfo, PermissionDecision, ProviderCapabilities, ProviderInfo, RuntimeMode, Usage,
+    ModelInfo, PermissionDecision, ProviderCapabilities, ProviderInfo, RuntimeMode, SubagentStatus,
+    Usage,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc};
@@ -110,6 +111,16 @@ pub enum FakeStep {
         #[serde(default)]
         delay_ms: u64,
     },
+    /// Met à jour un sous-agent délégué.
+    Subagent {
+        id: String,
+        name: String,
+        status: SubagentStatus,
+        #[serde(default)]
+        summary: Option<String>,
+        #[serde(default)]
+        delay_ms: u64,
+    },
     /// Termine le tour avec succès.
     Complete {
         #[serde(default)]
@@ -129,6 +140,7 @@ impl FakeStep {
             | Self::PermissionRequest { delay_ms, .. }
             | Self::Error { delay_ms, .. }
             | Self::Exit { delay_ms, .. }
+            | Self::Subagent { delay_ms, .. }
             | Self::Complete { delay_ms, .. } => *delay_ms,
         }
     }
@@ -154,6 +166,7 @@ pub fn fake_provider_info() -> ProviderInfo {
             ],
             steering: true,
             conversation_rollback: true,
+            subagents: true,
         },
     }
 }
@@ -429,6 +442,20 @@ async fn run_fake_turn(shared: Arc<FakeShared>, turn: FakeTurn) {
             FakeStep::Exit { code, .. } => {
                 shared.send(ProviderEvent::Exited { code });
                 return;
+            }
+            FakeStep::Subagent {
+                id,
+                name,
+                status,
+                summary,
+                ..
+            } => {
+                shared.send(ProviderEvent::SubagentUpdated {
+                    id,
+                    name,
+                    status,
+                    summary,
+                });
             }
             FakeStep::Complete { usage, .. } => {
                 shared.send(ProviderEvent::TurnCompleted { usage });

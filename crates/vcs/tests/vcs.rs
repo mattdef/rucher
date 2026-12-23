@@ -171,3 +171,44 @@ async fn resolve_project_accepts_local_directory_and_rejects_file() {
         .unwrap_err();
     assert!(matches!(err, VcsError::NotADirectory(_)));
 }
+
+#[tokio::test]
+async fn diff_revs_commits_and_branch_base_cover_turn_and_commit_scopes() {
+    let repo = init_repo();
+    let worktrees = TempDir::new().unwrap();
+    let vcs = Vcs::new(worktrees.path());
+    let project = project_for(&vcs, &repo).await;
+    let thread_id = ThreadId::new();
+    let worktree = vcs.create_worktree(&project, thread_id).await.unwrap();
+    let wt = Path::new(&worktree.path);
+
+    std::fs::write(wt.join("README.md"), "hello\nturn1\n").unwrap();
+    std::fs::write(wt.join("untracked.txt"), "one\ntwo\n").unwrap();
+    let c1 = vcs
+        .capture_checkpoint(wt, thread_id, RunId::new())
+        .await
+        .unwrap();
+    std::fs::write(wt.join("README.md"), "hello\nturn1\nturn2\n").unwrap();
+    let c2 = vcs
+        .capture_checkpoint(wt, thread_id, RunId::new())
+        .await
+        .unwrap();
+    let turn2 = vcs
+        .diff_revs(wt, &c1.commit, Some(&c2.commit))
+        .await
+        .unwrap();
+    assert!(
+        turn2
+            .files
+            .iter()
+            .any(|file| file.path == "README.md" && file.additions >= 1)
+    );
+    let branch = vcs.diff_against_base(wt, Some("HEAD")).await.unwrap();
+    assert!(branch.files.iter().any(|file| file.path == "README.md"));
+    assert!(branch.files.iter().any(|file| file.path == "untracked.txt"));
+    let commits = vcs.list_commits(wt, 5).await.unwrap();
+    assert_eq!(commits.len(), 1);
+    let head_diff = vcs.diff_commit(wt, &commits[0].hash).await.unwrap();
+    assert!(head_diff.files.iter().any(|file| file.path == "README.md"));
+    assert_eq!(vcs.current_branch(wt).await.unwrap(), worktree.branch);
+}

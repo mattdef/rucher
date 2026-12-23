@@ -1,0 +1,235 @@
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use rucher_protocol::{
+    Notification, NotificationMethod, TerminalExited, TerminalInfo, TerminalOutput, ThreadId,
+};
+
+use crate::Orchestrator;
+
+struct TerminalSession {
+    info: TerminalInfo,
+    writer: Mutex<Box<dyn Write + Send>>,
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    child: Mutex<Box<dyn Child + Send + Sync>>,
+}
+
+/// Gestionnaire de terminaux PTY possédés par le serveur.
+#[derive(Clone)]
+pub struct TerminalManager {
+    sessions: Arc<Mutex<HashMap<String, Arc<TerminalSession>>>>,
+}
+
+impl Default for TerminalManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TerminalManager {
+    pub fn new() -> Self {
+        Self {
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn list(&self, thread_id: ThreadId) -> Vec<TerminalInfo> {
+        let sessions = self.sessions.lock().unwrap();
+        let mut list: Vec<TerminalInfo> = sessions
+            .values()
+            .filter(|session| session.info.thread_id == thread_id)
+            .map(|session| session.info.clone())
+            .collect();
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        list
+    }
+
+    pub fn create(
+        &self,
+        thread_id: ThreadId,
+        cwd: &Path,
+        shell: Option<String>,
+        cols: u16,
+        rows: u16,
+        orchestrator: Orchestrator,
+    ) -> Result<TerminalInfo, String> {
+        let cols = cols.max(2);
+        let rows = rows.max(1);
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|err| err.to_string())?;
+        let program = shell
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| default_shell().to_string_lossy().into_owned());
+        let mut command = CommandBuilder::new(program);
+        if cwd.exists() {
+            command.cwd(cwd);
+        }
+        let child = pair
+            .slave
+            .spawn_command(command)
+            .map_err(|err| err.to_string())?;
+        drop(pair.slave);
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|err| err.to_string())?;
+        let writer = pair.master.take_writer().map_err(|err| err.to_string())?;
+        let id = uuid::Uuid::now_v7().to_string();
+        let info = TerminalInfo {
+            id: id.clone(),
+            thread_id,
+            title: format!("terminal {}", self.list(thread_id).len() + 1),
+            cols,
+            rows,
+            alive: true,
+        };
+        let session = Arc::new(TerminalSession {
+            info: info.clone(),
+            writer: Mutex::new(writer),
+            master: Mutex::new(pair.master),
+            child: Mutex::new(child),
+        });
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Arc::clone(&session));
+        let manager = self.clone();
+        let reader_session = Arc::clone(&session);
+        let thread_id_copy = thread_id;
+        let id_copy = id.clone();
+        std::thread::Builder::new()
+            .name("rucher-terminal-reader".to_owned())
+            .spawn(move || {
+                let mut buffer = [0u8; 4096];
+                loop {
+                    match reader.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => {
+                            let data = String::from_utf8_lossy(&buffer[..count]).into_owned();
+                            if data.contains("\u{1b}[6n") {
+                                let mut writer = reader_session.writer.lock().unwrap();
+                                let _ = writer.write_all(b"\x1b[1;1R");
+                                let _ = writer.flush();
+                            }
+                            publish_terminal_output(&orchestrator, thread_id_copy, &id_copy, data);
+                        }
+                    }
+                }
+                manager.sessions.lock().unwrap().remove(&id_copy);
+                let payload = TerminalExited {
+                    thread_id: thread_id_copy,
+                    terminal_id: id_copy,
+                    code: None,
+                };
+                if let Ok(notification) =
+                    Notification::new(NotificationMethod::TerminalExited, &payload)
+                {
+                    orchestrator.publish(notification);
+                }
+            })
+            .map_err(|err| err.to_string())?;
+        Ok(info)
+    }
+
+    pub fn input(&self, thread_id: ThreadId, terminal_id: &str, data: &str) -> Result<(), String> {
+        let session = self.session(thread_id, terminal_id)?;
+        let mut writer = session.writer.lock().unwrap();
+        writer
+            .write_all(data.as_bytes())
+            .map_err(|err| err.to_string())?;
+        writer.flush().map_err(|err| err.to_string())
+    }
+
+    pub fn resize(
+        &self,
+        thread_id: ThreadId,
+        terminal_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), String> {
+        let session = self.session(thread_id, terminal_id)?;
+        session
+            .master
+            .lock()
+            .unwrap()
+            .resize(PtySize {
+                rows: rows.max(1),
+                cols: cols.max(2),
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|err| err.to_string())
+    }
+
+    pub fn close(&self, thread_id: ThreadId, terminal_id: &str) -> Result<(), String> {
+        let session = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let Some(session) = sessions.get(terminal_id) else {
+                return Ok(());
+            };
+            if session.info.thread_id != thread_id {
+                return Err("terminal introuvable".to_owned());
+            }
+            sessions.remove(terminal_id).unwrap()
+        };
+        let _ = session.child.lock().unwrap().kill();
+        Ok(())
+    }
+
+    pub fn close_thread(&self, thread_id: ThreadId) {
+        let ids: Vec<String> = self
+            .list(thread_id)
+            .into_iter()
+            .map(|info| info.id)
+            .collect();
+        for id in ids {
+            let _ = self.close(thread_id, &id);
+        }
+    }
+
+    fn session(
+        &self,
+        thread_id: ThreadId,
+        terminal_id: &str,
+    ) -> Result<Arc<TerminalSession>, String> {
+        let sessions = self.sessions.lock().unwrap();
+        match sessions.get(terminal_id) {
+            Some(session) if session.info.thread_id == thread_id => Ok(Arc::clone(session)),
+            _ => Err("terminal introuvable".to_owned()),
+        }
+    }
+}
+
+fn publish_terminal_output(
+    orchestrator: &Orchestrator,
+    thread_id: ThreadId,
+    terminal_id: &str,
+    data: String,
+) {
+    let payload = TerminalOutput {
+        thread_id,
+        terminal_id: terminal_id.to_owned(),
+        data,
+    };
+    if let Ok(notification) = Notification::new(NotificationMethod::TerminalOutput, &payload) {
+        orchestrator.publish(notification);
+    }
+}
+
+fn default_shell() -> std::ffi::OsString {
+    if cfg!(windows) {
+        std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into())
+    } else {
+        std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into())
+    }
+}

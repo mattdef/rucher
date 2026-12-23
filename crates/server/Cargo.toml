@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 axum.workspace = true
 futures-util.workspace = true
+portable-pty.workspace = true
+uuid.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 rucher-core.workspace = true
@@ -29,3 +31,4 @@ tracing.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 tokio-tungstenite.workspace = true
+

@@ -1,4 +1,4 @@
-use rucher_protocol::{CheckpointId, PermissionId, RunId};
+use rucher_protocol::{CheckpointId, MessageId, PermissionId, RunId};
 
 /// Erreur de domaine : commande invalide pour l'état courant du thread.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -9,16 +9,22 @@ pub enum DomainError {
     ThreadNotCreated,
     #[error("thread is archived")]
     ThreadArchived,
+    #[error("thread is not archived")]
+    ThreadNotArchived,
     #[error("thread is busy")]
     ThreadBusy,
     #[error("invalid thread configuration: {0}")]
     InvalidConfig(String),
     #[error("message is empty")]
     EmptyMessage,
+    #[error("message {0} not found")]
+    MessageNotFound(MessageId),
     #[error("no active run")]
     NoActiveRun,
     #[error("run {0} not found")]
     RunNotFound(RunId),
+    #[error("run {0} is not queued")]
+    RunNotQueued(RunId),
     #[error("run {0} is not active")]
     RunNotActive(RunId),
     #[error("run {0} is not completed")]

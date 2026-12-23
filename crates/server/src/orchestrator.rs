@@ -2,8 +2,9 @@ use std::collections::HashMap;
 
 use rucher_core::{Command, CommandContext, Event, ThreadConfig, ThreadState, decide, effects_for};
 use rucher_protocol::{
-    ActivityKind, CheckpointId, Message, Notification, NotificationMethod, PermissionDecision,
-    PermissionId, PermissionResolved, RunCompleted, RunId, RunStarted, ThreadDetail, ThreadId,
+    ActivityKind, CheckpointId, Message, MessageAttachment, Notification, NotificationMethod,
+    PermissionDecision, PermissionId, PermissionResolved, QueueUpdated, RunCompleted, RunId,
+    RunStarted, RuntimeMode, SendMode, SubagentUpdated, ThreadDetail, ThreadId,
 };
 use rucher_store::{CommitBatch, NewActivity, Store};
 use serde::Serialize;
@@ -109,13 +110,130 @@ impl Orchestrator {
         thread_id: ThreadId,
         content: impl Into<String>,
     ) -> Result<SubmitOutcome, OrchestratorError> {
+        self.send_message_with(thread_id, content, Vec::new(), SendMode::Queue)
+            .await
+    }
+
+    pub async fn send_message_with(
+        &self,
+        thread_id: ThreadId,
+        content: impl Into<String>,
+        attachments: Vec<MessageAttachment>,
+        mode: SendMode,
+    ) -> Result<SubmitOutcome, OrchestratorError> {
         self.submit(
             Some(thread_id),
             Command::SendMessage {
                 content: content.into(),
+                attachments,
+                mode,
             },
         )
         .await
+    }
+
+    pub async fn update_thread(
+        &self,
+        thread_id: ThreadId,
+        title: Option<String>,
+        provider_id: Option<String>,
+        model_id: Option<String>,
+        model_variant: Option<Option<String>>,
+        runtime_mode: Option<RuntimeMode>,
+    ) -> Result<SubmitOutcome, OrchestratorError> {
+        self.submit(
+            Some(thread_id),
+            Command::UpdateThread {
+                title,
+                provider_id,
+                model_id,
+                model_variant,
+                runtime_mode,
+            },
+        )
+        .await
+    }
+
+    pub async fn organize_thread(
+        &self,
+        thread_id: ThreadId,
+        title: Option<String>,
+        pinned: Option<bool>,
+        settled: Option<bool>,
+        snoozed_until: Option<Option<i64>>,
+        mark_read: bool,
+    ) -> Result<SubmitOutcome, OrchestratorError> {
+        self.submit(
+            Some(thread_id),
+            Command::OrganizeThread {
+                title,
+                pinned,
+                settled,
+                snoozed_until,
+                mark_read,
+            },
+        )
+        .await
+    }
+
+    pub async fn unarchive_thread(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<SubmitOutcome, OrchestratorError> {
+        self.submit(Some(thread_id), Command::UnarchiveThread).await
+    }
+
+    pub async fn seed_messages(
+        &self,
+        thread_id: ThreadId,
+        messages: Vec<Message>,
+    ) -> Result<SubmitOutcome, OrchestratorError> {
+        self.submit(Some(thread_id), Command::SeedMessages { messages })
+            .await
+    }
+
+    pub async fn rewind_thread(
+        &self,
+        thread_id: ThreadId,
+        from_message_id: rucher_protocol::MessageId,
+        restore_files: bool,
+    ) -> Result<SubmitOutcome, OrchestratorError> {
+        self.submit(
+            Some(thread_id),
+            Command::RewindThread {
+                from_message_id,
+                restore_files,
+            },
+        )
+        .await
+    }
+
+    pub async fn edit_queued_turn(
+        &self,
+        thread_id: ThreadId,
+        run_id: RunId,
+        content: String,
+    ) -> Result<SubmitOutcome, OrchestratorError> {
+        self.submit(Some(thread_id), Command::EditQueuedTurn { run_id, content })
+            .await
+    }
+
+    pub async fn remove_queued_turn(
+        &self,
+        thread_id: ThreadId,
+        run_id: RunId,
+    ) -> Result<SubmitOutcome, OrchestratorError> {
+        self.submit(Some(thread_id), Command::RemoveQueuedTurn { run_id })
+            .await
+    }
+
+    pub async fn promote_queued_turn(
+        &self,
+        thread_id: ThreadId,
+        run_id: RunId,
+    ) -> Result<SubmitOutcome, OrchestratorError> {
+        self.submit(Some(thread_id), Command::PromoteQueuedTurn { run_id })
+            .await
     }
 
     pub async fn stop(&self, thread_id: ThreadId) -> Result<SubmitOutcome, OrchestratorError> {
@@ -353,6 +471,18 @@ async fn publish_for_events(
             | Event::RunCancelled { run_id, .. }
             | Event::RunInterrupted { run_id, .. } => {
                 publish_run_completed(notifications, detail.as_ref(), *run_id, None);
+                if let Ok(subagents) = store.cancel_subagents(thread_id, *run_id).await {
+                    for subagent in subagents {
+                        publish(
+                            notifications,
+                            NotificationMethod::SubagentUpdated,
+                            &SubagentUpdated {
+                                thread_id,
+                                subagent,
+                            },
+                        );
+                    }
+                }
             }
             Event::CheckpointRecorded { checkpoint } => {
                 let entry = NewActivity {
@@ -382,12 +512,43 @@ async fn publish_for_events(
                 };
                 append_and_publish(store, notifications, entry).await;
             }
+            Event::ThreadUpdated { .. } | Event::ThreadOrganized { .. } => {}
             Event::ThreadCreated { .. }
             | Event::ThreadArchived { .. }
+            | Event::ThreadUnarchived { .. }
             | Event::MessageAdded { .. }
             | Event::TurnQueued { .. }
-            | Event::RunPromoted { .. } => {}
+            | Event::QueuedTurnEdited { .. }
+            | Event::QueuedTurnRemoved { .. }
+            | Event::RunPromoted { .. }
+            | Event::QueuedTurnPromoted { .. }
+            | Event::ThreadRewound { .. } => {}
         }
+    }
+
+    if events.iter().any(|event| {
+        matches!(
+            event,
+            Event::TurnQueued { .. }
+                | Event::QueuedTurnEdited { .. }
+                | Event::QueuedTurnRemoved { .. }
+                | Event::RunPromoted { .. }
+                | Event::QueuedTurnPromoted { .. }
+                | Event::RunCompleted { .. }
+                | Event::RunFailed { .. }
+                | Event::RunCancelled { .. }
+                | Event::RunInterrupted { .. }
+        )
+    }) && let Some(detail) = detail.as_ref()
+    {
+        publish(
+            notifications,
+            NotificationMethod::QueueUpdated,
+            &QueueUpdated {
+                thread_id,
+                turns: detail.queue.clone(),
+            },
+        );
     }
 
     if let Some(summary) = summary {

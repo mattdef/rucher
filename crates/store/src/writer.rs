@@ -3,7 +3,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rucher_core::{Effect, Event, ThreadState};
-use rucher_protocol::{ActivityEntry, CheckpointId, Project, RunId, ThreadDetail, ThreadId};
+use rucher_protocol::{
+    ActivityEntry, CheckpointId, Project, ProjectId, RunId, SubagentInfo, ThreadDetail, ThreadId,
+    ThreadSearchResult, ThreadSummary,
+};
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use tokio::sync::{mpsc, oneshot};
@@ -55,6 +58,32 @@ enum Request {
     LoadThreadDetail {
         thread_id: ThreadId,
         reply: Reply<Option<ThreadDetail>>,
+    },
+    CancelSubagents {
+        thread_id: ThreadId,
+        run_id: RunId,
+        reply: Reply<Vec<SubagentInfo>>,
+    },
+    UpsertSubagent {
+        thread_id: ThreadId,
+        subagent: SubagentInfo,
+        now: i64,
+        reply: Reply<()>,
+    },
+    ListThreads {
+        include_archived: bool,
+        reply: Reply<Vec<ThreadSummary>>,
+    },
+    SearchThreads {
+        query: String,
+        project_id: Option<ProjectId>,
+        include_archived: bool,
+        limit: Option<u32>,
+        reply: Reply<ThreadSearchResult>,
+    },
+    DeleteMeta {
+        key: String,
+        reply: Reply<()>,
     },
     ListActivity {
         thread_id: Option<ThreadId>,
@@ -208,6 +237,66 @@ impl Store {
             .await
     }
 
+    /// Passe en `cancelled` les sous-agents encore actifs d'un run arrêté/échoué.
+    pub async fn cancel_subagents(
+        &self,
+        thread_id: ThreadId,
+        run_id: RunId,
+    ) -> Result<Vec<SubagentInfo>, StoreError> {
+        self.request(|reply| Request::CancelSubagents {
+            thread_id,
+            run_id,
+            reply,
+        })
+        .await
+    }
+
+    /// Enregistre ou met à jour un sous-agent délégué.
+    pub async fn upsert_subagent(
+        &self,
+        thread_id: ThreadId,
+        subagent: SubagentInfo,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        self.request(|reply| Request::UpsertSubagent {
+            thread_id,
+            subagent,
+            now,
+            reply,
+        })
+        .await
+    }
+
+    /// Liste les résumés de threads (archivés inclus si demandé).
+    pub async fn list_threads(
+        &self,
+        include_archived: bool,
+    ) -> Result<Vec<ThreadSummary>, StoreError> {
+        self.request(|reply| Request::ListThreads {
+            include_archived,
+            reply,
+        })
+        .await
+    }
+
+    /// Recherche plein texte (threads, branches, projets, messages).
+    pub async fn search_threads(
+        &self,
+        query: String,
+        project_id: Option<ProjectId>,
+        include_archived: bool,
+        limit: Option<u32>,
+    ) -> Result<ThreadSearchResult, StoreError> {
+        self.request(|reply| Request::SearchThreads {
+            query,
+            project_id,
+            include_archived,
+            limit,
+            reply,
+        })
+        .await
+    }
+
     pub async fn list_activity(
         &self,
         thread_id: Option<ThreadId>,
@@ -290,6 +379,12 @@ impl Store {
         self.request(|reply| Request::GetMeta { key, reply }).await
     }
 
+    /// Supprime une métadonnée serveur.
+    pub async fn delete_meta(&self, key: String) -> Result<(), StoreError> {
+        self.request(|reply| Request::DeleteMeta { key, reply })
+            .await
+    }
+
     /// Supprime une projection de checkpoint (après suppression de sa ref Git).
     pub async fn delete_checkpoint(&self, id: CheckpointId) -> Result<(), StoreError> {
         self.request(|reply| Request::DeleteCheckpoint { id, reply })
@@ -343,6 +438,51 @@ fn handle_request(
         }
         Request::LoadThreadDetail { thread_id, reply } => {
             let _ = reply.send(projections::load_thread_detail(conn, thread_id));
+        }
+        Request::CancelSubagents {
+            thread_id,
+            run_id,
+            reply,
+        } => {
+            let _ = reply.send(projections::cancel_subagents(conn, thread_id, run_id));
+        }
+        Request::UpsertSubagent {
+            thread_id,
+            subagent,
+            now,
+            reply,
+        } => {
+            let _ = reply.send(projections::upsert_subagent(
+                conn, thread_id, &subagent, now,
+            ));
+        }
+        Request::ListThreads {
+            include_archived,
+            reply,
+        } => {
+            let _ = reply.send(projections::list_thread_summaries(conn, include_archived));
+        }
+        Request::SearchThreads {
+            query,
+            project_id,
+            include_archived,
+            limit,
+            reply,
+        } => {
+            let _ = reply.send(projections::search_threads(
+                conn,
+                &query,
+                project_id,
+                include_archived,
+                limit,
+            ));
+        }
+        Request::DeleteMeta { key, reply } => {
+            let result = conn
+                .execute("DELETE FROM meta WHERE key = ?1", rusqlite::params![key])
+                .map(|_| ())
+                .map_err(StoreError::from);
+            let _ = reply.send(result);
         }
         Request::ListActivity {
             thread_id,

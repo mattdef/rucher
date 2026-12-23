@@ -1,5 +1,6 @@
 use rucher_protocol::{
-    CheckpointId, MessageId, PermissionDecision, PermissionId, RunId, ThreadId, Usage,
+    CheckpointId, MessageAttachment, MessageId, PermissionDecision, PermissionId, RunId,
+    RuntimeMode, SendMode, ThreadId, Usage,
 };
 
 use crate::ThreadConfig;
@@ -12,8 +13,42 @@ pub enum Command {
         config: ThreadConfig,
     },
     ArchiveThread,
+    UnarchiveThread,
     SendMessage {
         content: String,
+        attachments: Vec<MessageAttachment>,
+        mode: SendMode,
+    },
+    EditQueuedTurn {
+        run_id: RunId,
+        content: String,
+    },
+    RemoveQueuedTurn {
+        run_id: RunId,
+    },
+    PromoteQueuedTurn {
+        run_id: RunId,
+    },
+    UpdateThread {
+        title: Option<String>,
+        provider_id: Option<String>,
+        model_id: Option<String>,
+        model_variant: Option<Option<String>>,
+        runtime_mode: Option<RuntimeMode>,
+    },
+    OrganizeThread {
+        title: Option<String>,
+        pinned: Option<bool>,
+        settled: Option<bool>,
+        snoozed_until: Option<Option<i64>>,
+        mark_read: bool,
+    },
+    SeedMessages {
+        messages: Vec<rucher_protocol::Message>,
+    },
+    RewindThread {
+        from_message_id: MessageId,
+        restore_files: bool,
     },
     Stop,
     RespondPermission {

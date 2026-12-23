@@ -105,3 +105,63 @@ Prérequis : Rust stable `1.99.1` (épinglé par `rust-toolchain.toml`), `git` ;
 ## Licence
 
 MIT — voir [LICENSE](LICENSE).
+
+## TUI — parité cœur avec T3 Code (browser/desktop)
+
+La TUI a été refondue en modules (`state`, `update`, `render`, `keymap`, `theme`, `commands`) et
+couvre le cœur du pilotage d'agents :
+
+- **Palette `Ctrl+K`** (commandes, threads, projets) et **recherche globale `Ctrl+F`**
+  (threads, branches, projets, messages via `thread.search`).
+- **Panneaux/onglets** (`F2`/`F3`, `F7`) : Diff, Fichiers, Activité, Terminal serveur,
+  Sous-agents, Checkpoints, Paramètres.
+- **Contrôle du thread** : `Ctrl+M` change provider/modèle/variant/mode à chaud
+  (`thread.update`, handoff texte borné si changement de provider) ; `Ctrl+Q` gère la file
+  (éditer, supprimer, promouvoir) ; `Ctrl+O` fork/rewind/citation de message ; rollback par
+  checkpoint depuis le panneau Checkpoints.
+- **Composer** : rappel du prompt (`↑` vide), stash (`Ctrl+S`), slash commands (`/help`,
+  `/new`, `/diff`, `/files`, `/activity`, `/terminal`, `/settings`, `/model`, `/mode`,
+  `/stop`, `/queue`, `/fork`, `/rewind`, `/rollback`, `/search <q>`), mentions `@fichier`,
+  pièces jointes et citations avec commentaire de revue.
+- **Revue** : diff par périmètre (`non commité`, `dernier tour`, `branche vs base`, `commit`),
+  filtre de diff, commentaires inline, visualiseur/éditeur de fichiers (`fs.*`, conflit par
+  hash, chemins validés) et checkpoints/rollback.
+- **Organisation** : sections Épinglés / Actifs / En pause / Terminés / Archivés, pin, settle,
+  snooze, wake, archive/désarchive, renommage, multi-sélection (`Espace`), actions de groupe,
+  undo (`Ctrl+Z`).
+- **Outils** : terminaux PTY persistants côté serveur (multi-terminaux, reconnexion),
+  activité structurée avec tool calls et filtres, sous-agents (capacité provider), usage/contexte
+  dans la barre de statut, écran Paramètres (défauts de nouveau thread, providers, chemins,
+  redémarrage de session agent).
+- **Personnalisation** : `~/.config/rucher/keybindings.toml` (`[keys] action = "ctrl+k"`),
+  `~/.config/rucher/theme.toml` (couleurs), respect de `NO_COLOR`, toasts, confirmations et
+  notifications optionnelles (`RUCHER_TUI_BELL=1`).
+
+### Keybindings principaux (défauts)
+
+| Touche | Action |
+|---|---|
+| `Ctrl+K` / `Ctrl+F` | Palette de commandes / recherche globale |
+| `Ctrl+N` | Nouveau thread (défauts des Paramètres appliqués) |
+| `Ctrl+M` | Modifier provider / modèle / variant / mode du thread |
+| `Ctrl+Q` | File de messages (éditer / supprimer / promouvoir) |
+| `Ctrl+O` | Actions sur les messages (fork, rewind, citer) |
+| `Ctrl+B` / `Ctrl+R` / `Ctrl+G` | Fork / rewind / rollback dernier checkpoint |
+| `Ctrl+X` / `Ctrl+Z` | Arrêter le run / annuler la dernière action |
+| `F2` / `F3` | Ouvrir-fermer / onglet de panneau suivant |
+| `F4`–`F7` | Focus sidebar / transcript / composer / panneau |
+| `d` / `e` / `a` / `t` / `k` / `s` | Panneaux Diff / Fichiers / Activité / Terminal / Checkpoints / Paramètres |
+| `c` / `p` / `P` | Commit / push / PR |
+| `?` | Aide (raccourcis effectifs) |
+| `Ctrl+C` | Quitter |
+
+### Limites connues de la parité cœur
+
+- Les navigateurs intégrés, previews riches (HTML/PDF/images), voice/SnapShots, mobile/relay,
+  workflows/schedules, multi-repo, side chats, `/goal`, revue de PR distante et intégrations
+  issues restent hors périmètre (voir le plan `rucher-tui-parite-coeur`).
+- Les modes de permission sont limités aux modes réellement exposés par le provider
+  (`AutoAcceptEdits` est refusé si le provider ne le distingue pas).
+- Les sous-agents ne sont affichés que pour les providers qui exposent la capacité
+  (`fake` l'expose pour les tests ; ACP/Codex restent à câbler selon leurs protocoles).
+

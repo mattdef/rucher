@@ -14,3 +14,17 @@
 ## Hors périmètre
 
 TLS intégré, OAuth/MCP, multi-utilisateur, isolation sandbox des agents, chiffrement de la base SQLite locale.
+
+## Surface TUI v2 (fichiers, terminaux, recherche)
+
+- `fs.*` : chemins résolus sous le workspace du thread (worktree ou racine du projet), refus des
+  chemins absolus, de `..` et des sorties par lien symbolique ; lecture/écriture bornées
+  (256 Kio / 1 Mio) ; écriture avec contrôle de hash pour détecter les modifications concurrentes
+  de l'agent.
+- `terminal.*` : PTY possédés par le serveur ; entrée/sortie limitées aux sessions du thread
+  demandé ; processus tués à la fermeture/archivage ; aucune séquence n'est exécutée par le
+  serveur (le rendu VT est côté client) ; réponse automatique DSR ConPTY uniquement.
+- `thread.update` : changement de provider validé contre le registre ; mode de permission refusé
+  si le provider ne l'expose pas dans `capabilities.permission_modes`.
+- Recherche et réglages : scopes `read`/`operate` inchangés, aucun secret stocké dans les
+  réglages par défaut ; les journaux n'incluent ni jetons ni contenu brut des fichiers.

@@ -3,9 +3,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use rucher_protocol::SubagentStatus;
 use rucher_providers::{FakeScenario, FakeStep, FakeTurn, ProviderRegistry};
 use rucher_server::{
-    AppState, AuthState, EffectWorker, Orchestrator, ProviderRuntime, Scopes, WorkerConfig, serve,
+    AppState, AuthState, EffectWorker, Orchestrator, ProviderRuntime, Scopes, VcsExecutor,
+    WorkerConfig, serve,
 };
 use rucher_store::Store;
 use rucher_vcs::Vcs;
@@ -93,6 +95,51 @@ async fn start_server() -> TestServer {
                     },
                 ],
             },
+            FakeTurn {
+                steps: vec![
+                    FakeStep::Subagent {
+                        id: "sub-1".to_owned(),
+                        name: "explorer".to_owned(),
+                        status: SubagentStatus::Running,
+                        summary: Some("analyse".to_owned()),
+                        delay_ms: 0,
+                    },
+                    FakeStep::Subagent {
+                        id: "sub-1".to_owned(),
+                        name: "explorer".to_owned(),
+                        status: SubagentStatus::Completed,
+                        summary: Some("terminé".to_owned()),
+                        delay_ms: 0,
+                    },
+                    FakeStep::TextDelta {
+                        text: "Sous-agent terminé".to_owned(),
+                        delay_ms: 0,
+                    },
+                    FakeStep::Complete {
+                        usage: None,
+                        delay_ms: 0,
+                    },
+                ],
+            },
+            FakeTurn {
+                steps: vec![
+                    FakeStep::Subagent {
+                        id: "sub-long".to_owned(),
+                        name: "long-task".to_owned(),
+                        status: SubagentStatus::Running,
+                        summary: Some("en cours".to_owned()),
+                        delay_ms: 0,
+                    },
+                    FakeStep::TextDelta {
+                        text: "travail long".to_owned(),
+                        delay_ms: 1000,
+                    },
+                    FakeStep::Complete {
+                        usage: None,
+                        delay_ms: 0,
+                    },
+                ],
+            },
         ],
     }));
     let vcs = Arc::new(Vcs::new(data.path().join("worktrees")));
@@ -110,9 +157,23 @@ async fn start_server() -> TestServer {
             poll_interval: Duration::from_millis(5),
         },
     ));
+    let vcs_executor = Arc::new(
+        VcsExecutor::new(vcs.clone(), orchestrator.clone(), store.clone())
+            .with_registry(registry.clone()),
+    );
+    let vcs_worker = Arc::new(EffectWorker::new(
+        store.clone(),
+        vcs_executor,
+        WorkerConfig {
+            lease_ms: 5_000,
+            poll_interval: Duration::from_millis(5),
+        },
+    ));
     let shutdown = CancellationToken::new();
-    let _workers = worker.spawn(shutdown.clone());
+    let _workers = worker.spawn_for(&[rucher_store::Lane::Provider], shutdown.clone());
+    let _vcs_workers = vcs_worker.spawn_for(&[rucher_store::Lane::Vcs], shutdown.clone());
     std::mem::forget(_workers);
+    std::mem::forget(_vcs_workers);
 
     let (auth_inner, admin_token) = AuthState::new();
     let auth = Arc::new(auth_inner);
@@ -297,11 +358,11 @@ async fn pairing_flow_ws_auth_and_fake_run_over_rpc() {
     let init = ws
         .call(
             "initialize",
-            json!({"protocolVersion": 1, "clientName": "test"}),
+            json!({"protocolVersion": 2, "clientName": "test"}),
         )
         .await
         .unwrap();
-    assert_eq!(init["protocolVersion"], 1);
+    assert_eq!(init["protocolVersion"], 2);
     assert_eq!(init["serverName"], "rucher");
 
     let providers = ws.call("provider.list", json!({})).await.unwrap();
@@ -451,7 +512,7 @@ async fn pairing_flow_ws_auth_and_fake_run_over_rpc() {
     let read_only = server.auth.issue_token(Scopes::READ);
     let mut read_ws = connect_ws(server.addr, &read_only).await.unwrap();
     read_ws
-        .call("initialize", json!({"protocolVersion": 1}))
+        .call("initialize", json!({"protocolVersion": 2}))
         .await
         .unwrap();
     let denied = read_ws
@@ -472,7 +533,7 @@ async fn local_directory_project_runs_without_git_and_rejects_worktree() {
     std::fs::write(local.path().join("notes.txt"), "local\n").unwrap();
 
     let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
-    ws.call("initialize", json!({"protocolVersion": 1}))
+    ws.call("initialize", json!({"protocolVersion": 2}))
         .await
         .unwrap();
     let project = ws
@@ -548,4 +609,497 @@ async fn local_directory_project_runs_without_git_and_rejects_worktree() {
             .contains("worktree Git")
     );
     let _ = &local;
+}
+
+async fn wait_for_detail(
+    ws: &mut WsClient,
+    thread_id: &str,
+    predicate: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let detail = ws
+            .call("thread.get", json!({"threadId": thread_id}))
+            .await
+            .unwrap();
+        if predicate(&detail) {
+            return detail;
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!("timeout waiting detail: {detail}");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn parity_core_rpc_features() {
+    let server = start_server().await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": 2}))
+        .await
+        .unwrap();
+    let project = ws
+        .call(
+            "project.add",
+            json!({"path": server.repo.path().to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+    let project_id = project["id"].as_str().unwrap().to_owned();
+    let detail = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project_id,
+                "title": "Parité",
+                "providerId": "fake",
+                "modelId": "fake-fast",
+                "runtimeMode": "auto",
+                "useWorktree": true
+            }),
+        )
+        .await
+        .unwrap();
+    let thread_id = detail["id"].as_str().unwrap().to_owned();
+    let worktree = detail["worktree"]["path"].as_str().unwrap().to_owned();
+    std::fs::write(Path::new(&worktree).join("nouveau.txt"), "contenu\n").unwrap();
+
+    // Run + checkpoint.
+    let sent = ws
+        .call(
+            "thread.send",
+            json!({"threadId": thread_id, "content": "Bonjour"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["queued"], false);
+    ws.notification("run.completed", |params| {
+        params["thread"]["id"] == thread_id
+    })
+    .await;
+    let detail = wait_for_detail(&mut ws, &thread_id, |detail| {
+        !detail["checkpoints"].as_array().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(detail["messages"].as_array().unwrap().len(), 2);
+
+    // Diff scopes.
+    let uncommitted = ws
+        .call(
+            "thread.diff",
+            json!({"threadId": thread_id, "scope": "uncommitted"}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        uncommitted["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["path"] == "nouveau.txt")
+    );
+    let turn = ws
+        .call(
+            "thread.diff",
+            json!({"threadId": thread_id, "scope": "turn"}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        turn["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["path"] == "nouveau.txt")
+    );
+    let branch = ws
+        .call(
+            "thread.diff",
+            json!({"threadId": thread_id, "scope": "branch"}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        branch["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["path"] == "nouveau.txt")
+    );
+    let commits = ws
+        .call("thread.commits", json!({"threadId": thread_id, "limit": 5}))
+        .await
+        .unwrap();
+    let head = commits["commits"][0]["hash"].as_str().unwrap().to_owned();
+    let commit_diff = ws
+        .call(
+            "thread.diff",
+            json!({"threadId": thread_id, "scope": "commit", "commit": head}),
+        )
+        .await
+        .unwrap();
+    assert!(!commit_diff["files"].as_array().unwrap().is_empty());
+
+    // Thread update + mode validation.
+    let updated = ws
+        .call(
+            "thread.update",
+            json!({
+                "threadId": thread_id,
+                "modelId": "fake-reasoning",
+                "runtimeMode": "fullAccess"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["modelId"], "fake-reasoning");
+    assert_eq!(updated["runtimeMode"], "fullAccess");
+    let invalid_mode = ws
+        .call(
+            "thread.update",
+            json!({"threadId": thread_id, "runtimeMode": "autoAcceptEdits"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(invalid_mode["code"], -32602);
+
+    // Organisation.
+    let organized = ws
+        .call(
+            "thread.organize",
+            json!({
+                "threadId": thread_id,
+                "title": "Renommé",
+                "pinned": true,
+                "settled": true,
+                "snoozedUntil": 1234567890,
+                "markRead": true
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(organized["title"], "Renommé");
+    assert_eq!(organized["pinned"], true);
+    assert_eq!(organized["settled"], true);
+    assert_eq!(organized["snoozedUntil"], 1234567890);
+    assert_eq!(organized["unread"], false);
+
+    // Recherche.
+    let search = ws
+        .call("thread.search", json!({"query": "Bonjour"}))
+        .await
+        .unwrap();
+    assert!(
+        search["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["kind"] == "message")
+    );
+    let search_title = ws
+        .call("thread.search", json!({"query": "Renommé"}))
+        .await
+        .unwrap();
+    assert!(
+        search_title["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|thread| thread["id"] == thread_id)
+    );
+
+    // File de messages : queue, edit, promote, remove, stop.
+    ws.call(
+        "thread.send",
+        json!({"threadId": thread_id, "content": "Long"}),
+    )
+    .await
+    .unwrap();
+    let queued1 = ws
+        .call(
+            "thread.send",
+            json!({"threadId": thread_id, "content": "Queued 1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(queued1["queued"], true);
+    let queued2 = ws
+        .call(
+            "thread.send",
+            json!({"threadId": thread_id, "content": "Queued 2"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(queued2["queued"], true);
+    let queue = ws
+        .call("thread.queue.list", json!({"threadId": thread_id}))
+        .await
+        .unwrap();
+    let turns = queue["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2);
+    let first_run = turns[0]["run"]["id"].as_str().unwrap().to_owned();
+    let second_run = turns[1]["run"]["id"].as_str().unwrap().to_owned();
+    let edited = ws
+        .call(
+            "thread.queue.edit",
+            json!({"threadId": thread_id, "runId": first_run, "content": "Queued 1 edited"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edited["turns"][0]["message"]["content"], "Queued 1 edited");
+    let promoted = ws
+        .call(
+            "thread.queue.promote",
+            json!({"threadId": thread_id, "runId": second_run}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(promoted["turns"][0]["run"]["id"], second_run);
+    let removed = ws
+        .call(
+            "thread.queue.remove",
+            json!({"threadId": thread_id, "runId": first_run}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(removed["turns"].as_array().unwrap().len(), 1);
+    ws.call("thread.stop", json!({"threadId": thread_id}))
+        .await
+        .unwrap();
+    let detail = wait_for_detail(&mut ws, &thread_id, |detail| {
+        detail["queue"].as_array().unwrap().is_empty() && detail["status"] == "idle"
+    })
+    .await;
+    let last_user = detail["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "user")
+        .unwrap();
+    let last_user_id = last_user["id"].as_str().unwrap().to_owned();
+
+    // Fork + rewind.
+    let forked = ws
+        .call(
+            "thread.fork",
+            json!({"threadId": thread_id, "fromMessageId": last_user_id}),
+        )
+        .await
+        .unwrap();
+    assert_ne!(forked["id"], thread_id);
+    assert!(!forked["messages"].as_array().unwrap().is_empty());
+    let rewound = ws
+        .call(
+            "thread.rewind",
+            json!({"threadId": thread_id, "fromMessageId": last_user_id, "restoreFiles": false}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        rewound["messages"].as_array().unwrap().len()
+            < detail["messages"].as_array().unwrap().len()
+    );
+
+    // Fichiers.
+    let files = ws
+        .call("fs.list", json!({"threadId": thread_id}))
+        .await
+        .unwrap();
+    assert!(
+        files["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == "README.md")
+    );
+    let read = ws
+        .call(
+            "fs.read",
+            json!({"threadId": thread_id, "path": "README.md"}),
+        )
+        .await
+        .unwrap();
+    let hash = read["hash"].as_str().unwrap().to_owned();
+    let written = ws
+        .call(
+            "fs.write",
+            json!({"threadId": thread_id, "path": "README.md", "content": "modifié\n", "expectedHash": hash}),
+        )
+        .await
+        .unwrap();
+    assert!(written["hash"].as_str().is_some());
+    let conflict = ws
+        .call(
+            "fs.write",
+            json!({"threadId": thread_id, "path": "README.md", "content": "x", "expectedHash": hash}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(conflict["code"], -32602);
+    let traversal = ws
+        .call(
+            "fs.read",
+            json!({"threadId": thread_id, "path": "../secret.txt"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(traversal["code"], -32602);
+
+    // Paramètres + restart session.
+    let settings = ws.call("settings.get", json!({})).await.unwrap();
+    assert!(!settings["providers"].as_array().unwrap().is_empty());
+    let updated_settings = ws
+        .call(
+            "settings.update",
+            json!({"defaults": {"followUpMode": "steer", "runtimeMode": "fullAccess", "useWorktree": true}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_settings["defaults"]["followUpMode"], "steer");
+    assert_eq!(updated_settings["defaults"]["useWorktree"], true);
+    let restarted = ws
+        .call("agent.restartSession", json!({"threadId": thread_id}))
+        .await
+        .unwrap();
+    assert_eq!(restarted["cleared"], true);
+
+    // Terminal serveur.
+    let terminal = ws
+        .call(
+            "terminal.create",
+            json!({"threadId": thread_id, "cols": 80, "rows": 24}),
+        )
+        .await
+        .unwrap();
+    let terminal_id = terminal["id"].as_str().unwrap().to_owned();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    ws.call(
+        "terminal.input",
+        json!({"threadId": thread_id, "terminalId": terminal_id, "data": "echo rucher-terminal\r"}),
+    )
+    .await
+    .unwrap();
+    let mut collected = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while !collected.contains("rucher-terminal") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sortie terminal non reçue: {collected:?}"
+        );
+        let output = ws
+            .notification("terminal.output", |params| {
+                params["terminalId"] == terminal_id
+            })
+            .await;
+        if let Some(data) = output["params"]["data"].as_str() {
+            collected.push_str(data);
+        }
+    }
+    ws.call(
+        "terminal.close",
+        json!({"threadId": thread_id, "terminalId": terminal_id}),
+    )
+    .await
+    .unwrap();
+    let terminals = ws
+        .call("terminal.list", json!({"threadId": thread_id}))
+        .await
+        .unwrap();
+    assert!(terminals["terminals"].as_array().unwrap().is_empty());
+
+    // Sous-agent (3e tour fake).
+    ws.call(
+        "thread.send",
+        json!({"threadId": thread_id, "content": "Lance un sous-agent"}),
+    )
+    .await
+    .unwrap();
+    ws.notification("run.completed", |params| {
+        params["thread"]["id"] == thread_id
+    })
+    .await;
+    let detail = wait_for_detail(&mut ws, &thread_id, |detail| {
+        !detail["subagents"].as_array().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(detail["subagents"][0]["name"], "explorer");
+
+    // Arrêt d'un run : les sous-agents actifs passent en `cancelled`.
+    ws.call(
+        "thread.send",
+        json!({"threadId": thread_id, "content": "Tâche longue"}),
+    )
+    .await
+    .unwrap();
+    let detail = wait_for_detail(&mut ws, &thread_id, |detail| {
+        detail["subagents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|subagent| subagent["id"] == "sub-long" && subagent["status"] == "running")
+    })
+    .await;
+    assert!(
+        detail["subagents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|subagent| subagent["name"] == "long-task")
+    );
+    ws.notification("subagent.updated", |params| {
+        params["subagent"]["id"] == "sub-long" && params["subagent"]["status"] == "running"
+    })
+    .await;
+    ws.call("thread.stop", json!({"threadId": thread_id}))
+        .await
+        .unwrap();
+    let detail = wait_for_detail(&mut ws, &thread_id, |detail| {
+        detail["subagents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|subagent| subagent["id"] == "sub-long" && subagent["status"] == "cancelled")
+    })
+    .await;
+    assert!(
+        detail["subagents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|subagent| subagent["id"] == "sub-long" && subagent["status"] == "cancelled")
+    );
+
+    // Archivage / désarchivage / listing.
+    ws.call(
+        "thread.archive",
+        json!({"threadId": thread_id, "force": true}),
+    )
+    .await
+    .unwrap();
+    let active_list = ws.call("thread.list", json!({})).await.unwrap();
+    assert!(
+        !active_list["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|thread| thread["id"] == thread_id)
+    );
+    let all_list = ws
+        .call("thread.list", json!({"includeArchived": true}))
+        .await
+        .unwrap();
+    assert!(
+        all_list["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|thread| thread["id"] == thread_id && thread["archived"] == true)
+    );
+    let unarchived = ws
+        .call("thread.unarchive", json!({"threadId": thread_id}))
+        .await
+        .unwrap();
+    assert_eq!(unarchived["archived"], false);
 }

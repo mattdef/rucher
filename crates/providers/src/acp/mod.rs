@@ -94,6 +94,7 @@ impl AcpProvider {
                 ],
                 steering: false,
                 conversation_rollback: false,
+                subagents: false,
             },
         };
         Self {

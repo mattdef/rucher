@@ -7,6 +7,6 @@ expression: response
   "id": 2,
   "error": {
     "code": -32005,
-    "message": "unsupported protocol version 99; supported: 1"
+    "message": "unsupported protocol version 99; supported: 2"
   }
 }

@@ -80,6 +80,8 @@ impl Harness {
     fn send(&mut self, content: &str) -> RunId {
         let events = self.execute(Command::SendMessage {
             content: content.to_owned(),
+            attachments: Vec::new(),
+            mode: rucher_protocol::SendMode::Queue,
         });
         events
             .iter()
@@ -186,6 +188,8 @@ fn every_non_create_command_is_rejected_on_a_new_thread() {
         Command::ArchiveThread,
         Command::SendMessage {
             content: "Bonjour".to_owned(),
+            attachments: Vec::new(),
+            mode: rucher_protocol::SendMode::Queue,
         },
         Command::Stop,
         Command::RespondPermission {
@@ -231,6 +235,8 @@ fn send_when_idle_promotes_run_and_requires_start_effect() {
     let mut harness = Harness::with_thread();
     let events = harness.execute(Command::SendMessage {
         content: "Bonjour".to_owned(),
+        attachments: Vec::new(),
+        mode: rucher_protocol::SendMode::Queue,
     });
     assert!(matches!(
         events.as_slice(),
@@ -267,6 +273,8 @@ fn empty_or_whitespace_message_is_rejected() {
         let err = harness
             .try_execute(Command::SendMessage {
                 content: content.to_owned(),
+                attachments: Vec::new(),
+                mode: rucher_protocol::SendMode::Queue,
             })
             .unwrap_err();
         assert_eq!(err, DomainError::EmptyMessage);
@@ -312,6 +320,8 @@ fn run_started_rejects_unknown_or_non_queued_runs() {
     // Un run en file n'est pas le run actif.
     let events = harness.execute(Command::SendMessage {
         content: "Suite".to_owned(),
+        attachments: Vec::new(),
+        mode: rucher_protocol::SendMode::Queue,
     });
     let run2 = queued_run(&events).id;
     assert_eq!(
@@ -475,6 +485,8 @@ fn sending_during_a_run_queues_a_turn_without_start_effect() {
 
     let events = harness.execute(Command::SendMessage {
         content: "Deuxième".to_owned(),
+        attachments: Vec::new(),
+        mode: rucher_protocol::SendMode::Queue,
     });
     assert!(matches!(
         events.as_slice(),
@@ -493,6 +505,8 @@ fn sending_during_a_run_queues_a_turn_without_start_effect() {
     });
     let events = harness.execute(Command::SendMessage {
         content: "Troisième".to_owned(),
+        attachments: Vec::new(),
+        mode: rucher_protocol::SendMode::Queue,
     });
     assert!(matches!(
         events.as_slice(),
@@ -509,6 +523,8 @@ fn completed_run_persists_assistant_message_and_promotes_next_turn() {
     harness.execute(Command::RunStarted { run_id: run1 });
     let run2 = queued_run(&harness.execute(Command::SendMessage {
         content: "Deuxième".to_owned(),
+        attachments: Vec::new(),
+        mode: rucher_protocol::SendMode::Queue,
     }))
     .id;
 
@@ -588,6 +604,8 @@ fn failed_run_records_error_and_promotes_next_without_checkpoint() {
     harness.execute(Command::RunStarted { run_id: run1 });
     let run2 = queued_run(&harness.execute(Command::SendMessage {
         content: "Deuxième".to_owned(),
+        attachments: Vec::new(),
+        mode: rucher_protocol::SendMode::Queue,
     }))
     .id;
 
@@ -621,6 +639,8 @@ fn internal_run_cancelled_promotes_next_turn() {
     harness.execute(Command::RunStarted { run_id: run1 });
     let run2 = queued_run(&harness.execute(Command::SendMessage {
         content: "Deuxième".to_owned(),
+        attachments: Vec::new(),
+        mode: rucher_protocol::SendMode::Queue,
     }))
     .id;
 
@@ -665,6 +685,8 @@ fn interrupt_run_marks_run_interrupted_and_promotes_next() {
     });
     let run2 = queued_run(&harness.execute(Command::SendMessage {
         content: "Deuxième".to_owned(),
+        attachments: Vec::new(),
+        mode: rucher_protocol::SendMode::Queue,
     }))
     .id;
 
@@ -716,10 +738,14 @@ fn stop_cancels_active_run_and_clears_queue() {
     });
     let run2 = queued_run(&harness.execute(Command::SendMessage {
         content: "Deuxième".to_owned(),
+        attachments: Vec::new(),
+        mode: rucher_protocol::SendMode::Queue,
     }))
     .id;
     let run3 = queued_run(&harness.execute(Command::SendMessage {
         content: "Troisième".to_owned(),
+        attachments: Vec::new(),
+        mode: rucher_protocol::SendMode::Queue,
     }))
     .id;
     assert_eq!(harness.state.queue.len(), 2);
@@ -786,6 +812,8 @@ fn provider_events_require_the_current_running_run() {
     let run1 = harness.send("Premier");
     let run2 = queued_run(&harness.execute(Command::SendMessage {
         content: "Deuxième".to_owned(),
+        attachments: Vec::new(),
+        mode: rucher_protocol::SendMode::Queue,
     }))
     .id;
 
@@ -1012,6 +1040,8 @@ fn archive_thread_requires_idle_thread_and_blocks_future_commands() {
         Command::ArchiveThread,
         Command::SendMessage {
             content: "Bonjour".to_owned(),
+            attachments: Vec::new(),
+            mode: rucher_protocol::SendMode::Queue,
         },
         Command::Stop,
         Command::RespondPermission {
@@ -1070,6 +1100,8 @@ fn full_lifecycle_keeps_domain_invariants() {
     });
     let run2 = queued_run(&harness.execute(Command::SendMessage {
         content: "Puis corrige le lint".to_owned(),
+        attachments: Vec::new(),
+        mode: rucher_protocol::SendMode::Queue,
     }))
     .id;
     let permission_id = harness.state.pending_permissions[0].id;

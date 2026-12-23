@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -12,14 +12,21 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use rucher_core::DomainError;
 use rucher_protocol::{
-    ActivityListParams, ActivityListResult, ErrorCode, InitializeParams, InitializeResult, Method,
-    NotificationMethod, PROTOCOL_VERSION, PermissionRespondParams, PermissionRespondResult,
-    Project, ProjectAddParams, ProjectId, ProjectListResult, ProviderListResult,
-    ProviderModelsParams, ProviderModelsResult, Request, Response, RpcError, ServerStopping,
-    ThreadCommitParams, ThreadCommitResult, ThreadCreateParams, ThreadDetail, ThreadDiffParams,
-    ThreadGetParams, ThreadId, ThreadListParams, ThreadListResult, ThreadPrParams,
-    ThreadPushParams, ThreadRollbackParams, ThreadSendParams, ThreadSendResult, ThreadStopParams,
-    ThreadSummary,
+    ActivityListParams, ActivityListResult, AgentRestartSessionParams, AgentRestartSessionResult,
+    DiffScope, ErrorCode, FsListParams, FsListResult, FsReadParams, FsWriteParams, FsWriteResult,
+    InitializeParams, InitializeResult, Method, NotificationMethod, PROTOCOL_VERSION,
+    PermissionRespondParams, PermissionRespondResult, Project, ProjectAddParams, ProjectId,
+    ProjectListResult, ProviderListResult, ProviderModelsParams, ProviderModelsResult, Request,
+    Response, RpcError, ServerStopping, SettingsDefaults, SettingsGetParams, SettingsResult,
+    SettingsUpdateParams, TerminalCloseParams, TerminalCreateParams, TerminalInputParams,
+    TerminalListParams, TerminalListResult, TerminalOkResult, TerminalResizeParams,
+    ThreadCheckpointDiffParams, ThreadCommitParams, ThreadCommitResult, ThreadCommitsParams,
+    ThreadCommitsResult, ThreadCreateParams, ThreadDetail, ThreadDiffParams, ThreadForkParams,
+    ThreadGetParams, ThreadId, ThreadListParams, ThreadListResult, ThreadOrganizeParams,
+    ThreadPrParams, ThreadPushParams, ThreadQueueEditParams, ThreadQueueParams, ThreadQueueResult,
+    ThreadQueueRunParams, ThreadRewindParams, ThreadRollbackParams, ThreadSearchParams,
+    ThreadSearchResult, ThreadSendParams, ThreadSendResult, ThreadStopParams, ThreadSummary,
+    ThreadUnarchiveParams, ThreadUpdateParams,
 };
 use rucher_store::StoreError;
 use rucher_vcs::VcsError;
@@ -29,7 +36,9 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::auth::{AuthError, AuthState, PAIRING_TTL_MS, Scopes};
+use crate::fs_ops;
 use crate::now_ms;
+use crate::terminal::TerminalManager;
 use crate::{Orchestrator, OrchestratorError, ServerError};
 
 /// État partagé du serveur HTTP/WS.
@@ -39,6 +48,7 @@ pub struct AppState {
     pub vcs: Arc<rucher_vcs::Vcs>,
     pub registry: Arc<rucher_providers::ProviderRegistry>,
     pub auth: Arc<AuthState>,
+    pub terminals: TerminalManager,
 }
 
 impl AppState {
@@ -55,6 +65,7 @@ impl AppState {
             vcs,
             registry,
             auth,
+            terminals: TerminalManager::new(),
         }
     }
 }
@@ -285,6 +296,9 @@ fn store_error(err: StoreError) -> RpcError {
         StoreError::ThreadNotFound(id) => {
             protocol_error(ErrorCode::NotFound, format!("thread {id} introuvable"))
         }
+        StoreError::RunNotFound(id) => {
+            protocol_error(ErrorCode::NotFound, format!("run {id} introuvable"))
+        }
         StoreError::ProjectAlreadyExists(path) => protocol_error(
             ErrorCode::Conflict,
             format!("projet déjà enregistré: {path}"),
@@ -324,6 +338,7 @@ fn orchestrator_error(err: OrchestratorError) -> RpcError {
             }
             DomainError::ThreadNotCreated
             | DomainError::ThreadArchived
+            | DomainError::ThreadNotArchived
             | DomainError::ThreadBusy
             | DomainError::RollbackUnsupported
             | DomainError::NoActiveRun
@@ -335,6 +350,8 @@ fn orchestrator_error(err: OrchestratorError) -> RpcError {
                 protocol_error(ErrorCode::InvalidParams, domain.to_string())
             }
             DomainError::RunNotFound(_)
+            | DomainError::RunNotQueued(_)
+            | DomainError::MessageNotFound(_)
             | DomainError::PermissionNotPending(_)
             | DomainError::CheckpointNotFound(_) => {
                 protocol_error(ErrorCode::NotFound, domain.to_string())
@@ -383,6 +400,62 @@ async fn thread_worktree(
     Ok((detail, path))
 }
 
+async fn thread_workspace(state: &AppState, thread_id: ThreadId) -> Result<PathBuf, RpcError> {
+    let detail = thread_detail(state, thread_id).await?;
+    if let Some(worktree) = &detail.summary.worktree {
+        return Ok(PathBuf::from(&worktree.path));
+    }
+    let projections = state.store.load_projections().await.map_err(store_error)?;
+    projections
+        .projects
+        .into_iter()
+        .find(|project| project.id == detail.summary.project_id)
+        .map(|project| PathBuf::from(project.path))
+        .ok_or_else(|| protocol_error(ErrorCode::NotFound, "projet du thread introuvable"))
+}
+
+async fn project_for_thread(state: &AppState, detail: &ThreadDetail) -> Result<Project, RpcError> {
+    let projections = state.store.load_projections().await.map_err(store_error)?;
+    projections
+        .projects
+        .into_iter()
+        .find(|project| project.id == detail.summary.project_id)
+        .ok_or_else(|| protocol_error(ErrorCode::NotFound, "projet du thread introuvable"))
+}
+
+async fn queue_result(
+    state: &AppState,
+    thread_id: ThreadId,
+) -> Result<ThreadQueueResult, RpcError> {
+    let detail = thread_detail(state, thread_id).await?;
+    Ok(ThreadQueueResult {
+        thread_id,
+        turns: detail.queue,
+    })
+}
+
+async fn settings_result(state: &AppState) -> Result<SettingsResult, RpcError> {
+    let defaults = state
+        .store
+        .get_meta("settings.defaults".to_owned())
+        .await
+        .map_err(store_error)?
+        .and_then(|raw| serde_json::from_str::<SettingsDefaults>(&raw).ok())
+        .unwrap_or_default();
+    let data_dir = rucher_store::resolve_data_dir()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let config_path = rucher_store::resolve_config_path()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(SettingsResult {
+        defaults,
+        providers: state.registry.list(),
+        data_dir,
+        config_path,
+    })
+}
+
 async fn dispatch(
     state: &Arc<AppState>,
     initialized: &mut bool,
@@ -396,6 +469,7 @@ async fn dispatch(
             format!("méthode inconnue: {method}"),
         ));
     }
+    let _ = &state.terminals;
     if !*initialized && *method != Method::Initialize {
         return Err(protocol_error(
             ErrorCode::InvalidRequest,
@@ -537,6 +611,20 @@ async fn dispatch(
                     format!("provider indisponible: {}", params.provider_id),
                 ));
             }
+            if !info.capabilities.permission_modes.is_empty()
+                && !info
+                    .capabilities
+                    .permission_modes
+                    .contains(&params.runtime_mode)
+            {
+                return Err(protocol_error(
+                    ErrorCode::InvalidParams,
+                    format!(
+                        "mode {:?} non supporté par le provider {}",
+                        params.runtime_mode, params.provider_id
+                    ),
+                ));
+            }
             let model_variant = match params.model_variant.clone() {
                 Some(variant) if variant.trim().is_empty() => {
                     return Err(protocol_error(
@@ -594,7 +682,31 @@ async fn dispatch(
                 ));
             }
             let thread_id = ThreadId::new();
-            let worktree = if params.use_worktree {
+            let worktree = if let Some(reuse_path) = params
+                .reuse_worktree_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+            {
+                if !project.is_git {
+                    return Err(protocol_error(
+                        ErrorCode::InvalidParams,
+                        "worktree indisponible pour un projet local sans Git",
+                    ));
+                }
+                let path = PathBuf::from(reuse_path);
+                if !path.is_dir() {
+                    return Err(protocol_error(
+                        ErrorCode::InvalidParams,
+                        format!("worktree introuvable: {reuse_path}"),
+                    ));
+                }
+                let branch = state.vcs.current_branch(&path).await.map_err(vcs_error)?;
+                Some(rucher_protocol::WorktreeInfo {
+                    path: path.to_string_lossy().into_owned(),
+                    branch,
+                })
+            } else if params.use_worktree {
                 if !project.is_git {
                     return Err(protocol_error(
                         ErrorCode::InvalidParams,
@@ -637,13 +749,17 @@ async fn dispatch(
         }
         Method::ThreadList => {
             check_scopes(scopes, Scopes::READ)?;
-            let params = optional_params::<ThreadListParams>(request)?
-                .unwrap_or(ThreadListParams { project_id: None });
-            let projections = state.store.load_projections().await.map_err(store_error)?;
-            let mut threads: Vec<ThreadSummary> = projections
-                .threads
+            let params =
+                optional_params::<ThreadListParams>(request)?.unwrap_or(ThreadListParams {
+                    project_id: None,
+                    include_archived: false,
+                });
+            let mut threads: Vec<ThreadSummary> = state
+                .store
+                .list_threads(params.include_archived)
+                .await
+                .map_err(store_error)?
                 .into_iter()
-                .map(|detail| detail.summary)
                 .filter(|summary| {
                     params
                         .project_id
@@ -664,7 +780,12 @@ async fn dispatch(
             let params: ThreadSendParams = parse_params(request)?;
             let outcome = state
                 .orchestrator
-                .send_message(params.thread_id, params.content)
+                .send_message_with(
+                    params.thread_id,
+                    params.content,
+                    params.attachments,
+                    params.mode,
+                )
                 .await
                 .map_err(orchestrator_error)?;
             to_value(&ThreadSendResult {
@@ -725,8 +846,482 @@ async fn dispatch(
                 .archive_thread(params.thread_id)
                 .await
                 .map_err(orchestrator_error)?;
+            state.terminals.close_thread(params.thread_id);
             let detail = thread_detail(state, params.thread_id).await?;
             to_value(&detail.summary)
+        }
+        Method::ThreadUpdate => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: ThreadUpdateParams = parse_params(request)?;
+            let detail = thread_detail(state, params.thread_id).await?;
+            let project = project_for_thread(state, &detail).await?;
+            if let Some(provider_id) = params.provider_id.as_deref() {
+                let provider = state.registry.get(provider_id).ok_or_else(|| {
+                    protocol_error(
+                        ErrorCode::NotFound,
+                        format!("provider inconnu: {provider_id}"),
+                    )
+                })?;
+                if !provider.info().available {
+                    return Err(protocol_error(
+                        ErrorCode::ProviderUnavailable,
+                        format!("provider indisponible: {provider_id}"),
+                    ));
+                }
+            }
+            if let Some(mode) = params.runtime_mode {
+                let provider_id = params
+                    .provider_id
+                    .clone()
+                    .unwrap_or_else(|| detail.summary.provider_id.clone());
+                if let Some(provider) = state.registry.get(&provider_id) {
+                    let info = provider.info();
+                    if !info.capabilities.permission_modes.is_empty()
+                        && !info.capabilities.permission_modes.contains(&mode)
+                    {
+                        return Err(protocol_error(
+                            ErrorCode::InvalidParams,
+                            format!("mode {mode:?} non supporté par le provider {provider_id}"),
+                        ));
+                    }
+                }
+            }
+            if params.provider_id.is_some() || params.model_id.is_some() {
+                let provider_id = params
+                    .provider_id
+                    .clone()
+                    .unwrap_or_else(|| detail.summary.provider_id.clone());
+                let model_id = params
+                    .model_id
+                    .clone()
+                    .unwrap_or_else(|| detail.summary.model_id.clone());
+                if let Some(provider) = state.registry.get(&provider_id)
+                    && let Ok(models) = provider.list_models(Path::new(&project.path)).await
+                    && !models.is_empty()
+                {
+                    let model = models
+                        .iter()
+                        .find(|model| model.id == model_id)
+                        .ok_or_else(|| {
+                            protocol_error(
+                                ErrorCode::InvalidParams,
+                                format!("modèle inconnu: {model_id}"),
+                            )
+                        })?;
+                    if let Some(variant) = params.model_variant.as_deref()
+                        && !variant.trim().is_empty()
+                        && !variant.trim().eq_ignore_ascii_case("default")
+                        && !model
+                            .variants
+                            .iter()
+                            .any(|candidate| candidate.id == variant.trim())
+                    {
+                        return Err(protocol_error(
+                            ErrorCode::InvalidParams,
+                            format!("variant inconnu pour {model_id}: {variant}"),
+                        ));
+                    }
+                }
+            }
+            let model_variant = match params.model_variant {
+                Some(variant) => {
+                    let trimmed = variant.trim();
+                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+                        Some(None)
+                    } else {
+                        Some(Some(trimmed.to_owned()))
+                    }
+                }
+                None if params.model_id.is_some() => Some(None),
+                None => None,
+            };
+            state
+                .orchestrator
+                .update_thread(
+                    params.thread_id,
+                    params.title,
+                    params.provider_id,
+                    params.model_id,
+                    model_variant,
+                    params.runtime_mode,
+                )
+                .await
+                .map_err(orchestrator_error)?;
+            let detail = thread_detail(state, params.thread_id).await?;
+            to_value(&detail)
+        }
+        Method::ThreadUnarchive => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: ThreadUnarchiveParams = parse_params(request)?;
+            state
+                .orchestrator
+                .unarchive_thread(params.thread_id)
+                .await
+                .map_err(orchestrator_error)?;
+            let detail = thread_detail(state, params.thread_id).await?;
+            to_value(&detail.summary)
+        }
+        Method::ThreadOrganize => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: ThreadOrganizeParams = parse_params(request)?;
+            let snoozed_until = if params.clear_snooze {
+                Some(None)
+            } else {
+                params.snoozed_until.map(Some)
+            };
+            state
+                .orchestrator
+                .organize_thread(
+                    params.thread_id,
+                    params.title,
+                    params.pinned,
+                    params.settled,
+                    snoozed_until,
+                    params.mark_read,
+                )
+                .await
+                .map_err(orchestrator_error)?;
+            let detail = thread_detail(state, params.thread_id).await?;
+            to_value(&detail.summary)
+        }
+        Method::ThreadQueueList => {
+            check_scopes(scopes, Scopes::READ)?;
+            let params: ThreadQueueParams = parse_params(request)?;
+            to_value(&queue_result(state, params.thread_id).await?)
+        }
+        Method::ThreadQueueEdit => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: ThreadQueueEditParams = parse_params(request)?;
+            state
+                .orchestrator
+                .edit_queued_turn(params.thread_id, params.run_id, params.content)
+                .await
+                .map_err(orchestrator_error)?;
+            to_value(&queue_result(state, params.thread_id).await?)
+        }
+        Method::ThreadQueueRemove => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: ThreadQueueRunParams = parse_params(request)?;
+            state
+                .orchestrator
+                .remove_queued_turn(params.thread_id, params.run_id)
+                .await
+                .map_err(orchestrator_error)?;
+            to_value(&queue_result(state, params.thread_id).await?)
+        }
+        Method::ThreadQueuePromote => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: ThreadQueueRunParams = parse_params(request)?;
+            state
+                .orchestrator
+                .promote_queued_turn(params.thread_id, params.run_id)
+                .await
+                .map_err(orchestrator_error)?;
+            to_value(&queue_result(state, params.thread_id).await?)
+        }
+        Method::ThreadFork => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: ThreadForkParams = parse_params(request)?;
+            let source = thread_detail(state, params.thread_id).await?;
+            let project = project_for_thread(state, &source).await?;
+            let cut_index = match params.from_message_id {
+                Some(message_id) => source
+                    .messages
+                    .iter()
+                    .position(|message| message.id == message_id)
+                    .ok_or_else(|| {
+                        protocol_error(ErrorCode::NotFound, "message de fork introuvable")
+                    })?,
+                None => source.messages.len().saturating_sub(1),
+            };
+            let copied: Vec<rucher_protocol::Message> = source
+                .messages
+                .iter()
+                .take(cut_index + 1)
+                .map(|message| rucher_protocol::Message {
+                    id: rucher_protocol::MessageId::new(),
+                    thread_id: ThreadId::new(),
+                    run_id: None,
+                    role: message.role,
+                    content: message.content.clone(),
+                    usage: message.usage,
+                    attachments: message.attachments.clone(),
+                    created_at: message.created_at,
+                })
+                .collect();
+            let new_thread_id = ThreadId::new();
+            let worktree = if params.use_worktree && project.is_git {
+                Some(
+                    state
+                        .vcs
+                        .create_worktree(&project, new_thread_id)
+                        .await
+                        .map_err(vcs_error)?,
+                )
+            } else {
+                source
+                    .summary
+                    .worktree
+                    .clone()
+                    .filter(|_| params.use_worktree)
+            };
+            let conversation_rollback = state
+                .registry
+                .get(&source.summary.provider_id)
+                .map(|provider| provider.info().capabilities.conversation_rollback)
+                .unwrap_or(false);
+            let config = rucher_core::ThreadConfig {
+                project_id: source.summary.project_id,
+                title: params
+                    .title
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or_else(|| format!("Fork — {}", source.summary.title)),
+                provider_id: source.summary.provider_id.clone(),
+                model_id: source.summary.model_id.clone(),
+                model_variant: source.summary.model_variant.clone(),
+                runtime_mode: source.summary.runtime_mode,
+                worktree,
+                conversation_rollback,
+            };
+            if let Err(err) = state
+                .orchestrator
+                .create_thread_with_id(new_thread_id, config)
+                .await
+            {
+                let _ = state
+                    .vcs
+                    .remove_worktree(&project, new_thread_id, true)
+                    .await;
+                return Err(orchestrator_error(err));
+            }
+            let seeded: Vec<rucher_protocol::Message> = copied
+                .into_iter()
+                .map(|mut message| {
+                    message.thread_id = new_thread_id;
+                    message
+                })
+                .collect();
+            if !seeded.is_empty()
+                && let Err(err) = state
+                    .orchestrator
+                    .seed_messages(new_thread_id, seeded)
+                    .await
+            {
+                return Err(orchestrator_error(err));
+            }
+            let detail = thread_detail(state, new_thread_id).await?;
+            to_value(&detail)
+        }
+        Method::ThreadRewind => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: ThreadRewindParams = parse_params(request)?;
+            let detail = thread_detail(state, params.thread_id).await?;
+            let target = detail
+                .messages
+                .iter()
+                .find(|message| message.id == params.from_message_id)
+                .ok_or_else(|| protocol_error(ErrorCode::NotFound, "message introuvable"))?;
+            if params.restore_files {
+                let Some(worktree) = detail.summary.worktree.as_ref() else {
+                    return Err(protocol_error(
+                        ErrorCode::InvalidState,
+                        "thread sans worktree Git",
+                    ));
+                };
+                let checkpoint = detail
+                    .checkpoints
+                    .iter()
+                    .filter(|checkpoint| checkpoint.created_at <= target.created_at)
+                    .max_by_key(|checkpoint| checkpoint.created_at);
+                let Some(checkpoint) = checkpoint else {
+                    return Err(protocol_error(
+                        ErrorCode::InvalidState,
+                        "aucun checkpoint antérieur au message",
+                    ));
+                };
+                state
+                    .vcs
+                    .restore_checkpoint(Path::new(&worktree.path), &checkpoint.commit)
+                    .await
+                    .map_err(vcs_error)?;
+            }
+            if let Some(provider) = state.registry.get(&detail.summary.provider_id)
+                && provider.info().capabilities.conversation_rollback
+            {
+                provider
+                    .rollback_conversation(params.thread_id, 1)
+                    .await
+                    .map_err(|err| protocol_error(ErrorCode::ProviderError, err.to_string()))?;
+            }
+            state
+                .orchestrator
+                .rewind_thread(
+                    params.thread_id,
+                    params.from_message_id,
+                    params.restore_files,
+                )
+                .await
+                .map_err(orchestrator_error)?;
+            let detail = thread_detail(state, params.thread_id).await?;
+            to_value(&detail)
+        }
+        Method::ThreadSearch => {
+            check_scopes(scopes, Scopes::READ)?;
+            let params: ThreadSearchParams = parse_params(request)?;
+            let result: ThreadSearchResult = state
+                .store
+                .search_threads(
+                    params.query,
+                    params.project_id,
+                    params.include_archived,
+                    params.limit,
+                )
+                .await
+                .map_err(store_error)?;
+            to_value(&result)
+        }
+        Method::ThreadCommits => {
+            check_scopes(scopes, Scopes::READ)?;
+            let params: ThreadCommitsParams = parse_params(request)?;
+            let (_detail, path) = thread_worktree(state, params.thread_id).await?;
+            let commits = state
+                .vcs
+                .list_commits(&path, params.limit.unwrap_or(50))
+                .await
+                .map_err(vcs_error)?;
+            to_value(&ThreadCommitsResult { commits })
+        }
+        Method::ThreadCheckpointDiff => {
+            check_scopes(scopes, Scopes::READ)?;
+            let params: ThreadCheckpointDiffParams = parse_params(request)?;
+            let (detail, path) = thread_worktree(state, params.thread_id).await?;
+            let checkpoint = detail
+                .checkpoints
+                .iter()
+                .find(|checkpoint| checkpoint.id == params.checkpoint_id)
+                .ok_or_else(|| protocol_error(ErrorCode::NotFound, "checkpoint introuvable"))?;
+            let diff = state
+                .vcs
+                .diff_revs(&path, &checkpoint.commit, None)
+                .await
+                .map_err(vcs_error)?;
+            to_value(&diff)
+        }
+        Method::FsList => {
+            check_scopes(scopes, Scopes::READ)?;
+            let params: FsListParams = parse_params(request)?;
+            let root = thread_workspace(state, params.thread_id).await?;
+            let entries = fs_ops::list_entries(&root, params.path.as_deref(), 500)
+                .map_err(|err| protocol_error(ErrorCode::InvalidParams, err))?;
+            to_value(&FsListResult { entries })
+        }
+        Method::FsRead => {
+            check_scopes(scopes, Scopes::READ)?;
+            let params: FsReadParams = parse_params(request)?;
+            let root = thread_workspace(state, params.thread_id).await?;
+            let file = fs_ops::read_file(&root, &params.path, 256 * 1024)
+                .map_err(|err| protocol_error(ErrorCode::InvalidParams, err))?;
+            to_value(&file)
+        }
+        Method::FsWrite => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: FsWriteParams = parse_params(request)?;
+            let root = thread_workspace(state, params.thread_id).await?;
+            let hash = fs_ops::write_file(
+                &root,
+                &params.path,
+                &params.content,
+                params.expected_hash.as_deref(),
+                1024 * 1024,
+            )
+            .map_err(|err| protocol_error(ErrorCode::InvalidParams, err))?;
+            to_value(&FsWriteResult {
+                path: params.path,
+                hash,
+            })
+        }
+        Method::TerminalList => {
+            check_scopes(scopes, Scopes::READ)?;
+            let params: TerminalListParams = parse_params(request)?;
+            to_value(&TerminalListResult {
+                terminals: state.terminals.list(params.thread_id),
+            })
+        }
+        Method::TerminalCreate => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: TerminalCreateParams = parse_params(request)?;
+            let root = thread_workspace(state, params.thread_id).await?;
+            let info = state
+                .terminals
+                .create(
+                    params.thread_id,
+                    &root,
+                    params.shell,
+                    params.cols,
+                    params.rows,
+                    state.orchestrator.clone(),
+                )
+                .map_err(|err| protocol_error(ErrorCode::InternalError, err))?;
+            to_value(&info)
+        }
+        Method::TerminalInput => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: TerminalInputParams = parse_params(request)?;
+            state
+                .terminals
+                .input(params.thread_id, &params.terminal_id, &params.data)
+                .map_err(|err| protocol_error(ErrorCode::NotFound, err))?;
+            to_value(&TerminalOkResult { ok: true })
+        }
+        Method::TerminalResize => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: TerminalResizeParams = parse_params(request)?;
+            state
+                .terminals
+                .resize(
+                    params.thread_id,
+                    &params.terminal_id,
+                    params.cols,
+                    params.rows,
+                )
+                .map_err(|err| protocol_error(ErrorCode::NotFound, err))?;
+            to_value(&TerminalOkResult { ok: true })
+        }
+        Method::TerminalClose => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: TerminalCloseParams = parse_params(request)?;
+            state
+                .terminals
+                .close(params.thread_id, &params.terminal_id)
+                .map_err(|err| protocol_error(ErrorCode::NotFound, err))?;
+            to_value(&TerminalOkResult { ok: true })
+        }
+        Method::SettingsGet => {
+            check_scopes(scopes, Scopes::READ)?;
+            let _params: SettingsGetParams =
+                optional_params::<SettingsGetParams>(request)?.unwrap_or_default();
+            to_value(&settings_result(state).await?)
+        }
+        Method::SettingsUpdate => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: SettingsUpdateParams = parse_params(request)?;
+            let serialized = serde_json::to_string(&params.defaults).map_err(|err| {
+                protocol_error(ErrorCode::InternalError, format!("sérialisation: {err}"))
+            })?;
+            state
+                .store
+                .set_meta("settings.defaults".to_owned(), serialized)
+                .await
+                .map_err(store_error)?;
+            to_value(&settings_result(state).await?)
+        }
+        Method::AgentRestartSession => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: AgentRestartSessionParams = parse_params(request)?;
+            let _ = thread_detail(state, params.thread_id).await?;
+            let key = format!("provider_session:{}", params.thread_id);
+            state.store.delete_meta(key).await.map_err(store_error)?;
+            to_value(&AgentRestartSessionResult { cleared: true })
         }
         Method::PermissionRespond => {
             check_scopes(scopes, Scopes::OPERATE)?;
@@ -744,8 +1339,60 @@ async fn dispatch(
         Method::ThreadDiff => {
             check_scopes(scopes, Scopes::READ)?;
             let params: ThreadDiffParams = parse_params(request)?;
-            let (_detail, path) = thread_worktree(state, params.thread_id).await?;
-            let diff = state.vcs.diff(&path).await.map_err(vcs_error)?;
+            let (detail, path) = thread_worktree(state, params.thread_id).await?;
+            let diff = match params.scope {
+                DiffScope::Uncommitted => state.vcs.diff(&path).await.map_err(vcs_error)?,
+                DiffScope::Turn => {
+                    let checkpoint = match params.run_id {
+                        Some(run_id) => detail
+                            .checkpoints
+                            .iter()
+                            .find(|checkpoint| checkpoint.run_id == run_id)
+                            .cloned(),
+                        None => detail.checkpoints.last().cloned(),
+                    };
+                    let Some(checkpoint) = checkpoint else {
+                        return Err(protocol_error(
+                            ErrorCode::InvalidState,
+                            "aucun checkpoint pour ce tour",
+                        ));
+                    };
+                    let index = detail
+                        .checkpoints
+                        .iter()
+                        .position(|item| item.id == checkpoint.id)
+                        .unwrap_or(0);
+                    if index > 0 {
+                        let previous = &detail.checkpoints[index - 1];
+                        state
+                            .vcs
+                            .diff_revs(&path, &previous.commit, Some(&checkpoint.commit))
+                            .await
+                            .map_err(vcs_error)?
+                    } else {
+                        state
+                            .vcs
+                            .diff_commit(&path, &checkpoint.commit)
+                            .await
+                            .map_err(vcs_error)?
+                    }
+                }
+                DiffScope::Branch => state
+                    .vcs
+                    .diff_against_base(&path, params.base.as_deref())
+                    .await
+                    .map_err(vcs_error)?,
+                DiffScope::Commit => {
+                    let commit = params.commit.as_deref().ok_or_else(|| {
+                        protocol_error(ErrorCode::InvalidParams, "hash de commit manquant")
+                    })?;
+                    state
+                        .vcs
+                        .diff_commit(&path, commit)
+                        .await
+                        .map_err(vcs_error)?
+                }
+            };
             to_value(&diff)
         }
         Method::ThreadCommit => {

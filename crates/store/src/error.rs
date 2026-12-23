@@ -19,6 +19,8 @@ pub enum StoreError {
     InvalidStoredValue(String),
     #[error("thread {0} not found")]
     ThreadNotFound(ThreadId),
+    #[error("run {0} not found")]
+    RunNotFound(rucher_protocol::RunId),
     #[error("project already exists at {0}")]
     ProjectAlreadyExists(String),
     #[error("outbox item {0} not found")]

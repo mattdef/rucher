@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 use rucher_protocol::{
-    ModelInfo, PermissionDecision, ProviderInfo, RunId, RuntimeMode, ThreadId, Usage,
+    ModelInfo, PermissionDecision, ProviderInfo, RunId, RuntimeMode, SubagentStatus, ThreadId,
+    Usage,
 };
 use tokio::sync::mpsc;
 
@@ -61,6 +62,13 @@ pub enum ProviderEvent {
     TurnCompleted { usage: Option<Usage> },
     /// Le tour a échoué.
     TurnFailed { message: String },
+    /// Mise à jour d'un sous-agent délégué (capacité `subagents`).
+    SubagentUpdated {
+        id: String,
+        name: String,
+        status: SubagentStatus,
+        summary: Option<String>,
+    },
     /// Le process/sous-processus provider s'est arrêté.
     Exited { code: Option<i32> },
 }

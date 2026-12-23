@@ -4,8 +4,9 @@ use crate::PROTOCOL_VERSION;
 use crate::error::{ErrorCode, RpcError};
 use crate::ids::{CheckpointId, MessageId, PermissionId, ProjectId, RunId, ThreadId};
 use crate::types::{
-    ActivityEntry, DiffSummary, Message, ModelInfo, PermissionDecision, PermissionRequest, Project,
-    ProviderInfo, Run, RuntimeMode, ThreadSummary,
+    ActivityEntry, CommitInfo, DiffScope, DiffSummary, FileEntry, Message, MessageAttachment,
+    ModelInfo, PermissionDecision, PermissionRequest, Project, ProviderInfo, Run, RuntimeMode,
+    SettingsDefaults, SubagentInfo, TerminalInfo, ThreadSummary,
 };
 
 // --- initialize -----------------------------------------------------------
@@ -121,6 +122,9 @@ pub struct ThreadCreateParams {
     pub runtime_mode: RuntimeMode,
     #[serde(default)]
     pub use_worktree: bool,
+    /// Réutilise un worktree existant (chemin) au lieu d'en créer un nouveau.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse_worktree_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +132,8 @@ pub struct ThreadCreateParams {
 pub struct ThreadListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<ProjectId>,
+    #[serde(default)]
+    pub include_archived: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,11 +150,25 @@ pub struct ThreadGetParams {
 
 // --- thread.send / thread.stop / thread.rollback ---------------------------
 
+/// Comportement d'envoi d'un message pendant qu'un run est actif.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SendMode {
+    #[default]
+    Queue,
+    /// Promeut le message en tête de file (ou l'exécute immédiatement si idle).
+    Steer,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadSendParams {
     pub thread_id: ThreadId,
     pub content: String,
+    #[serde(default)]
+    pub mode: SendMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<MessageAttachment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,6 +201,125 @@ pub struct ThreadArchiveParams {
     pub force: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadUnarchiveParams {
+    pub thread_id: ThreadId,
+}
+
+// --- thread.update ---------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadUpdateParams {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// Variante cible ; `"default"` ou chaîne vide efface la variante.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_variant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_mode: Option<RuntimeMode>,
+}
+
+// --- thread.organize / search ----------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadOrganizeParams {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<i64>,
+    #[serde(default)]
+    pub clear_snooze: bool,
+    #[serde(default)]
+    pub mark_read: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadForkParams {
+    pub thread_id: ThreadId,
+    /// Message jusqu'auquel copier l'historique (inclus). Défaut : tout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_message_id: Option<MessageId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub use_worktree: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadRewindParams {
+    pub thread_id: ThreadId,
+    /// Message à partir duquel la conversation est tronquée (exclu).
+    pub from_message_id: MessageId,
+    #[serde(default)]
+    pub restore_files: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSearchParams {
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    #[serde(default)]
+    pub include_archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSearchResult {
+    pub threads: Vec<ThreadSummary>,
+    #[serde(default)]
+    pub hits: Vec<crate::types::SearchHit>,
+}
+
+// --- queue -----------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadQueueParams {
+    pub thread_id: ThreadId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadQueueResult {
+    pub thread_id: ThreadId,
+    #[serde(default)]
+    pub turns: Vec<crate::types::QueuedTurn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadQueueEditParams {
+    pub thread_id: ThreadId,
+    pub run_id: RunId,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadQueueRunParams {
+    pub thread_id: ThreadId,
+    pub run_id: RunId,
+}
+
 // --- permission.respond ---------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +343,35 @@ pub struct PermissionRespondResult {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadDiffParams {
     pub thread_id: ThreadId,
+    #[serde(default)]
+    pub scope: DiffScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadCommitsParams {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadCommitsResult {
+    pub commits: Vec<CommitInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadCheckpointDiffParams {
+    pub thread_id: ThreadId,
+    pub checkpoint_id: CheckpointId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,6 +417,143 @@ pub struct ThreadPrParams {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadPrResult {
     pub url: String,
+}
+
+// --- filesystem ------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FsListParams {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsListResult {
+    pub entries: Vec<FileEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsReadParams {
+    pub thread_id: ThreadId,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsWriteParams {
+    pub thread_id: ThreadId,
+    pub path: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsWriteResult {
+    pub path: String,
+    pub hash: String,
+}
+
+// --- terminal (serveur) ----------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalListParams {
+    pub thread_id: ThreadId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalListResult {
+    pub terminals: Vec<TerminalInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalCreateParams {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    #[serde(default = "default_terminal_cols")]
+    pub cols: u16,
+    #[serde(default = "default_terminal_rows")]
+    pub rows: u16,
+}
+
+fn default_terminal_cols() -> u16 {
+    80
+}
+
+fn default_terminal_rows() -> u16 {
+    24
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalInputParams {
+    pub thread_id: ThreadId,
+    pub terminal_id: String,
+    pub data: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalResizeParams {
+    pub thread_id: ThreadId,
+    pub terminal_id: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalCloseParams {
+    pub thread_id: ThreadId,
+    pub terminal_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalOkResult {
+    pub ok: bool,
+}
+
+// --- settings --------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsGetParams {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsResult {
+    pub defaults: SettingsDefaults,
+    pub providers: Vec<ProviderInfo>,
+    pub data_dir: String,
+    pub config_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsUpdateParams {
+    pub defaults: SettingsDefaults,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRestartSessionParams {
+    pub thread_id: ThreadId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRestartSessionResult {
+    pub cleared: bool,
 }
 
 // --- activity.list --------------------------------------------------------
@@ -335,6 +640,41 @@ pub type ActivityAppended = ActivityEntry;
 
 /// Payload détaillé de `thread.diff`.
 pub type ThreadDiffResult = DiffSummary;
+
+/// Payload de `terminal.output`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalOutput {
+    pub thread_id: ThreadId,
+    pub terminal_id: String,
+    pub data: String,
+}
+
+/// Payload de `terminal.exited`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalExited {
+    pub thread_id: ThreadId,
+    pub terminal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i32>,
+}
+
+/// Payload de `queue.updated`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueUpdated {
+    pub thread_id: ThreadId,
+    pub turns: Vec<crate::types::QueuedTurn>,
+}
+
+/// Payload de `subagent.updated`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentUpdated {
+    pub thread_id: ThreadId,
+    pub subagent: SubagentInfo,
+}
 
 #[cfg(test)]
 mod tests {

@@ -6,10 +6,16 @@ use rusqlite::Connection;
 use crate::error::StoreError;
 
 /// Version de schéma attendue par ce binaire.
-pub(crate) const LATEST_SCHEMA_VERSION: i64 = 3;
+pub(crate) const LATEST_SCHEMA_VERSION: i64 = 5;
 
 /// Migrations versionnées : l'index + 1 correspond à `PRAGMA user_version`.
-const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2, MIGRATION_3];
+const MIGRATIONS: &[&str] = &[
+    MIGRATION_1,
+    MIGRATION_2,
+    MIGRATION_3,
+    MIGRATION_4,
+    MIGRATION_5,
+];
 
 const MIGRATION_1: &str = r#"
 CREATE TABLE projects (
@@ -131,6 +137,32 @@ ALTER TABLE projects ADD COLUMN is_git INTEGER NOT NULL DEFAULT 1;
 /// Variante de modèle choisie pour un thread (`provider/model#variant`).
 const MIGRATION_3: &str = r#"
 ALTER TABLE threads ADD COLUMN model_variant TEXT;
+"#;
+
+/// Protocole v2 : organisation des threads, file ordonnée, pièces jointes.
+const MIGRATION_4: &str = r#"
+ALTER TABLE threads ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE threads ADD COLUMN settled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE threads ADD COLUMN snoozed_until INTEGER;
+ALTER TABLE threads ADD COLUMN last_read_at INTEGER;
+ALTER TABLE threads ADD COLUMN unread INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN queue_position INTEGER;
+ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]';
+"#;
+
+/// Protocole v2 : sous-agents délégués persistés par thread.
+const MIGRATION_5: &str = r#"
+CREATE TABLE subagents (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    parent_run_id TEXT,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    summary TEXT,
+    transcript TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_subagents_thread ON subagents(thread_id);
 "#;
 
 /// Ouvre la connexion, configure SQLite (WAL, FK, busy_timeout) et migre.

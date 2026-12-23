@@ -2,17 +2,18 @@ use std::fmt::Debug;
 
 use rucher_protocol::{
     ActivityEntry, ActivityKind, ActivityListParams, ActivityListResult, Checkpoint, CheckpointId,
-    DeltaKind, DiffSummary, ErrorCode, FileDiff, FileStatus, InitializeParams, InitializeResult,
-    Message, MessageId, MessageRole, Method, ModelInfo, ModelVariant, Notification,
-    NotificationMethod, PermissionDecision, PermissionId, PermissionRequest, PermissionResolved,
-    PermissionRespondParams, PermissionRespondResult, Project, ProjectAddParams, ProjectId,
-    ProjectListResult, ProviderCapabilities, ProviderInfo, ProviderListResult,
-    ProviderModelsParams, ProviderModelsResult, Request, RequestId, Response, Run, RunCompleted,
-    RunDelta, RunId, RunStarted, RunStatus, RuntimeMode, ServerStopping, ThreadCommitParams,
-    ThreadCommitResult, ThreadCreateParams, ThreadDetail, ThreadDiffParams, ThreadGetParams,
-    ThreadId, ThreadListParams, ThreadListResult, ThreadPrParams, ThreadPrResult, ThreadPushParams,
-    ThreadPushResult, ThreadRollbackParams, ThreadSendParams, ThreadSendResult, ThreadStatus,
-    ThreadStopParams, ThreadSummary, Usage, WorktreeInfo,
+    DeltaKind, DiffScope, DiffSummary, ErrorCode, FileDiff, FileStatus, InitializeParams,
+    InitializeResult, Message, MessageId, MessageRole, Method, ModelInfo, ModelVariant,
+    Notification, NotificationMethod, PermissionDecision, PermissionId, PermissionRequest,
+    PermissionResolved, PermissionRespondParams, PermissionRespondResult, Project,
+    ProjectAddParams, ProjectId, ProjectListResult, ProviderCapabilities, ProviderInfo,
+    ProviderListResult, ProviderModelsParams, ProviderModelsResult, Request, RequestId, Response,
+    Run, RunCompleted, RunDelta, RunId, RunStarted, RunStatus, RuntimeMode, SendMode,
+    ServerStopping, ThreadCommitParams, ThreadCommitResult, ThreadCreateParams, ThreadDetail,
+    ThreadDiffParams, ThreadGetParams, ThreadId, ThreadListParams, ThreadListResult,
+    ThreadPrParams, ThreadPrResult, ThreadPushParams, ThreadPushResult, ThreadRollbackParams,
+    ThreadSendParams, ThreadSendResult, ThreadStatus, ThreadStopParams, ThreadSummary, Usage,
+    WorktreeInfo,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -82,6 +83,7 @@ fn provider_info() -> ProviderInfo {
             permission_modes: vec![RuntimeMode::ReadOnly, RuntimeMode::Auto],
             steering: true,
             conversation_rollback: true,
+            subagents: false,
         },
     }
 }
@@ -94,6 +96,7 @@ fn user_message() -> Message {
         role: MessageRole::User,
         content: "Ajoute un test pour le parseur".to_owned(),
         usage: None,
+        attachments: Vec::new(),
         created_at: TS + 1_000,
     }
 }
@@ -106,6 +109,7 @@ fn assistant_message() -> Message {
         role: MessageRole::Assistant,
         content: "J'ai ajouté le test et vérifié le diff.".to_owned(),
         usage: Some(usage()),
+        attachments: Vec::new(),
         created_at: TS + 5_000,
     }
 }
@@ -117,6 +121,7 @@ fn run(status: RunStatus) -> Run {
         status,
         error: None,
         usage: Some(usage()),
+        diff_stats: None,
         created_at: TS + 900,
         started_at: Some(TS + 1_000),
         finished_at: Some(TS + 5_000),
@@ -139,6 +144,13 @@ fn thread_summary() -> ThreadSummary {
             branch: "rucher/0190a5c0".to_owned(),
         }),
         active_run: Some(run(RunStatus::Running)),
+        pinned: false,
+        settled: false,
+        snoozed_until: None,
+        unread: false,
+        archived: false,
+        last_read_at: None,
+        total_usage: None,
         created_at: TS,
         updated_at: TS + 5_000,
     }
@@ -174,6 +186,8 @@ fn thread_detail() -> ThreadDetail {
         runs: vec![run(RunStatus::Running)],
         pending_permissions: vec![permission_request()],
         checkpoints: vec![checkpoint()],
+        queue: Vec::new(),
+        subagents: Vec::new(),
     }
 }
 
@@ -259,9 +273,11 @@ fn all_protocol_types_round_trip() {
         model_variant: None,
         runtime_mode: RuntimeMode::Auto,
         use_worktree: true,
+        reuse_worktree_path: None,
     });
     assert_round_trip(&ThreadListParams {
         project_id: Some(project_id()),
+        include_archived: false,
     });
     assert_round_trip(&ThreadListResult {
         threads: vec![thread_summary()],
@@ -272,6 +288,8 @@ fn all_protocol_types_round_trip() {
     assert_round_trip(&ThreadSendParams {
         thread_id: thread_id(),
         content: "Bonjour".to_owned(),
+        mode: SendMode::Queue,
+        attachments: Vec::new(),
     });
     assert_round_trip(&ThreadSendResult {
         thread_id: thread_id(),
@@ -295,6 +313,10 @@ fn all_protocol_types_round_trip() {
     });
     assert_round_trip(&ThreadDiffParams {
         thread_id: thread_id(),
+        scope: DiffScope::Uncommitted,
+        run_id: None,
+        commit: None,
+        base: None,
     });
     assert_round_trip(&ThreadCommitParams {
         thread_id: thread_id(),
@@ -425,6 +447,8 @@ fn typed_envelope_helpers_work() {
     let params = ThreadSendParams {
         thread_id: thread_id(),
         content: "Bonjour".to_owned(),
+        mode: SendMode::Queue,
+        attachments: Vec::new(),
     };
     let request = Request::new(RequestId::new(3), Method::ThreadSend, &params).unwrap();
     assert_eq!(request.params_as::<ThreadSendParams>().unwrap(), params);
@@ -594,4 +618,137 @@ fn models_and_variants_round_trip() {
 fn snapshot_thread_diff_response() {
     let response = Response::ok(RequestId::new(6), &diff_summary()).unwrap();
     insta::assert_json_snapshot!("thread_diff_response", response);
+}
+
+#[test]
+fn v2_types_and_methods_round_trip() {
+    use rucher_protocol::*;
+    assert_eq!(PROTOCOL_VERSION, 2);
+    for method in [
+        Method::ThreadUpdate,
+        Method::ThreadFork,
+        Method::ThreadRewind,
+        Method::ThreadSearch,
+        Method::ThreadQueueList,
+        Method::ThreadQueueEdit,
+        Method::ThreadQueueRemove,
+        Method::ThreadQueuePromote,
+        Method::ThreadCommits,
+        Method::ThreadCheckpointDiff,
+        Method::FsList,
+        Method::FsRead,
+        Method::FsWrite,
+        Method::TerminalList,
+        Method::TerminalCreate,
+        Method::TerminalInput,
+        Method::TerminalResize,
+        Method::TerminalClose,
+        Method::SettingsGet,
+        Method::SettingsUpdate,
+        Method::AgentRestartSession,
+    ] {
+        assert_eq!(Method::from_name(method.as_str()), method);
+    }
+    assert!(method_names::ALL.contains(&method_names::THREAD_UPDATE));
+    assert!(notification_names::ALL.contains(&notification_names::TERMINAL_OUTPUT));
+    assert_round_trip(&RuntimeMode::AutoAcceptEdits);
+    assert_round_trip(&ThreadUpdateParams {
+        thread_id: thread_id(),
+        title: Some("Nouveau".to_owned()),
+        provider_id: Some("fake".to_owned()),
+        model_id: Some("fake-fast".to_owned()),
+        model_variant: Some("default".to_owned()),
+        runtime_mode: Some(RuntimeMode::FullAccess),
+    });
+    assert_round_trip(&ThreadOrganizeParams {
+        thread_id: thread_id(),
+        title: Some("Titre".to_owned()),
+        pinned: Some(true),
+        settled: Some(false),
+        snoozed_until: Some(42),
+        clear_snooze: false,
+        mark_read: true,
+    });
+    assert_round_trip(&ThreadForkParams {
+        thread_id: thread_id(),
+        from_message_id: Some(user_message_id()),
+        title: None,
+        use_worktree: true,
+    });
+    assert_round_trip(&ThreadRewindParams {
+        thread_id: thread_id(),
+        from_message_id: user_message_id(),
+        restore_files: true,
+    });
+    assert_round_trip(&ThreadSearchParams {
+        query: "test".to_owned(),
+        project_id: Some(project_id()),
+        include_archived: true,
+        limit: Some(20),
+    });
+    assert_round_trip(&ThreadQueueEditParams {
+        thread_id: thread_id(),
+        run_id: run_id(),
+        content: "édité".to_owned(),
+    });
+    assert_round_trip(&FsWriteParams {
+        thread_id: thread_id(),
+        path: "README.md".to_owned(),
+        content: "contenu".to_owned(),
+        expected_hash: Some("abc".to_owned()),
+    });
+    assert_round_trip(&TerminalCreateParams {
+        thread_id: thread_id(),
+        shell: None,
+        cols: 80,
+        rows: 24,
+    });
+    assert_round_trip(&TerminalOutput {
+        thread_id: thread_id(),
+        terminal_id: "t1".to_owned(),
+        data: "sortie".to_owned(),
+    });
+    assert_round_trip(&SettingsDefaults {
+        provider_id: Some("fake".to_owned()),
+        model_id: Some("fake-fast".to_owned()),
+        model_variant: None,
+        runtime_mode: RuntimeMode::Auto,
+        use_worktree: true,
+        follow_up_mode: FollowUpMode::Steer,
+    });
+    assert_round_trip(&MessageAttachment::File {
+        path: "README.md".to_owned(),
+        label: None,
+    });
+    assert_round_trip(&MessageAttachment::Quote {
+        path: "src/lib.rs".to_owned(),
+        start_line: 2,
+        end_line: 4,
+        snippet: "+ligne".to_owned(),
+        comment: Some("ok".to_owned()),
+    });
+    assert_round_trip(&MessageAttachment::Thread {
+        thread_id: thread_id(),
+        title: "Contexte".to_owned(),
+    });
+    assert_round_trip(&MessageAttachment::Model {
+        provider_id: "fake".to_owned(),
+        model_id: "fake-fast".to_owned(),
+    });
+    assert_round_trip(&MessageAttachment::Project {
+        project_id: project_id(),
+        name: "rucher".to_owned(),
+        path: "/tmp/rucher".to_owned(),
+    });
+    assert_round_trip(&MessageAttachment::PullRequest {
+        reference: "#42".to_owned(),
+    });
+    assert_round_trip(&SubagentInfo {
+        id: "sub-1".to_owned(),
+        parent_run_id: Some(run_id()),
+        name: "explorer".to_owned(),
+        status: SubagentStatus::Running,
+        summary: Some("analyse".to_owned()),
+        transcript: Vec::new(),
+    });
 }

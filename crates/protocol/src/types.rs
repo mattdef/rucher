@@ -8,11 +8,23 @@ use crate::ids::{CheckpointId, MessageId, PermissionId, ProjectId, RunId, Thread
 pub enum RuntimeMode {
     /// Lecture seule : aucune modification du workspace.
     ReadOnly,
+    /// Les éditions de fichiers sont auto-approuvées, les commandes demandent
+    /// encore l'accord (mode dégradé vers `Auto` si le provider ne le distingue pas).
+    AutoAcceptEdits,
     /// Le provider demande l'approbation avant les actions sensibles.
     #[default]
     Auto,
     /// Accès complet, sans demande d'approbation.
     FullAccess,
+}
+
+impl RuntimeMode {
+    pub const ALL: [RuntimeMode; 4] = [
+        RuntimeMode::ReadOnly,
+        RuntimeMode::AutoAcceptEdits,
+        RuntimeMode::Auto,
+        RuntimeMode::FullAccess,
+    ];
 }
 
 /// Variante d'un modèle (niveau d'effort/réflexion exposé par le provider).
@@ -69,6 +81,8 @@ pub struct ProviderCapabilities {
     pub permission_modes: Vec<RuntimeMode>,
     pub steering: bool,
     pub conversation_rollback: bool,
+    #[serde(default)]
+    pub subagents: bool,
 }
 
 /// Provider visible par les clients.
@@ -165,6 +179,41 @@ pub enum MessageRole {
     System,
 }
 
+/// Nature d'une pièce jointe/contexte attachée à un message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum MessageAttachment {
+    File {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    Quote {
+        path: String,
+        start_line: u32,
+        end_line: u32,
+        snippet: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+    },
+    Thread {
+        thread_id: ThreadId,
+        title: String,
+    },
+    Model {
+        provider_id: String,
+        model_id: String,
+    },
+    Project {
+        project_id: ProjectId,
+        name: String,
+        path: String,
+    },
+    PullRequest {
+        reference: String,
+    },
+}
+
 /// Message persistant d'un thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -177,6 +226,8 @@ pub struct Message {
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<MessageAttachment>,
     pub created_at: i64,
 }
 
@@ -191,11 +242,55 @@ pub struct Run {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_stats: Option<RunDiffStats>,
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
+}
+
+/// Statistiques de diff attachées à un run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunDiffStats {
+    pub files_changed: u32,
+    pub additions: u32,
+    pub deletions: u32,
+}
+
+/// Tour en attente dans la file d'un thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedTurn {
+    pub run: Run,
+    pub message: Message,
+}
+
+/// Cycle de vie d'un sous-agent délégué.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SubagentStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// Sous-agent rattaché à un run parent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentInfo {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run_id: Option<RunId>,
+    pub name: String,
+    pub status: SubagentStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transcript: Vec<Message>,
 }
 
 /// Résumé d'un thread (sidebar, notifications `thread.updated`).
@@ -215,6 +310,20 @@ pub struct ThreadSummary {
     pub worktree: Option<WorktreeInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run: Option<Run>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub settled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<i64>,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_usage: Option<Usage>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -233,6 +342,10 @@ pub struct ThreadDetail {
     pub pending_permissions: Vec<PermissionRequest>,
     #[serde(default)]
     pub checkpoints: Vec<Checkpoint>,
+    #[serde(default)]
+    pub queue: Vec<QueuedTurn>,
+    #[serde(default)]
+    pub subagents: Vec<SubagentInfo>,
 }
 
 /// Demande de permission d'un provider.
@@ -268,6 +381,7 @@ pub enum ActivityKind {
     Checkpoint,
     Git,
     Permission,
+    Tool,
     Error,
 }
 
@@ -336,4 +450,115 @@ pub struct DiffSummary {
     pub files: Vec<FileDiff>,
     pub total_additions: u32,
     pub total_deletions: u32,
+}
+
+/// Périmètre d'un diff demandé.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum DiffScope {
+    /// Modifications non commitées du worktree (défaut historique).
+    #[default]
+    Uncommitted,
+    /// Diff produit par un tour (checkpoint précédent → checkpoint du run).
+    Turn,
+    /// Comparaison de la branche du thread avec sa branche de base.
+    Branch,
+    /// Diff d'un commit local précis.
+    Commit,
+}
+
+/// Entrée de commit local.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitInfo {
+    pub hash: String,
+    pub summary: String,
+    pub author: String,
+    pub timestamp: i64,
+}
+
+/// Entrée d'arborescence de fichiers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    #[serde(default)]
+    pub ignored: bool,
+}
+
+/// Contenu lu d'un fichier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileContent {
+    pub path: String,
+    pub content: String,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub binary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+}
+
+/// Type de résultat de recherche.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SearchHitKind {
+    Title,
+    Message,
+    Branch,
+    Project,
+}
+
+/// Résultat de recherche de thread/message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<MessageId>,
+    pub kind: SearchHitKind,
+    pub snippet: String,
+}
+
+/// Session de terminal côté serveur.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalInfo {
+    pub id: String,
+    pub thread_id: ThreadId,
+    pub title: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub alive: bool,
+}
+
+/// Réglages serveur par défaut pour les nouveaux threads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsDefaults {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_variant: Option<String>,
+    #[serde(default)]
+    pub runtime_mode: RuntimeMode,
+    #[serde(default)]
+    pub use_worktree: bool,
+    #[serde(default)]
+    pub follow_up_mode: FollowUpMode,
+}
+
+/// Comportement d'envoi par défaut pendant un run actif.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum FollowUpMode {
+    #[default]
+    Queue,
+    Steer,
 }

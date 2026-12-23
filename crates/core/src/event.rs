@@ -1,6 +1,6 @@
 use rucher_protocol::{
     Checkpoint, CheckpointId, Message, PermissionDecision, PermissionId, PermissionRequest, Run,
-    RunId, ThreadId, Usage,
+    RunId, RuntimeMode, ThreadId, Usage,
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +19,27 @@ pub enum Event {
         config: ThreadConfig,
         created_at: i64,
     },
+    ThreadUpdated {
+        title: String,
+        provider_id: String,
+        model_id: String,
+        model_variant: Option<String>,
+        runtime_mode: RuntimeMode,
+        at: i64,
+    },
+    ThreadOrganized {
+        title: Option<String>,
+        pinned: Option<bool>,
+        settled: Option<bool>,
+        snoozed_until: Option<i64>,
+        clear_snooze: bool,
+        last_read_at: Option<i64>,
+        at: i64,
+    },
     ThreadArchived {
+        at: i64,
+    },
+    ThreadUnarchived {
         at: i64,
     },
     MessageAdded {
@@ -28,10 +48,30 @@ pub enum Event {
     TurnQueued {
         run: Run,
     },
+    QueuedTurnEdited {
+        run_id: RunId,
+        content: String,
+        at: i64,
+    },
+    QueuedTurnRemoved {
+        thread_id: ThreadId,
+        run_id: RunId,
+        at: i64,
+    },
     /// Un run en file devient le run actif (déclenche l'effet `StartRun`).
     RunPromoted {
         thread_id: ThreadId,
         run_id: RunId,
+        at: i64,
+    },
+    QueuedTurnPromoted {
+        thread_id: ThreadId,
+        run_id: RunId,
+        at: i64,
+    },
+    ThreadRewound {
+        thread_id: ThreadId,
+        from_message_id: rucher_protocol::MessageId,
         at: i64,
     },
     RunStarted {
@@ -88,10 +128,17 @@ impl Event {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::ThreadCreated { .. } => "threadCreated",
+            Self::ThreadUpdated { .. } => "threadUpdated",
+            Self::ThreadOrganized { .. } => "threadOrganized",
             Self::ThreadArchived { .. } => "threadArchived",
+            Self::ThreadUnarchived { .. } => "threadUnarchived",
             Self::MessageAdded { .. } => "messageAdded",
             Self::TurnQueued { .. } => "turnQueued",
+            Self::QueuedTurnEdited { .. } => "queuedTurnEdited",
+            Self::QueuedTurnRemoved { .. } => "queuedTurnRemoved",
             Self::RunPromoted { .. } => "runPromoted",
+            Self::QueuedTurnPromoted { .. } => "queuedTurnPromoted",
+            Self::ThreadRewound { .. } => "threadRewound",
             Self::RunStarted { .. } => "runStarted",
             Self::PermissionRequested { .. } => "permissionRequested",
             Self::PermissionResolved { .. } => "permissionResolved",
@@ -108,10 +155,18 @@ impl Event {
     pub fn at(&self) -> i64 {
         match self {
             Self::ThreadCreated { created_at, .. } => *created_at,
-            Self::ThreadArchived { at } => *at,
+            Self::ThreadUpdated { at, .. }
+            | Self::ThreadOrganized { at, .. }
+            | Self::ThreadArchived { at }
+            | Self::ThreadUnarchived { at }
+            | Self::QueuedTurnEdited { at, .. }
+            | Self::QueuedTurnRemoved { at, .. }
+            | Self::RunPromoted { at, .. }
+            | Self::QueuedTurnPromoted { at, .. }
+            | Self::ThreadRewound { at, .. }
+            | Self::RollbackRequested { at, .. } => *at,
             Self::MessageAdded { message } => message.created_at,
             Self::TurnQueued { run } => run.created_at,
-            Self::RunPromoted { at, .. } => *at,
             Self::RunStarted { started_at, .. } => *started_at,
             Self::PermissionRequested { permission } => permission.created_at,
             Self::PermissionResolved { resolved_at, .. } => *resolved_at,
@@ -120,7 +175,6 @@ impl Event {
             Self::RunCancelled { finished_at, .. } => *finished_at,
             Self::RunInterrupted { finished_at, .. } => *finished_at,
             Self::CheckpointRecorded { checkpoint } => checkpoint.created_at,
-            Self::RollbackRequested { at, .. } => *at,
         }
     }
 }
@@ -194,9 +248,6 @@ impl Effect {
 }
 
 /// Dérive les effets à exécuter après commit, dans l'ordre des événements.
-///
-/// L'ordre est significatif : pour un tour terminé suivi d'un tour en file,
-/// `CaptureCheckpoint` précède `StartRun` du tour suivant.
 pub fn effects_for(events: &[Event]) -> Vec<Effect> {
     let mut effects = Vec::new();
     for event in events {
@@ -242,9 +293,16 @@ pub fn effects_for(events: &[Event]) -> Vec<Effect> {
                 run_id: *run_id,
             }),
             Event::ThreadCreated { .. }
+            | Event::ThreadUpdated { .. }
+            | Event::ThreadOrganized { .. }
             | Event::ThreadArchived { .. }
+            | Event::ThreadUnarchived { .. }
             | Event::MessageAdded { .. }
             | Event::TurnQueued { .. }
+            | Event::QueuedTurnEdited { .. }
+            | Event::QueuedTurnRemoved { .. }
+            | Event::QueuedTurnPromoted { .. }
+            | Event::ThreadRewound { .. }
             | Event::RunStarted { .. }
             | Event::PermissionRequested { .. }
             | Event::RunFailed { .. }

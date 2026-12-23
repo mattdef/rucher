@@ -216,6 +216,27 @@ async fn migration_from_v2_adds_model_variant_without_losing_threads() {
             );
             INSERT INTO threads VALUES
                 ('t1', 'p1', 'ancien', 'opencode', 'opencode-default', 'auto', NULL, NULL, 0, NULL, 0, 1, 1);
+            CREATE TABLE runs (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                error TEXT,
+                usage_input INTEGER,
+                usage_output INTEGER,
+                created_at INTEGER NOT NULL,
+                started_at INTEGER,
+                finished_at INTEGER
+            );
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                run_id TEXT,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                usage_input INTEGER,
+                usage_output INTEGER,
+                created_at INTEGER NOT NULL
+            );
             PRAGMA user_version = 2;",
         )
         .unwrap();
@@ -261,6 +282,8 @@ async fn commit_persists_events_projections_and_reloads_identically() {
         &harness
             .run(Command::SendMessage {
                 content: "Bonjour".to_owned(),
+                attachments: Vec::new(),
+                mode: rucher_protocol::SendMode::Queue,
             })
             .await,
     );
@@ -302,6 +325,8 @@ async fn commit_persists_events_projections_and_reloads_identically() {
         &harness
             .run(Command::SendMessage {
                 content: "Deuxième".to_owned(),
+                attachments: Vec::new(),
+                mode: rucher_protocol::SendMode::Queue,
             })
             .await,
     );
@@ -309,6 +334,8 @@ async fn commit_persists_events_projections_and_reloads_identically() {
         &harness
             .run(Command::SendMessage {
                 content: "Troisième".to_owned(),
+                attachments: Vec::new(),
+                mode: rucher_protocol::SendMode::Queue,
             })
             .await,
     );
@@ -417,6 +444,8 @@ async fn failed_commit_is_atomic_and_leaves_no_partial_write() {
         &harness.state,
         Command::SendMessage {
             content: "Ne doit pas être persisté".to_owned(),
+            attachments: Vec::new(),
+            mode: rucher_protocol::SendMode::Queue,
         },
         &ctx,
     )
@@ -471,6 +500,7 @@ async fn mid_transaction_error_rolls_back_events_projections_and_effects() {
         role: MessageRole::User,
         content: "orphelin".to_owned(),
         usage: None,
+        attachments: Vec::new(),
         created_at: T0 + 500,
     };
     let batch = CommitBatch::new(unknown_thread, T0 + 500)
@@ -900,6 +930,7 @@ async fn event_log_retention_is_bounded_per_thread() {
             role: MessageRole::User,
             content: format!("message {index}"),
             usage: None,
+            attachments: Vec::new(),
             created_at: T0 + 1_000 + index,
         };
         store
@@ -1033,6 +1064,7 @@ async fn raw_effect_helpers_remain_consistent() {
                 status: rucher_protocol::RunStatus::Queued,
                 error: None,
                 usage: None,
+                diff_stats: None,
                 created_at: T0,
                 started_at: None,
                 finished_at: None,

@@ -198,7 +198,9 @@ pub fn select_mode_value(result: &Value, runtime_mode: RuntimeMode) -> Option<St
         .collect();
     let preferred: &[&str] = match runtime_mode {
         RuntimeMode::ReadOnly => &["plan", "read-only", "ask"],
-        RuntimeMode::Auto | RuntimeMode::FullAccess => &["build", "code", "default", "auto"],
+        RuntimeMode::Auto | RuntimeMode::AutoAcceptEdits | RuntimeMode::FullAccess => {
+            &["build", "code", "default", "auto"]
+        }
     };
     preferred
         .iter()

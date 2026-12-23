@@ -9,9 +9,6 @@ use crate::event::Event;
 use crate::state::{ThreadConfig, ThreadLifecycle, ThreadState};
 
 /// Fonction de décision pure : aucune I/O, aucune lecture d'horloge.
-///
-/// Tous les identifiants et horodatages proviennent de `ctx`. Les événements
-/// retournés doivent être appliqués avec [`ThreadState::apply_all`] puis commités.
 pub fn decide(
     state: &ThreadState,
     command: Command,
@@ -20,7 +17,44 @@ pub fn decide(
     match command {
         Command::CreateThread { config } => create_thread(state, config, ctx),
         Command::ArchiveThread => archive_thread(state, ctx),
-        Command::SendMessage { content } => send_message(state, content, ctx),
+        Command::UnarchiveThread => unarchive_thread(state, ctx),
+        Command::SendMessage {
+            content,
+            attachments,
+            mode,
+        } => send_message(state, content, attachments, mode, ctx),
+        Command::EditQueuedTurn { run_id, content } => {
+            edit_queued_turn(state, run_id, content, ctx)
+        }
+        Command::RemoveQueuedTurn { run_id } => remove_queued_turn(state, run_id, ctx),
+        Command::PromoteQueuedTurn { run_id } => promote_queued_turn(state, run_id, ctx),
+        Command::UpdateThread {
+            title,
+            provider_id,
+            model_id,
+            model_variant,
+            runtime_mode,
+        } => update_thread(
+            state,
+            title,
+            provider_id,
+            model_id,
+            model_variant,
+            runtime_mode,
+            ctx,
+        ),
+        Command::OrganizeThread {
+            title,
+            pinned,
+            settled,
+            snoozed_until,
+            mark_read,
+        } => organize_thread(state, title, pinned, settled, snoozed_until, mark_read, ctx),
+        Command::SeedMessages { messages } => seed_messages(state, messages),
+        Command::RewindThread {
+            from_message_id,
+            restore_files,
+        } => rewind_thread(state, from_message_id, restore_files, ctx),
         Command::Stop => stop(state, ctx),
         Command::RespondPermission {
             permission_id,
@@ -57,6 +91,13 @@ fn require_active(state: &ThreadState) -> Result<(), DomainError> {
         ThreadLifecycle::New => Err(DomainError::ThreadNotCreated),
         ThreadLifecycle::Active => Ok(()),
         ThreadLifecycle::Archived => Err(DomainError::ThreadArchived),
+    }
+}
+
+fn require_created(state: &ThreadState) -> Result<(), DomainError> {
+    match state.lifecycle {
+        ThreadLifecycle::New => Err(DomainError::ThreadNotCreated),
+        ThreadLifecycle::Active | ThreadLifecycle::Archived => Ok(()),
     }
 }
 
@@ -129,9 +170,18 @@ fn archive_thread(state: &ThreadState, ctx: &CommandContext) -> Result<Vec<Event
     Ok(vec![Event::ThreadArchived { at: ctx.now }])
 }
 
+fn unarchive_thread(state: &ThreadState, ctx: &CommandContext) -> Result<Vec<Event>, DomainError> {
+    if state.lifecycle != ThreadLifecycle::Archived {
+        return Err(DomainError::ThreadNotArchived);
+    }
+    Ok(vec![Event::ThreadUnarchived { at: ctx.now }])
+}
+
 fn send_message(
     state: &ThreadState,
     content: String,
+    attachments: Vec<rucher_protocol::MessageAttachment>,
+    mode: rucher_protocol::SendMode,
     ctx: &CommandContext,
 ) -> Result<Vec<Event>, DomainError> {
     require_active(state)?;
@@ -147,6 +197,7 @@ fn send_message(
         role: MessageRole::User,
         content,
         usage: None,
+        attachments,
         created_at: ctx.now,
     };
     let run = Run {
@@ -155,6 +206,7 @@ fn send_message(
         status: RunStatus::Queued,
         error: None,
         usage: None,
+        diff_stats: None,
         created_at: ctx.now,
         started_at: None,
         finished_at: None,
@@ -166,15 +218,227 @@ fn send_message(
         },
         Event::TurnQueued { run },
     ];
-    // Si aucun run n'est actif, le tour envoyé démarre immédiatement.
     if state.active_run.is_none() {
         events.push(Event::RunPromoted {
             thread_id,
             run_id: ctx.run_id,
             at: ctx.now,
         });
+    } else if mode == rucher_protocol::SendMode::Steer {
+        events.push(Event::QueuedTurnPromoted {
+            thread_id,
+            run_id: ctx.run_id,
+            at: ctx.now,
+        });
     }
     Ok(events)
+}
+
+fn edit_queued_turn(
+    state: &ThreadState,
+    run_id: RunId,
+    content: String,
+    ctx: &CommandContext,
+) -> Result<Vec<Event>, DomainError> {
+    require_active(state)?;
+    if content.trim().is_empty() {
+        return Err(DomainError::EmptyMessage);
+    }
+    if !state.queue.contains(&run_id) {
+        return Err(DomainError::RunNotQueued(run_id));
+    }
+    Ok(vec![Event::QueuedTurnEdited {
+        run_id,
+        content,
+        at: ctx.now,
+    }])
+}
+
+fn remove_queued_turn(
+    state: &ThreadState,
+    run_id: RunId,
+    ctx: &CommandContext,
+) -> Result<Vec<Event>, DomainError> {
+    require_active(state)?;
+    let thread_id = require_thread_id(state)?;
+    if !state.queue.contains(&run_id) {
+        return Err(DomainError::RunNotQueued(run_id));
+    }
+    Ok(vec![Event::QueuedTurnRemoved {
+        thread_id,
+        run_id,
+        at: ctx.now,
+    }])
+}
+
+fn promote_queued_turn(
+    state: &ThreadState,
+    run_id: RunId,
+    ctx: &CommandContext,
+) -> Result<Vec<Event>, DomainError> {
+    require_active(state)?;
+    let thread_id = require_thread_id(state)?;
+    if !state.queue.contains(&run_id) {
+        return Err(DomainError::RunNotQueued(run_id));
+    }
+    if state.active_run.is_none() {
+        return Ok(vec![Event::RunPromoted {
+            thread_id,
+            run_id,
+            at: ctx.now,
+        }]);
+    }
+    Ok(vec![Event::QueuedTurnPromoted {
+        thread_id,
+        run_id,
+        at: ctx.now,
+    }])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_thread(
+    state: &ThreadState,
+    title: Option<String>,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    model_variant: Option<Option<String>>,
+    runtime_mode: Option<rucher_protocol::RuntimeMode>,
+    ctx: &CommandContext,
+) -> Result<Vec<Event>, DomainError> {
+    require_active(state)?;
+    let config = state.config.as_ref().ok_or(DomainError::ThreadNotCreated)?;
+    let title = match title {
+        Some(title) if title.trim().is_empty() => {
+            return Err(DomainError::InvalidConfig(
+                "title must not be empty".to_owned(),
+            ));
+        }
+        Some(title) => title.trim().to_owned(),
+        None => config.title.clone(),
+    };
+    let provider_id = match provider_id {
+        Some(provider_id) if provider_id.trim().is_empty() => {
+            return Err(DomainError::InvalidConfig(
+                "providerId must not be empty".to_owned(),
+            ));
+        }
+        Some(provider_id) => provider_id.trim().to_owned(),
+        None => config.provider_id.clone(),
+    };
+    let model_id = match model_id {
+        Some(model_id) if model_id.trim().is_empty() => {
+            return Err(DomainError::InvalidConfig(
+                "modelId must not be empty".to_owned(),
+            ));
+        }
+        Some(model_id) => model_id.trim().to_owned(),
+        None => config.model_id.clone(),
+    };
+    let model_variant = match model_variant {
+        Some(Some(variant)) if variant.trim().is_empty() => None,
+        Some(Some(variant)) if variant.trim().eq_ignore_ascii_case("default") => None,
+        Some(Some(variant)) => Some(variant.trim().to_owned()),
+        Some(None) => None,
+        None => config.model_variant.clone(),
+    };
+    let runtime_mode = runtime_mode.unwrap_or(config.runtime_mode);
+    if title == config.title
+        && provider_id == config.provider_id
+        && model_id == config.model_id
+        && model_variant == config.model_variant
+        && runtime_mode == config.runtime_mode
+    {
+        return Ok(Vec::new());
+    }
+    Ok(vec![Event::ThreadUpdated {
+        title,
+        provider_id,
+        model_id,
+        model_variant,
+        runtime_mode,
+        at: ctx.now,
+    }])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn organize_thread(
+    state: &ThreadState,
+    title: Option<String>,
+    pinned: Option<bool>,
+    settled: Option<bool>,
+    snoozed_until: Option<Option<i64>>,
+    mark_read: bool,
+    ctx: &CommandContext,
+) -> Result<Vec<Event>, DomainError> {
+    require_created(state)?;
+    if let Some(title) = &title
+        && title.trim().is_empty()
+    {
+        return Err(DomainError::InvalidConfig(
+            "title must not be empty".to_owned(),
+        ));
+    }
+    let (snoozed_until, clear_snooze) = match snoozed_until {
+        Some(Some(value)) => (Some(value), false),
+        Some(None) => (None, true),
+        None => (None, false),
+    };
+    Ok(vec![Event::ThreadOrganized {
+        title: title.map(|title| title.trim().to_owned()),
+        pinned,
+        settled,
+        snoozed_until,
+        clear_snooze,
+        last_read_at: mark_read.then_some(ctx.now),
+        at: ctx.now,
+    }])
+}
+
+fn seed_messages(state: &ThreadState, messages: Vec<Message>) -> Result<Vec<Event>, DomainError> {
+    require_active(state)?;
+    Ok(messages
+        .into_iter()
+        .map(|message| Event::MessageAdded { message })
+        .collect())
+}
+
+fn rewind_thread(
+    state: &ThreadState,
+    from_message_id: rucher_protocol::MessageId,
+    restore_files: bool,
+    ctx: &CommandContext,
+) -> Result<Vec<Event>, DomainError> {
+    require_active(state)?;
+    let thread_id = require_thread_id(state)?;
+    if state.has_active_run() || !state.queue.is_empty() {
+        return Err(DomainError::ThreadBusy);
+    }
+    let config = state.config.as_ref().ok_or(DomainError::ThreadNotCreated)?;
+    if !config.conversation_rollback {
+        return Err(DomainError::RollbackUnsupported);
+    }
+    if !state
+        .messages
+        .iter()
+        .any(|message| message.id == from_message_id)
+    {
+        return Err(DomainError::MessageNotFound(from_message_id));
+    }
+    if restore_files
+        && !state
+            .checkpoints
+            .iter()
+            .any(|checkpoint| checkpoint.commit.len() >= 7)
+    {
+        return Err(DomainError::InvalidConfig(
+            "aucun checkpoint disponible pour restaurer les fichiers".to_owned(),
+        ));
+    }
+    Ok(vec![Event::ThreadRewound {
+        thread_id,
+        from_message_id,
+        at: ctx.now,
+    }])
 }
 
 fn stop(state: &ThreadState, ctx: &CommandContext) -> Result<Vec<Event>, DomainError> {
@@ -187,7 +451,6 @@ fn stop(state: &ThreadState, ctx: &CommandContext) -> Result<Vec<Event>, DomainE
         run_id: active,
         finished_at: ctx.now,
     }];
-    // `Stop` annule aussi tous les tours en file.
     for run_id in &state.queue {
         events.push(Event::RunCancelled {
             thread_id,
@@ -300,6 +563,7 @@ fn provider_turn_completed(
             role: MessageRole::Assistant,
             content,
             usage,
+            attachments: Vec::new(),
             created_at: ctx.now,
         })
     };
@@ -433,7 +697,6 @@ fn checkpoint_captured(
     if run.status != RunStatus::Completed {
         return Err(DomainError::RunNotCompleted(run_id));
     }
-    // Idempotent : une capture déjà enregistrée pour ce run n'émet rien.
     if state.checkpoints.iter().any(|item| item.run_id == run_id) {
         return Ok(Vec::new());
     }

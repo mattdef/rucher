@@ -217,7 +217,7 @@ async fn fake_provider_streams_deltas_tools_and_persists_final_message() {
                 let entry = notification
                     .params_as::<rucher_protocol::ActivityEntry>()
                     .unwrap();
-                if entry.kind == ActivityKind::Info && entry.message.contains("outil") {
+                if entry.kind == ActivityKind::Tool && entry.message.contains("outil") {
                     tool_activities += 1;
                 }
             }

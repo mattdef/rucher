@@ -120,3 +120,19 @@ port = 7878
 ```
 
 `rucher serve` écrit `~/.rucher/server.json` (`port`, `pid`, `adminToken`).
+
+## TUI (keybindings et thème)
+
+Les réglages d'interface sont locaux au client, dans `~/.config/rucher/` (surcharge :
+`RUCHER_CONFIG_DIR`) :
+
+- `keybindings.toml` : `[keys]` associe un nom d'action à une touche, par ex.
+  `palette = "ctrl+k"`, `newThread = "ctrl+n"`, `diff = "d"`. Les noms d'actions sont listés
+  dans l'aide (`?`) et dans `crates/tui/src/keymap.rs`.
+- `theme.toml` : couleurs `accent`, `success`, `warning`, `error`, `muted`, `border`
+  (noms de couleurs ou `#rrggbb`). `NO_COLOR` désactive les couleurs.
+- `RUCHER_TUI_BELL=1` active le bip terminal lors des notifications en arrière-plan.
+
+Les défauts de nouveau thread (provider/modèle/mode/worktree, comportement de suivi
+`queue`/`steer`) se règlent dans l'écran Paramètres de la TUI (`s` dans un panneau ou via la
+palette) et sont persistés côté serveur.

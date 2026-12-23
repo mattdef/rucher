@@ -1943,6 +1943,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "hex",
+ "portable-pty",
  "rucher-core",
  "rucher-protocol",
  "rucher-providers",
@@ -1957,6 +1958,7 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1979,6 +1981,7 @@ name = "rucher-tui"
 version = "0.1.0"
 dependencies = [
  "crossterm",
+ "directories",
  "futures-util",
  "insta",
  "portable-pty",
@@ -1990,6 +1993,8 @@ dependencies = [
  "serde_json",
  "syntect",
  "tokio",
+ "toml",
+ "unicode-width",
  "vt100",
 ]
 

@@ -38,7 +38,7 @@ pub fn initialize_params() -> Value {
 pub fn sandbox_policy(mode: RuntimeMode) -> (&'static str, &'static str) {
     match mode {
         RuntimeMode::ReadOnly => ("never", "read-only"),
-        RuntimeMode::Auto => ("on-request", "workspace-write"),
+        RuntimeMode::Auto | RuntimeMode::AutoAcceptEdits => ("on-request", "workspace-write"),
         RuntimeMode::FullAccess => ("never", "danger-full-access"),
     }
 }

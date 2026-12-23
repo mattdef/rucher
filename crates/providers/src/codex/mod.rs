@@ -56,6 +56,7 @@ fn codex_info(available: bool, detail: Option<String>) -> ProviderInfo {
             ],
             steering: false,
             conversation_rollback: false,
+            subagents: false,
         },
     }
 }
