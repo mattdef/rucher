@@ -15,6 +15,7 @@ fn config() -> ThreadConfig {
         title: "Thread de test".to_owned(),
         provider_id: "fake".to_owned(),
         model_id: "fake-fast".to_owned(),
+        model_variant: None,
         runtime_mode: RuntimeMode::Auto,
         worktree: Some(WorktreeInfo {
             path: "/tmp/rucher/worktrees/test".to_owned(),
@@ -155,6 +156,11 @@ fn invalid_thread_config_is_rejected() {
         ("model", {
             let mut config = config();
             config.model_id = " ".to_owned();
+            config
+        }),
+        ("modelVariant", {
+            let mut config = config();
+            config.model_variant = Some("  ".to_owned());
             config
         }),
     ];

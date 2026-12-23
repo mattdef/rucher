@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub mod method_names {
     pub const INITIALIZE: &str = "initialize";
     pub const PROVIDER_LIST: &str = "provider.list";
+    pub const PROVIDER_MODELS: &str = "provider.models";
     pub const PROJECT_ADD: &str = "project.add";
     pub const PROJECT_LIST: &str = "project.list";
     pub const THREAD_CREATE: &str = "thread.create";
@@ -26,6 +27,7 @@ pub mod method_names {
     pub const ALL: &[&str] = &[
         INITIALIZE,
         PROVIDER_LIST,
+        PROVIDER_MODELS,
         PROJECT_ADD,
         PROJECT_LIST,
         THREAD_CREATE,
@@ -73,6 +75,7 @@ pub mod notification_names {
 pub enum Method {
     Initialize,
     ProviderList,
+    ProviderModels,
     ProjectAdd,
     ProjectList,
     ThreadCreate,
@@ -97,6 +100,7 @@ impl Method {
         match name {
             method_names::INITIALIZE => Self::Initialize,
             method_names::PROVIDER_LIST => Self::ProviderList,
+            method_names::PROVIDER_MODELS => Self::ProviderModels,
             method_names::PROJECT_ADD => Self::ProjectAdd,
             method_names::PROJECT_LIST => Self::ProjectList,
             method_names::THREAD_CREATE => Self::ThreadCreate,
@@ -121,6 +125,7 @@ impl Method {
         match self {
             Self::Initialize => method_names::INITIALIZE,
             Self::ProviderList => method_names::PROVIDER_LIST,
+            Self::ProviderModels => method_names::PROVIDER_MODELS,
             Self::ProjectAdd => method_names::PROJECT_ADD,
             Self::ProjectList => method_names::PROJECT_LIST,
             Self::ThreadCreate => method_names::THREAD_CREATE,

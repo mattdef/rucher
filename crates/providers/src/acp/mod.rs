@@ -6,8 +6,9 @@ pub mod wire;
 mod tests;
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rucher_protocol::{
     ModelInfo, PermissionDecision, ProviderCapabilities, ProviderInfo, RuntimeMode,
@@ -22,29 +23,44 @@ use crate::registry::ProviderConfig;
 use crate::supervise::{SupervisedChild, command_exists};
 use crate::traits::{Provider, ProviderEvent, ProviderFuture, ProviderSession, StartSessionParams};
 
+const CATALOG_TTL: Duration = Duration::from_secs(60);
+const CATALOG_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct CatalogCache {
+    cwd: Option<PathBuf>,
+    fetched_at: Option<Instant>,
+    models: Vec<ModelInfo>,
+}
+
 /// Provider ACP générique lancé via une commande configurée.
 pub struct AcpProvider {
     command: String,
     args: Vec<String>,
     info: ProviderInfo,
+    default_model_id: String,
+    dynamic_models: bool,
+    catalog: Arc<tokio::sync::Mutex<CatalogCache>>,
 }
 
 impl AcpProvider {
     pub fn new(command: impl Into<String>, args: Vec<String>) -> Self {
-        Self::with_identity("acp", "ACP agent", "acp", command, args, true)
+        Self::with_identity("acp", "ACP agent", "acp", command, args, true, false)
     }
 
     /// Provider Mistral Vibe (`vibe-acp`), sans reprise `session/load` pour l'instant.
     pub fn vibe(command: impl Into<String>, args: Vec<String>) -> Self {
-        Self::with_identity("vibe", "Mistral Vibe", "vibe", command, args, false)
+        Self::with_identity("vibe", "Mistral Vibe", "vibe", command, args, false, true)
     }
 
-    /// Provider OpenCode (`opencode acp`), avec reprise `session/load`.
+    /// Provider OpenCode (`opencode acp`), avec reprise `session/load` et catalogue dynamique.
     pub fn opencode(command: impl Into<String>, mut args: Vec<String>) -> Self {
         if args.is_empty() {
             args.push("acp".to_owned());
         }
-        Self::with_identity("opencode", "OpenCode", "opencode", command, args, true)
+        Self::with_identity(
+            "opencode", "OpenCode", "opencode", command, args, true, true,
+        )
     }
 
     fn with_identity(
@@ -54,10 +70,12 @@ impl AcpProvider {
         command: impl Into<String>,
         args: Vec<String>,
         resume: bool,
+        dynamic_models: bool,
     ) -> Self {
         let command = command.into();
         let available = command_exists(&command);
         let detail = (!available).then(|| format!("binaire introuvable: {command}"));
+        let default_model_id = format!("{model_prefix}-default");
         let info = ProviderInfo {
             id: id.to_owned(),
             name: name.to_owned(),
@@ -65,7 +83,7 @@ impl AcpProvider {
             detail,
             capabilities: ProviderCapabilities {
                 models: vec![ModelInfo::new(
-                    format!("{model_prefix}-default"),
+                    default_model_id.clone(),
                     format!("{name} (défaut)"),
                 )],
                 resume,
@@ -82,6 +100,9 @@ impl AcpProvider {
             command,
             args,
             info,
+            default_model_id,
+            dynamic_models,
+            catalog: Arc::new(tokio::sync::Mutex::new(CatalogCache::default())),
         }
     }
 
@@ -105,6 +126,7 @@ impl Provider for AcpProvider {
         let command = self.command.clone();
         let args = self.args.clone();
         let info = self.info.clone();
+        let default_model_id = self.default_model_id.clone();
         Box::pin(async move {
             if !info.available {
                 return Err(ProviderError::Unavailable(
@@ -115,8 +137,69 @@ impl Provider for AcpProvider {
             let (supervisor, pipes) =
                 SupervisedChild::spawn(&command, &args, Some(params.cwd.as_path())).await?;
             let conn = spawn_jsonrpc(pipes.stdout, pipes.stdin);
-            let session = AcpSession::connect(conn, Some(supervisor), events, &params).await?;
+            let session =
+                AcpSession::connect(conn, Some(supervisor), events, &params, &default_model_id)
+                    .await?;
             Ok(Box::new(session) as Box<dyn ProviderSession>)
+        })
+    }
+
+    fn list_models(&self, cwd: &Path) -> ProviderFuture<'_, Result<Vec<ModelInfo>, ProviderError>> {
+        let command = self.command.clone();
+        let args = self.args.clone();
+        let info = self.info.clone();
+        let dynamic = self.dynamic_models;
+        let catalog = Arc::clone(&self.catalog);
+        let cwd = cwd.to_path_buf();
+        Box::pin(async move {
+            if !dynamic {
+                return Ok(info.capabilities.models);
+            }
+            if !info.available {
+                return Err(ProviderError::Unavailable(
+                    info.detail
+                        .unwrap_or_else(|| format!("ACP indisponible: {command}")),
+                ));
+            }
+            let mut guard = catalog.lock().await;
+            if guard.cwd.as_ref() == Some(&cwd)
+                && guard
+                    .fetched_at
+                    .is_some_and(|at| at.elapsed() < CATALOG_TTL)
+                && !guard.models.is_empty()
+            {
+                return Ok(guard.models.clone());
+            }
+            let probed = match tokio::time::timeout(
+                CATALOG_PROBE_TIMEOUT,
+                probe_catalog(&command, &args, &cwd),
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) => {
+                    return Err(ProviderError::Protocol(format!(
+                        "catalogue ACP timeout après {}s",
+                        CATALOG_PROBE_TIMEOUT.as_secs()
+                    )));
+                }
+            };
+            if probed.is_empty() {
+                return Err(ProviderError::Protocol(format!(
+                    "aucun modèle exposé par le provider {}",
+                    info.id
+                )));
+            }
+            let mut models = info.capabilities.models.clone();
+            for model in probed {
+                if !models.iter().any(|existing| existing.id == model.id) {
+                    models.push(model);
+                }
+            }
+            guard.cwd = Some(cwd);
+            guard.fetched_at = Some(Instant::now());
+            guard.models = models.clone();
+            Ok(models)
         })
     }
 }
@@ -149,6 +232,7 @@ impl AcpSession {
         supervisor: Option<SupervisedChild>,
         events: mpsc::UnboundedSender<ProviderEvent>,
         params: &StartSessionParams,
+        default_model_id: &str,
     ) -> Result<Self, ProviderError> {
         let RpcConnection { client, incoming } = conn;
         let cwd = params.cwd.to_string_lossy().into_owned();
@@ -166,14 +250,7 @@ impl AcpSession {
                 )
                 .await
                 .map_err(|err| rpc_error("session/load", err))?;
-            if let Some(mode) = wire::select_mode_value(&loaded, params.runtime_mode) {
-                let _ = client
-                    .request(
-                        wire::SESSION_SET_CONFIG_OPTION,
-                        wire::session_set_config_option_params(&resume_id, "mode", &mode),
-                    )
-                    .await;
-            }
+            apply_acp_config(&client, &resume_id, &loaded, params, default_model_id).await?;
             resume_id
         } else {
             let result = client
@@ -183,14 +260,7 @@ impl AcpSession {
             let session_id = wire::extract_session_id(&result).ok_or_else(|| {
                 ProviderError::Protocol("ACP session/new sans sessionId".to_owned())
             })?;
-            if let Some(mode) = wire::select_mode_value(&result, params.runtime_mode) {
-                let _ = client
-                    .request(
-                        wire::SESSION_SET_CONFIG_OPTION,
-                        wire::session_set_config_option_params(&session_id, "mode", &mode),
-                    )
-                    .await;
-            }
+            apply_acp_config(&client, &session_id, &result, params, default_model_id).await?;
             session_id
         };
 
@@ -339,6 +409,162 @@ impl ProviderSession for AcpSession {
 
 fn rpc_error(what: &str, err: JsonRpcError) -> ProviderError {
     ProviderError::Protocol(format!("ACP {what}: {err}"))
+}
+
+/// Applique modèle, variant puis mode au moyen de `session/set_config_option`.
+async fn apply_acp_config(
+    client: &RpcClient,
+    session_id: &str,
+    initial: &Value,
+    params: &StartSessionParams,
+    default_model_id: &str,
+) -> Result<(), ProviderError> {
+    let mut options = initial.clone();
+    let select_model = !params.model_id.trim().is_empty() && params.model_id != default_model_id;
+    if select_model {
+        let option = wire::model_option(&options).ok_or_else(|| {
+            ProviderError::Protocol(format!(
+                "ACP: option modèle absente des configOptions (demandé: {})",
+                params.model_id
+            ))
+        })?;
+        let config_id = wire::config_option_id(option)
+            .ok_or_else(|| {
+                ProviderError::Protocol("ACP: option modèle sans identifiant".to_owned())
+            })?
+            .to_owned();
+        if let Some(values) = option.get("options").and_then(Value::as_array)
+            && !values
+                .iter()
+                .any(|entry| entry.get("value").and_then(Value::as_str) == Some(&params.model_id))
+        {
+            return Err(ProviderError::Protocol(format!(
+                "ACP modèle inconnu: {}",
+                params.model_id
+            )));
+        }
+        let response = client
+            .request(
+                wire::SESSION_SET_CONFIG_OPTION,
+                wire::session_set_config_option_params(session_id, &config_id, &params.model_id),
+            )
+            .await
+            .map_err(|err| rpc_error("session/set_config_option(model)", err))?;
+        if response.get("configOptions").is_some() {
+            options = response;
+        }
+    }
+
+    if let Some(variant) = params
+        .model_variant
+        .as_deref()
+        .filter(|variant| !variant.trim().is_empty() && !variant.eq_ignore_ascii_case("default"))
+    {
+        let option = wire::effort_option(&options).ok_or_else(|| {
+            ProviderError::Protocol(format!(
+                "ACP: aucun variant disponible pour le modèle {}",
+                params.model_id
+            ))
+        })?;
+        let config_id = wire::config_option_id(option)
+            .ok_or_else(|| {
+                ProviderError::Protocol("ACP: option variant sans identifiant".to_owned())
+            })?
+            .to_owned();
+        let variants = wire::parse_variants(&options);
+        if !variants.iter().any(|candidate| candidate.id == variant) {
+            return Err(ProviderError::Protocol(format!(
+                "ACP variant inconnu pour {}: {variant}",
+                params.model_id
+            )));
+        }
+        let response = client
+            .request(
+                wire::SESSION_SET_CONFIG_OPTION,
+                wire::session_set_config_option_params(session_id, &config_id, variant),
+            )
+            .await
+            .map_err(|err| rpc_error("session/set_config_option(effort)", err))?;
+        if response.get("configOptions").is_some() {
+            options = response;
+        }
+    }
+
+    if let Some(mode) = wire::select_mode_value(&options, params.runtime_mode) {
+        let _ = client
+            .request(
+                wire::SESSION_SET_CONFIG_OPTION,
+                wire::session_set_config_option_params(session_id, "mode", &mode),
+            )
+            .await;
+    }
+    Ok(())
+}
+
+/// Lance une session ACP éphémère pour lire le catalogue de modèles/variants.
+async fn probe_catalog(
+    command: &str,
+    args: &[String],
+    cwd: &Path,
+) -> Result<Vec<ModelInfo>, ProviderError> {
+    let (supervisor, pipes) = SupervisedChild::spawn(command, args, Some(cwd)).await?;
+    let RpcConnection {
+        client,
+        incoming: _incoming,
+    } = spawn_jsonrpc(pipes.stdout, pipes.stdin);
+    let result = probe_catalog_session(&client, cwd).await;
+    if let Ok((_, Some(session_id))) = &result {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.request(wire::SESSION_CLOSE, wire::session_close_params(session_id)),
+        )
+        .await;
+    }
+    let _ = supervisor.shutdown(Duration::from_millis(300)).await;
+    result.map(|(models, _)| models)
+}
+
+/// Initialise une session ACP et interroge chaque modèle pour obtenir ses variants.
+async fn probe_catalog_session(
+    client: &RpcClient,
+    cwd: &Path,
+) -> Result<(Vec<ModelInfo>, Option<String>), ProviderError> {
+    let cwd = cwd.to_string_lossy().into_owned();
+    client
+        .request(wire::INITIALIZE, wire::initialize_params())
+        .await
+        .map_err(|err| rpc_error("initialize", err))?;
+    let created = client
+        .request(wire::SESSION_NEW, wire::session_new_params(&cwd))
+        .await
+        .map_err(|err| rpc_error("session/new", err))?;
+    let session_id = wire::extract_session_id(&created)
+        .ok_or_else(|| ProviderError::Protocol("ACP session/new sans sessionId".to_owned()))?;
+    let Some(option) = wire::model_option(&created) else {
+        return Ok((Vec::new(), Some(session_id)));
+    };
+    let Some(config_id) = wire::config_option_id(option).map(str::to_owned) else {
+        return Ok((Vec::new(), Some(session_id)));
+    };
+    let current = option
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut models = wire::parse_models(&created);
+    for model in &mut models {
+        if current.as_deref() == Some(model.id.as_str()) {
+            continue;
+        }
+        let response = client
+            .request(
+                wire::SESSION_SET_CONFIG_OPTION,
+                wire::session_set_config_option_params(&session_id, &config_id, &model.id),
+            )
+            .await
+            .map_err(|err| rpc_error("session/set_config_option(model)", err))?;
+        model.variants = wire::parse_variants(&response);
+    }
+    Ok((models, Some(session_id)))
 }
 
 fn id_key(id: &Value) -> String {

@@ -322,6 +322,34 @@ async fn pairing_flow_ws_auth_and_fake_run_over_rpc() {
     let projects = ws.call("project.list", json!({})).await.unwrap();
     assert_eq!(projects["projects"][0]["id"], project_id);
 
+    let models = ws
+        .call(
+            "provider.models",
+            json!({"providerId": "fake", "projectId": project_id}),
+        )
+        .await
+        .unwrap();
+    let models = models["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0]["id"], "fake-fast");
+
+    let bad_variant = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project_id,
+                "title": "Variant invalide",
+                "providerId": "fake",
+                "modelId": "fake-fast",
+                "modelVariant": "high",
+                "runtimeMode": "auto",
+                "useWorktree": false
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_variant["code"], -32602);
+
     let detail = ws
         .call(
             "thread.create",

@@ -308,15 +308,17 @@ fn insert_thread(
     };
     tx.execute(
         "INSERT INTO threads \
-         (id, project_id, title, provider_id, model_id, runtime_mode, worktree_path, branch, \
-          conversation_rollback, active_run_id, archived, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, 0, ?10, ?10)",
+         (id, project_id, title, provider_id, model_id, model_variant, runtime_mode, \
+          worktree_path, branch, conversation_rollback, active_run_id, archived, created_at, \
+          updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 0, ?11, ?11)",
         params![
             thread_id.to_string(),
             config.project_id.to_string(),
             config.title,
             config.provider_id,
             config.model_id,
+            config.model_variant,
             runtime_mode,
             worktree_path,
             branch,
@@ -416,6 +418,7 @@ struct ThreadRow {
     title: String,
     provider_id: String,
     model_id: String,
+    model_variant: Option<String>,
     runtime_mode: RuntimeMode,
     worktree_path: Option<String>,
     branch: Option<String>,
@@ -557,9 +560,9 @@ fn load_thread_row(
 ) -> Result<Option<ThreadRow>, StoreError> {
     let raw = conn
         .query_row(
-            "SELECT id, project_id, title, provider_id, model_id, runtime_mode, worktree_path, \
-             branch, conversation_rollback, active_run_id, archived, created_at, updated_at \
-             FROM threads WHERE id = ?1",
+            "SELECT id, project_id, title, provider_id, model_id, model_variant, runtime_mode, \
+             worktree_path, branch, conversation_rollback, active_run_id, archived, created_at, \
+             updated_at FROM threads WHERE id = ?1",
             params![thread_id.to_string()],
             |row| {
                 Ok((
@@ -568,14 +571,15 @@ fn load_thread_row(
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?,
                     row.get::<_, Option<String>>(7)?,
-                    row.get::<_, i64>(8)?,
-                    row.get::<_, Option<String>>(9)?,
-                    row.get::<_, i64>(10)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, Option<String>>(10)?,
                     row.get::<_, i64>(11)?,
                     row.get::<_, i64>(12)?,
+                    row.get::<_, i64>(13)?,
                 ))
             },
         )
@@ -586,6 +590,7 @@ fn load_thread_row(
         title,
         provider_id,
         model_id,
+        model_variant,
         runtime_mode,
         worktree_path,
         branch,
@@ -604,6 +609,7 @@ fn load_thread_row(
         title,
         provider_id,
         model_id,
+        model_variant,
         runtime_mode: enum_from_db(&runtime_mode)?,
         worktree_path,
         branch,
@@ -793,6 +799,7 @@ fn build_detail(conn: &Connection, row: ThreadRow) -> Result<ThreadDetail, Store
         title: row.title,
         provider_id: row.provider_id,
         model_id: row.model_id,
+        model_variant: row.model_variant,
         runtime_mode: row.runtime_mode,
         status,
         worktree,
@@ -837,6 +844,7 @@ pub(crate) fn load_thread_states(conn: &Connection) -> Result<Vec<ThreadState>, 
             title: row.title.clone(),
             provider_id: row.provider_id.clone(),
             model_id: row.model_id.clone(),
+            model_variant: row.model_variant.clone(),
             runtime_mode: row.runtime_mode,
             worktree,
             conversation_rollback: row.conversation_rollback,

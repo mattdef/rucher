@@ -110,6 +110,7 @@ async fn real_codex_run_creates_file_captures_checkpoint_and_commits() {
                 title: "Test réel Codex".to_owned(),
                 provider_id: "codex".to_owned(),
                 model_id: "codex-default".to_owned(),
+                model_variant: None,
                 runtime_mode: RuntimeMode::FullAccess,
                 worktree: Some(worktree.clone()),
                 conversation_rollback: false,

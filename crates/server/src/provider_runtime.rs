@@ -112,6 +112,7 @@ impl ProviderRuntime {
             .unwrap_or_default();
         let provider_id = detail.summary.provider_id.clone();
         let model_id = detail.summary.model_id.clone();
+        let model_variant = detail.summary.model_variant.clone();
         let runtime_mode = detail.summary.runtime_mode;
         let project_id = detail.summary.project_id;
         let cwd = match &detail.summary.worktree {
@@ -164,6 +165,7 @@ impl ProviderRuntime {
             run_id,
             cwd,
             model_id,
+            model_variant,
             runtime_mode,
             resume_id,
         };

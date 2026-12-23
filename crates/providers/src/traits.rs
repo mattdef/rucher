@@ -1,8 +1,10 @@
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
-use rucher_protocol::{PermissionDecision, ProviderInfo, RunId, RuntimeMode, ThreadId, Usage};
+use rucher_protocol::{
+    ModelInfo, PermissionDecision, ProviderInfo, RunId, RuntimeMode, ThreadId, Usage,
+};
 use tokio::sync::mpsc;
 
 use crate::error::ProviderError;
@@ -18,6 +20,8 @@ pub struct StartSessionParams {
     /// Répertoire de travail (worktree du thread ou racine du projet).
     pub cwd: PathBuf,
     pub model_id: String,
+    /// Variante du modèle (ex. niveau d'effort ACP) ; `None` = défaut du provider.
+    pub model_variant: Option<String>,
     pub runtime_mode: RuntimeMode,
     /// Identifiant de conversation/thread provider à reprendre (capacité `resume`).
     pub resume_id: Option<String>,
@@ -65,6 +69,16 @@ pub enum ProviderEvent {
 pub trait Provider: Send + Sync {
     /// Identité, disponibilité et capacités déclarées.
     fn info(&self) -> ProviderInfo;
+
+    /// Catalogue des modèles disponibles pour un répertoire de projet.
+    ///
+    /// Par défaut : les modèles statiques déclarés dans [`ProviderInfo::capabilities`].
+    fn list_models(
+        &self,
+        _cwd: &Path,
+    ) -> ProviderFuture<'_, Result<Vec<ModelInfo>, ProviderError>> {
+        Box::pin(async move { Ok(self.info().capabilities.models) })
+    }
 
     /// Démarre une session pour un run, dont les événements arrivent sur `events`.
     fn start_session(

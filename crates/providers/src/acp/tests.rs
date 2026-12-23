@@ -16,6 +16,7 @@ fn params(resume_id: Option<&str>) -> StartSessionParams {
         run_id: RunId::new(),
         cwd: PathBuf::from("/tmp/projet-test"),
         model_id: "acp-default".to_owned(),
+        model_variant: None,
         runtime_mode: RuntimeMode::Auto,
         resume_id: resume_id.map(str::to_owned),
     }
@@ -144,9 +145,15 @@ async fn fixture_streams_updates_tools_and_permission_request() {
     });
 
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(connection(client_stream), None, tx, &params(None))
-        .await
-        .unwrap();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &params(None),
+        "acp-default",
+    )
+    .await
+    .unwrap();
     session.send_turn("Salut".to_owned()).await.unwrap();
 
     let mut events = Vec::new();
@@ -228,6 +235,7 @@ async fn fixture_uses_session_load_when_resume_id_is_set() {
         None,
         tx,
         &params(Some("sess-existante")),
+        "acp-default",
     )
     .await
     .unwrap();
@@ -260,9 +268,15 @@ async fn fixture_connection_closed_mid_turn_emits_turn_failed() {
         // L'agent meurt sans répondre à session/prompt.
     });
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(connection(client_stream), None, tx, &params(None))
-        .await
-        .unwrap();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &params(None),
+        "acp-default",
+    )
+    .await
+    .unwrap();
     session.send_turn("Salut".to_owned()).await.unwrap();
     assert_eq!(
         next_event(&mut rx).await,
@@ -312,9 +326,15 @@ async fn fixture_cancel_sends_session_cancel_and_suppresses_completion() {
         .await;
     });
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(connection(client_stream), None, tx, &params(None))
-        .await
-        .unwrap();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &params(None),
+        "acp-default",
+    )
+    .await
+    .unwrap();
     session.send_turn("Salut".to_owned()).await.unwrap();
     assert_eq!(
         next_event(&mut rx).await,
@@ -420,11 +440,61 @@ async fn probe_vibe_acp_handshake() {
     let dir = tempfile::TempDir::new().unwrap();
     let mut session_params = params(None);
     session_params.cwd = dir.path().to_path_buf();
+    session_params.model_id = "vibe-default".to_owned();
     let (tx, _rx) = mpsc::unbounded_channel();
     let session = provider
         .start_session(session_params, tx)
         .await
         .expect("handshake + session/new Vibe");
+    assert!(session.resume_id().is_some());
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "sonde réelle vibe-acp (catalogue modèles/variants)"]
+async fn probe_vibe_acp_catalog() {
+    let exe = std::env::var("RUCHER_TEST_VIBE_ACP_COMMAND").unwrap_or_else(|_| {
+        let home = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".to_owned());
+        format!("{home}\\.local\\bin\\vibe-acp.exe")
+    });
+    let provider = AcpProvider::vibe(exe, Vec::new());
+    assert!(
+        provider.info().available,
+        "vibe-acp introuvable: {:?}",
+        provider.info().detail
+    );
+    let dir = tempfile::TempDir::new().unwrap();
+    let models = timeout(Duration::from_secs(45), provider.list_models(dir.path()))
+        .await
+        .expect("timeout catalogue Vibe")
+        .expect("catalogue Vibe");
+    assert_eq!(models[0].id, "vibe-default");
+    assert!(models.len() > 1, "modèles: {models:?}");
+    for model in &models {
+        eprintln!(
+            "model={} name={} variants={:?}",
+            model.id,
+            model.name,
+            model
+                .variants
+                .iter()
+                .map(|variant| variant.id.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+    let selected = models
+        .iter()
+        .find(|model| model.id != "vibe-default" && !model.variants.is_empty())
+        .expect("modèle Vibe avec variants");
+    let mut session_params = params(None);
+    session_params.cwd = dir.path().to_path_buf();
+    session_params.model_id = selected.id.clone();
+    session_params.model_variant = Some(selected.variants[0].id.clone());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = provider
+        .start_session(session_params, tx)
+        .await
+        .expect("session Vibe avec modèle + variant");
     assert!(session.resume_id().is_some());
     session.shutdown().await.unwrap();
 }
@@ -452,6 +522,7 @@ async fn real_opencode_acp_simple_turn() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut session_params = params(None);
     session_params.cwd = dir.path().to_path_buf();
+    session_params.model_id = "opencode-default".to_owned();
     let session = provider
         .start_session(session_params, tx)
         .await
@@ -520,6 +591,7 @@ async fn real_opencode_acp_tool_command_on_machine() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut session_params = params(None);
     session_params.cwd = dir.path().to_path_buf();
+    session_params.model_id = "opencode-default".to_owned();
     let session = provider
         .start_session(session_params, tx)
         .await
@@ -582,6 +654,7 @@ async fn probe_opencode_acp_session_load() {
     let dir = tempfile::TempDir::new().unwrap();
     let mut session_params = params(None);
     session_params.cwd = dir.path().to_path_buf();
+    session_params.model_id = "opencode-default".to_owned();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let session = provider
         .start_session(session_params.clone(), tx)
@@ -618,6 +691,261 @@ async fn probe_opencode_acp_session_load() {
             panic!("session/load OpenCode échoué: {err}");
         }
     }
+}
+
+#[tokio::test]
+async fn fixture_applies_model_variant_and_mode() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}),
+        )
+        .await;
+
+        let new = read_json(&mut agent_lines).await;
+        assert_eq!(new["method"], "session/new");
+        write_json(
+            &mut agent_out,
+            &json!({
+                "jsonrpc":"2.0","id":new["id"],"result":{
+                    "sessionId":"sess-1",
+                    "configOptions":[
+                        {"id":"model","name":"Model","category":"model","type":"select","currentValue":"prov/a","options":[
+                            {"value":"prov/a","name":"Prov / A"},
+                            {"value":"prov/b","name":"Prov / B"}
+                        ]},
+                        {"id":"thinking","name":"Thinking","category":"thought_level","type":"select","currentValue":"default","options":[
+                            {"value":"low","name":"Low"},
+                            {"value":"default","name":"Default"}
+                        ]},
+                        {"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"plan","options":[
+                            {"value":"plan","name":"Plan"},
+                            {"value":"build","name":"Build"}
+                        ]}
+                    ]
+                }}
+            ),
+        )
+        .await;
+
+        let set_model = read_json(&mut agent_lines).await;
+        assert_eq!(set_model["method"], "session/set_config_option");
+        assert_eq!(set_model["params"]["configId"], "model");
+        assert_eq!(set_model["params"]["value"], "prov/b");
+        write_json(
+            &mut agent_out,
+            &json!({
+                "jsonrpc":"2.0","id":set_model["id"],"result":{"configOptions":[
+                    {"id":"model","category":"model","type":"select","currentValue":"prov/b","options":[
+                        {"value":"prov/a","name":"Prov / A"},
+                        {"value":"prov/b","name":"Prov / B"}
+                    ]},
+                    {"id":"thinking","category":"thought_level","type":"select","currentValue":"default","options":[
+                        {"value":"low","name":"Low"},
+                        {"value":"max","name":"Max"},
+                        {"value":"default","name":"Default"}
+                    ]},
+                    {"id":"mode","category":"mode","type":"select","currentValue":"plan","options":[
+                        {"value":"plan","name":"Plan"},
+                        {"value":"build","name":"Build"}
+                    ]}
+                ]}}
+            ),
+        )
+        .await;
+
+        let set_effort = read_json(&mut agent_lines).await;
+        assert_eq!(set_effort["method"], "session/set_config_option");
+        assert_eq!(set_effort["params"]["configId"], "thinking");
+        assert_eq!(set_effort["params"]["value"], "max");
+        write_json(
+            &mut agent_out,
+            &json!({
+                "jsonrpc":"2.0","id":set_effort["id"],"result":{"configOptions":[
+                    {"id":"mode","category":"mode","type":"select","currentValue":"plan","options":[
+                        {"value":"plan","name":"Plan"},
+                        {"value":"build","name":"Build"}
+                    ]}
+                ]}}
+            ),
+        )
+        .await;
+
+        let set_mode = read_json(&mut agent_lines).await;
+        assert_eq!(set_mode["method"], "session/set_config_option");
+        assert_eq!(set_mode["params"]["configId"], "mode");
+        assert_eq!(set_mode["params"]["value"], "build");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_mode["id"],"result":{"configOptions":[]}}),
+        )
+        .await;
+
+        let cancel = read_json(&mut agent_lines).await;
+        assert_eq!(cancel["method"], "session/cancel");
+    });
+
+    let mut session_params = params(None);
+    session_params.model_id = "prov/b".to_owned();
+    session_params.model_variant = Some("max".to_owned());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &session_params,
+        "acp-default",
+    )
+    .await
+    .unwrap();
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_probe_catalog_lists_models_and_variants() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}),
+        )
+        .await;
+
+        let new = read_json(&mut agent_lines).await;
+        assert_eq!(new["method"], "session/new");
+        write_json(
+            &mut agent_out,
+            &json!({
+                "jsonrpc":"2.0","id":new["id"],"result":{
+                    "sessionId":"sess-probe",
+                    "configOptions":[
+                        {"id":"model","category":"model","type":"select","currentValue":"prov/a","options":[
+                            {"value":"prov/a","name":"Prov / A"},
+                            {"value":"prov/b","name":"Prov / B"}
+                        ]},
+                        {"id":"effort","category":"thought_level","type":"select","currentValue":"default","options":[
+                            {"value":"high","name":"High"},
+                            {"value":"default","name":"Default"}
+                        ]}
+                    ]
+                }}
+            ),
+        )
+        .await;
+
+        let set_model = read_json(&mut agent_lines).await;
+        assert_eq!(set_model["method"], "session/set_config_option");
+        assert_eq!(set_model["params"]["configId"], "model");
+        assert_eq!(set_model["params"]["value"], "prov/b");
+        write_json(
+            &mut agent_out,
+            &json!({
+                "jsonrpc":"2.0","id":set_model["id"],"result":{"configOptions":[
+                    {"id":"model","category":"model","type":"select","currentValue":"prov/b","options":[
+                        {"value":"prov/a","name":"Prov / A"},
+                        {"value":"prov/b","name":"Prov / B"}
+                    ]},
+                    {"id":"effort","category":"thought_level","type":"select","currentValue":"default","options":[
+                        {"value":"low","name":"Low"},
+                        {"value":"max","name":"Max"},
+                        {"value":"default","name":"Default"}
+                    ]}
+                ]}}
+            ),
+        )
+        .await;
+    });
+
+    let RpcConnection {
+        client,
+        incoming: _incoming,
+    } = connection(client_stream);
+    let (models, session_id) =
+        probe_catalog_session(&client, std::path::Path::new("/tmp/projet-test"))
+            .await
+            .unwrap();
+    assert_eq!(session_id.as_deref(), Some("sess-probe"));
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].id, "prov/a");
+    assert_eq!(models[0].name, "Prov / A");
+    assert_eq!(
+        models[0]
+            .variants
+            .iter()
+            .map(|variant| variant.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["high"]
+    );
+    assert_eq!(models[1].id, "prov/b");
+    assert_eq!(
+        models[1]
+            .variants
+            .iter()
+            .map(|variant| (variant.id.as_str(), variant.name.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("low", "Low"), ("max", "Max")]
+    );
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "sonde réelle `opencode acp` (catalogue modèles/variants)"]
+async fn probe_opencode_acp_catalog() {
+    let program = match std::env::var("RUCHER_TEST_OPENCODE_COMMAND") {
+        Ok(command) if !command.trim().is_empty() && !command.eq_ignore_ascii_case("auto") => {
+            command
+        }
+        _ => {
+            crate::binary::resolve_opencode_command(None)
+                .expect("opencode introuvable")
+                .program
+        }
+    };
+    let provider = AcpProvider::opencode(program, vec!["acp".to_owned()]);
+    let dir = tempfile::TempDir::new().unwrap();
+    let models = timeout(Duration::from_secs(45), provider.list_models(dir.path()))
+        .await
+        .expect("timeout catalogue OpenCode")
+        .expect("catalogue OpenCode");
+    assert!(models.len() > 1, "modèles: {models:?}");
+    assert_eq!(models[0].id, "opencode-default");
+    for model in &models {
+        eprintln!(
+            "model={} name={} variants={:?}",
+            model.id,
+            model.name,
+            model
+                .variants
+                .iter()
+                .map(|variant| variant.id.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+    assert!(
+        models.iter().any(|model| !model.variants.is_empty()),
+        "aucun variant détecté: {models:?}"
+    );
+
+    // Vérifie que le modèle + variant choisis sont acceptés à la création de session.
+    let selected = models
+        .iter()
+        .find(|model| model.id != "opencode-default" && !model.variants.is_empty())
+        .expect("modèle avec variant");
+    let mut session_params = params(None);
+    session_params.cwd = dir.path().to_path_buf();
+    session_params.model_id = selected.id.clone();
+    session_params.model_variant = Some(selected.variants[0].id.clone());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = provider
+        .start_session(session_params, tx)
+        .await
+        .expect("session OpenCode avec modèle + variant");
+    assert!(session.resume_id().is_some());
+    session.shutdown().await.unwrap();
 }
 
 #[test]

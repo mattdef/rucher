@@ -13,6 +13,7 @@ fn params() -> StartSessionParams {
         run_id: RunId::new(),
         cwd: std::env::temp_dir(),
         model_id: "fake-fast".to_owned(),
+        model_variant: None,
         runtime_mode: RuntimeMode::Auto,
         resume_id: None,
     }

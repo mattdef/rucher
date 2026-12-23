@@ -6,10 +6,10 @@ use rusqlite::Connection;
 use crate::error::StoreError;
 
 /// Version de schéma attendue par ce binaire.
-pub(crate) const LATEST_SCHEMA_VERSION: i64 = 2;
+pub(crate) const LATEST_SCHEMA_VERSION: i64 = 3;
 
 /// Migrations versionnées : l'index + 1 correspond à `PRAGMA user_version`.
-const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2];
+const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2, MIGRATION_3];
 
 const MIGRATION_1: &str = r#"
 CREATE TABLE projects (
@@ -126,6 +126,11 @@ CREATE TABLE meta (
 /// Les projets existants étaient nécessairement des dépôts Git.
 const MIGRATION_2: &str = r#"
 ALTER TABLE projects ADD COLUMN is_git INTEGER NOT NULL DEFAULT 1;
+"#;
+
+/// Variante de modèle choisie pour un thread (`provider/model#variant`).
+const MIGRATION_3: &str = r#"
+ALTER TABLE threads ADD COLUMN model_variant TEXT;
 "#;
 
 /// Ouvre la connexion, configure SQLite (WAL, FK, busy_timeout) et migre.

@@ -32,6 +32,10 @@ package au probe/au démarrage suivant (et retente une résolution si le binaire
 
 - `acp` lance `command` + `args` en JSON-RPC 2.0 sur stdio (handshake `initialize`, `session/new`/`session/load`, `session/prompt`).
 - `codex` lance `codex app-server` (ou `command`/`args`) : `initialize`, `thread/start`/`thread/resume`, `turn/start`, `turn/interrupt`.
+  Le catalogue `provider.models` est construit via `model/list` (modèles non masqués, pagination
+  `nextCursor`) et expose les niveaux de raisonnement `supportedReasoningEfforts` comme variants
+  (`low`, `medium`, `high`, `xhigh`, `max`…). Le modèle est transmis dans `thread/start` et le
+  variant dans `reasoningEffort` ; `codex-default` conserve le modèle par défaut de la config Codex.
 - `fake` est un provider scriptable déterministe pour les tests et la démo (`FakeScenario` JSON/TOML : deltas texte/réflexion, délais, outils, permissions, erreurs, exit).
 
 ## Exemple de scénario fake
@@ -69,7 +73,11 @@ args = []
 - Authentification : Rucher ne stocke aucun secret ; Vibe lit `MISTRAL_API_KEY` dans
   `~/.vibe/.env` (ou via `vibe --setup`). Une clé invalide fait échouer les prompts
   (`ACP prompt failed: ... Invalid API key`).
-- Modèle : `vibe-default` côté Rucher = modèle actif de `~/.vibe/config.toml`.
+- Modèle / variant : `vibe-default` côté Rucher = modèle actif de `~/.vibe/config.toml`.
+  Le sélecteur TUI charge aussi le catalogue exposé par Vibe via `provider.models`
+  (option `model`) et ses variants de réflexion (option `thinking` / catégorie
+  `thought_level`, ex. `low`/`medium`/`high`), appliqués par
+  `session/set_config_option`.
 - `session/load` (reprise conversationnelle) n'est pas activé pour Vibe
   (`capabilities.resume = false`) : chaque run ouvre une nouvelle session Vibe ;
   Vibe conserve ses sessions dans `~/.vibe`.
@@ -95,9 +103,11 @@ args = ["acp"]
 - **Modes** : OpenCode peut démarrer en mode `plan` (ex. `default_agent = "plan"` dans
   `opencode.jsonc`). L’adaptateur ACP lit `configOptions` (`mode`) et applique
   `session/set_config_option` : `ReadOnly` → `plan`, `Auto`/`FullAccess` → `build`.
-- **Modèle** : `opencode-default` côté Rucher = modèle/agent par défaut de la config
-  OpenCode (`session/new` renvoie aussi la liste des modèles dans `configOptions`,
-  non exposée pour l’instant dans le sélecteur Rucher).
+- **Modèle / variant** : `opencode-default` côté Rucher = modèle par défaut de la config
+  OpenCode. Le sélecteur TUI charge le catalogue réel via `provider.models` (option
+  `model` des `configOptions` de `session/new`) ainsi que les variants de chaque modèle
+  (option `effort` / catégorie `thought_level`). La sélection est appliquée à la session
+  par `session/set_config_option` (`model` puis `effort`).
 - **Reprise** : `session/load` est activé (`capabilities.resume = true`) et validé
   sur OpenCode v2.6.7.
 

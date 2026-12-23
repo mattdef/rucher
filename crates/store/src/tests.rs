@@ -34,6 +34,7 @@ fn config(project_id: ProjectId) -> ThreadConfig {
         title: "Thread de test".to_owned(),
         provider_id: "fake".to_owned(),
         model_id: "fake-fast".to_owned(),
+        model_variant: Some("high".to_owned()),
         runtime_mode: RuntimeMode::Auto,
         worktree: Some(WorktreeInfo {
             path: "/worktrees/demo".to_owned(),
@@ -169,6 +170,16 @@ async fn migration_from_empty_database_sets_pragmas_and_schema() {
             "missing table {expected}"
         );
     }
+    let mut columns_stmt = conn.prepare("PRAGMA table_info(threads)").unwrap();
+    let columns: Vec<String> = columns_stmt
+        .query_map([], |row| row.get(1))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        columns.iter().any(|name| name == "model_variant"),
+        "missing threads.model_variant: {columns:?}"
+    );
 
     // Une base plus récente que le binaire est refusée.
     let future = dir.path().join("future.db");
@@ -179,6 +190,62 @@ async fn migration_from_empty_database_sets_pragmas_and_schema() {
         Store::open(&future),
         Err(StoreError::UnsupportedSchema(99))
     ));
+}
+
+#[tokio::test]
+async fn migration_from_v2_adds_model_variant_without_losing_threads() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    {
+        let conn = raw_connection(&path);
+        conn.execute_batch(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                provider_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                runtime_mode TEXT NOT NULL,
+                worktree_path TEXT,
+                branch TEXT,
+                conversation_rollback INTEGER NOT NULL DEFAULT 0,
+                active_run_id TEXT,
+                archived INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            INSERT INTO threads VALUES
+                ('t1', 'p1', 'ancien', 'opencode', 'opencode-default', 'auto', NULL, NULL, 0, NULL, 0, 1, 1);
+            PRAGMA user_version = 2;",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    drop(store);
+    let conn = raw_connection(&path);
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, schema::LATEST_SCHEMA_VERSION);
+    let has_variant = conn
+        .prepare("PRAGMA table_info(threads)")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .iter()
+        .any(|name| name == "model_variant");
+    assert!(has_variant);
+    let (title, variant): (String, Option<String>) = conn
+        .query_row(
+            "SELECT title, model_variant FROM threads WHERE id = 't1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(title, "ancien");
+    assert_eq!(variant, None);
 }
 
 #[tokio::test]
@@ -306,6 +373,7 @@ async fn commit_persists_events_projections_and_reloads_identically() {
         .unwrap()
         .expect("thread detail");
     assert_eq!(detail.summary.title, "Thread de test");
+    assert_eq!(detail.summary.model_variant.as_deref(), Some("high"));
     assert_eq!(
         detail.summary.worktree.as_ref().unwrap().branch,
         "rucher/demo"

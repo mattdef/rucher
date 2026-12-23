@@ -28,6 +28,8 @@ pub struct ThreadConfig {
     pub title: String,
     pub provider_id: String,
     pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_variant: Option<String>,
     pub runtime_mode: RuntimeMode,
     /// Worktree Git associé (créé par le serveur avant l'émission de l'événement).
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -37,6 +37,7 @@ fn config(project_id: ProjectId) -> ThreadConfig {
         title: "Test orchestrateur".to_owned(),
         provider_id: "fake".to_owned(),
         model_id: "fake-fast".to_owned(),
+        model_variant: None,
         runtime_mode: RuntimeMode::Auto,
         worktree: Some(WorktreeInfo {
             path: "/worktrees/demo".to_owned(),

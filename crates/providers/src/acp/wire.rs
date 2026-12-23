@@ -1,6 +1,6 @@
 //! Noms de méthodes et mapping ACP → `ProviderEvent`, isolés du reste du code.
 
-use rucher_protocol::{PermissionDecision, RuntimeMode};
+use rucher_protocol::{ModelInfo, ModelVariant, PermissionDecision, RuntimeMode};
 use serde_json::{Value, json};
 
 use crate::traits::ProviderEvent;
@@ -8,6 +8,7 @@ use crate::traits::ProviderEvent;
 pub const INITIALIZE: &str = "initialize";
 pub const SESSION_NEW: &str = "session/new";
 pub const SESSION_LOAD: &str = "session/load";
+pub const SESSION_CLOSE: &str = "session/close";
 pub const SESSION_PROMPT: &str = "session/prompt";
 pub const SESSION_CANCEL: &str = "session/cancel";
 pub const SESSION_SET_CONFIG_OPTION: &str = "session/set_config_option";
@@ -42,6 +43,130 @@ pub fn prompt_params(session_id: &str, prompt: &str) -> Value {
 
 pub fn session_cancel_params(session_id: &str) -> Value {
     json!({ "sessionId": session_id })
+}
+
+pub fn session_close_params(session_id: &str) -> Value {
+    json!({ "sessionId": session_id })
+}
+
+/// Option de configuration ACP ciblée par identifiant ou catégorie.
+pub fn config_option<'a>(result: &'a Value, id: &str, category: &str) -> Option<&'a Value> {
+    result
+        .get("configOptions")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|option| {
+            option.get("id").and_then(Value::as_str) == Some(id)
+                || option.get("category").and_then(Value::as_str) == Some(category)
+        })
+}
+
+/// Option de sélection du modèle (`id = model` ou `category = model`).
+pub fn model_option(result: &Value) -> Option<&Value> {
+    config_option(result, "model", "model")
+}
+
+/// Option de variante / effort (`id = effort` ou `category = thought_level`).
+pub fn effort_option(result: &Value) -> Option<&Value> {
+    config_option(result, "effort", "thought_level")
+}
+
+pub fn config_option_id(option: &Value) -> Option<&str> {
+    option.get("id").and_then(Value::as_str)
+}
+
+/// Extrait les modèles de l'option `model` des `configOptions`.
+///
+/// Les variants ne sont renseignés que pour le modèle courant (les autres
+/// nécessitent un `session/set_config_option` sur ce modèle).
+pub fn parse_models(result: &Value) -> Vec<ModelInfo> {
+    let Some(option) = model_option(result) else {
+        return Vec::new();
+    };
+    let current = option.get("currentValue").and_then(Value::as_str);
+    let current_variants = parse_variants(result);
+    let Some(values) = option.get("options").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut models = Vec::new();
+    for entry in values {
+        let Some(id) = entry.get("value").and_then(Value::as_str) else {
+            continue;
+        };
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(id);
+        let description = entry
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let variants = if Some(id) == current {
+            current_variants.clone()
+        } else {
+            Vec::new()
+        };
+        if models.iter().any(|existing: &ModelInfo| existing.id == id) {
+            continue;
+        }
+        models.push(ModelInfo {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            description,
+            variants,
+        });
+    }
+    models
+}
+
+/// Extrait les variants proposés par l'option `effort`/`thought_level`.
+///
+/// `default` est omis : il correspond à l'absence de variant explicite.
+pub fn parse_variants(result: &Value) -> Vec<ModelVariant> {
+    let Some(option) = effort_option(result) else {
+        return Vec::new();
+    };
+    let Some(values) = option.get("options").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut variants: Vec<ModelVariant> = Vec::new();
+    for entry in values {
+        let Some(id) = entry.get("value").and_then(Value::as_str) else {
+            continue;
+        };
+        if id.is_empty() || id.eq_ignore_ascii_case("default") {
+            continue;
+        }
+        if variants.iter().any(|existing| existing.id == id) {
+            continue;
+        }
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| variant_label(id));
+        variants.push(ModelVariant {
+            id: id.to_owned(),
+            name,
+        });
+    }
+    variants
+}
+
+fn variant_label(id: &str) -> String {
+    id.split(['_', '-'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub fn session_set_config_option_params(session_id: &str, config_id: &str, value: &str) -> Value {
@@ -262,6 +387,47 @@ mod tests {
             .is_empty()
         );
         assert!(map_session_update(&json!({"sessionUpdate": "futureUpdate"})).is_empty());
+    }
+
+    #[test]
+    fn parses_vibe_thinking_option_by_category() {
+        let result = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "mistral-large-4-0",
+                    "options": [
+                        {"value": "mistral-large-4-0", "name": "Mistral Large 4"}
+                    ]
+                },
+                {
+                    "id": "thinking",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [
+                        {"value": "low", "name": "Low"},
+                        {"value": "medium", "name": "Medium"},
+                        {"value": "high", "name": "High"}
+                    ]
+                }
+            ]
+        });
+        let models = parse_models(&result);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "mistral-large-4-0");
+        assert_eq!(
+            models[0]
+                .variants
+                .iter()
+                .map(|variant| variant.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["low", "medium", "high"]
+        );
+        assert_eq!(
+            effort_option(&result).and_then(config_option_id),
+            Some("thinking")
+        );
     }
 
     #[test]

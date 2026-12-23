@@ -36,6 +36,7 @@ fn config(project_id: ProjectId, provider_id: &str) -> ThreadConfig {
         title: "Test provider".to_owned(),
         provider_id: provider_id.to_owned(),
         model_id: "fake-fast".to_owned(),
+        model_variant: None,
         runtime_mode: RuntimeMode::Auto,
         worktree: Some(WorktreeInfo {
             path: "/worktrees/demo".to_owned(),

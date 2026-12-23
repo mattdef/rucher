@@ -15,6 +15,23 @@ pub enum RuntimeMode {
     FullAccess,
 }
 
+/// Variante d'un modèle (niveau d'effort/réflexion exposé par le provider).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelVariant {
+    pub id: String,
+    pub name: String,
+}
+
+impl ModelVariant {
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+        }
+    }
+}
+
 /// Modèle exposé par un provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +40,8 @@ pub struct ModelInfo {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<ModelVariant>,
 }
 
 impl ModelInfo {
@@ -31,7 +50,13 @@ impl ModelInfo {
             id: id.into(),
             name: name.into(),
             description: None,
+            variants: Vec::new(),
         }
+    }
+
+    pub fn with_variants(mut self, variants: Vec<ModelVariant>) -> Self {
+        self.variants = variants;
+        self
     }
 }
 
@@ -182,6 +207,8 @@ pub struct ThreadSummary {
     pub title: String,
     pub provider_id: String,
     pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_variant: Option<String>,
     pub runtime_mode: RuntimeMode,
     pub status: ThreadStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]

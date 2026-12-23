@@ -19,13 +19,13 @@ use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use rucher_client::Client;
 use rucher_protocol::{
     ActivityEntry, ActivityListResult, DeltaKind, DiffSummary, FileDiff, Method, ModelInfo,
-    Notification, NotificationMethod, PermissionDecision, PermissionRequest, PermissionResolved,
-    PermissionRespondParams, Project, ProviderInfo, ProviderListResult, RunCompleted, RunDelta,
-    RunStarted, RuntimeMode, ThreadCreateParams, ThreadDetail, ThreadListResult, ThreadStatus,
-    ThreadSummary,
+    ModelVariant, Notification, NotificationMethod, PermissionDecision, PermissionRequest,
+    PermissionResolved, PermissionRespondParams, Project, ProviderInfo, ProviderListResult,
+    ProviderModelsResult, RunCompleted, RunDelta, RunStarted, RuntimeMode, ThreadCreateParams,
+    ThreadDetail, ThreadListResult, ThreadStatus, ThreadSummary,
 };
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Overlay {
@@ -43,6 +43,7 @@ struct NewThreadState {
     project: usize,
     provider: usize,
     model: usize,
+    variant: usize,
     runtime_mode: RuntimeMode,
     worktree: bool,
     field: usize,
@@ -54,11 +55,17 @@ impl Default for NewThreadState {
             project: 0,
             provider: 0,
             model: 0,
+            variant: 0,
             runtime_mode: RuntimeMode::Auto,
             worktree: false,
             field: 1,
         }
     }
+}
+
+struct CatalogFetch {
+    request_id: u64,
+    result: Result<Vec<ModelInfo>, String>,
 }
 
 /// État de l'application TUI (sans I/O pour le rendu).
@@ -76,6 +83,10 @@ pub struct App {
     overlay: Overlay,
     overlay_scroll: u16,
     new_thread: NewThreadState,
+    new_thread_models: Vec<ModelInfo>,
+    catalog_loading: bool,
+    catalog_request_id: u64,
+    catalog_tx: Option<mpsc::UnboundedSender<CatalogFetch>>,
     commit_message: String,
     composer: String,
     composer_focused: bool,
@@ -113,6 +124,10 @@ impl App {
             overlay: Overlay::None,
             overlay_scroll: 0,
             new_thread: NewThreadState::default(),
+            new_thread_models: Vec::new(),
+            catalog_loading: false,
+            catalog_request_id: 0,
+            catalog_tx: None,
             commit_message: String::new(),
             composer: String::new(),
             composer_focused: true,
@@ -134,10 +149,99 @@ impl App {
     }
 
     fn models_for_provider(&self) -> Vec<ModelInfo> {
+        if !self.new_thread_models.is_empty() {
+            return self.new_thread_models.clone();
+        }
         self.providers
             .get(self.new_thread.provider)
             .map(|provider| provider.capabilities.models.clone())
             .unwrap_or_default()
+    }
+
+    /// Choix de variant pour le modèle courant : `None` = défaut du modèle.
+    fn variant_choices(&self) -> Vec<(Option<String>, String)> {
+        let mut choices = vec![(None, "défaut".to_owned())];
+        if let Some(model) = self.models_for_provider().get(self.new_thread.model) {
+            for ModelVariant { id, name } in &model.variants {
+                choices.push((Some(id.clone()), name.clone()));
+            }
+        }
+        choices
+    }
+
+    fn selected_model_variant(&self) -> Option<String> {
+        let choices = self.variant_choices();
+        let index = self.new_thread.variant.min(choices.len().saturating_sub(1));
+        choices.get(index).and_then(|(id, _)| id.clone())
+    }
+
+    fn reset_new_thread_catalog(&mut self) {
+        self.new_thread_models.clear();
+        self.catalog_loading = false;
+        self.catalog_request_id = self.catalog_request_id.wrapping_add(1);
+    }
+
+    fn request_new_thread_models(&mut self, client: &Client) {
+        let Some(tx) = self.catalog_tx.as_ref().cloned() else {
+            return;
+        };
+        let Some(provider) = self.providers.get(self.new_thread.provider) else {
+            return;
+        };
+        let Some(project) = self.projects.get(self.new_thread.project) else {
+            return;
+        };
+        self.catalog_request_id = self.catalog_request_id.wrapping_add(1);
+        let request_id = self.catalog_request_id;
+        self.catalog_loading = true;
+        let provider_id = provider.id.clone();
+        let project_id = project.id;
+        let client = client.clone();
+        tokio::spawn(async move {
+            let result = fetch_json::<ProviderModelsResult>(
+                &client,
+                Method::ProviderModels,
+                Some(json!({ "providerId": provider_id, "projectId": project_id })),
+            )
+            .await
+            .map(|result| result.models);
+            let _ = tx.send(CatalogFetch { request_id, result });
+        });
+    }
+
+    fn apply_catalog(&mut self, fetch: CatalogFetch) {
+        if fetch.request_id != self.catalog_request_id {
+            return;
+        }
+        self.catalog_loading = false;
+        match fetch.result {
+            Ok(models) if !models.is_empty() => {
+                let previous_model_id = self
+                    .models_for_provider()
+                    .get(self.new_thread.model)
+                    .map(|model| model.id.clone());
+                let previous_variant_id = self.selected_model_variant();
+                self.new_thread_models = models;
+                let models = &self.new_thread_models;
+                self.new_thread.model = previous_model_id
+                    .and_then(|id| models.iter().position(|model| model.id == id))
+                    .unwrap_or(0);
+                let choices = self.variant_choices();
+                self.new_thread.variant = previous_variant_id
+                    .and_then(|id| {
+                        choices
+                            .iter()
+                            .position(|(candidate, _)| candidate.as_deref() == Some(id.as_str()))
+                    })
+                    .unwrap_or(0);
+            }
+            Ok(_) => {
+                self.status = "Catalogue de modèles vide : modèles statiques utilisés".to_owned();
+            }
+            Err(err) => {
+                self.status = format!("Catalogue modèles indisponible: {err}");
+            }
+        }
     }
 
     fn new_thread_project_is_git(&self) -> bool {
@@ -240,6 +344,8 @@ pub async fn run_attach(addr: &str, token: &str) -> Result<(), Box<dyn std::erro
     let client = Client::connect(addr, token).await?;
     client.initialize().await?;
     let mut app = App::new();
+    let (catalog_tx, mut catalog_rx) = mpsc::unbounded_channel::<CatalogFetch>();
+    app.catalog_tx = Some(catalog_tx);
     app.reload(&client).await;
 
     let reconnect_client = client.clone();
@@ -283,6 +389,9 @@ pub async fn run_attach(addr: &str, token: &str) -> Result<(), Box<dyn std::erro
                         Err(broadcast::error::RecvError::Lagged(_)) => app.reload(&client).await,
                         Err(broadcast::error::RecvError::Closed) => {}
                     }
+                }
+                Some(fetched) = catalog_rx.recv() => {
+                    app.apply_catalog(fetched);
                 }
                 () = tokio::time::sleep(Duration::from_millis(120)) => {
                     if let Some(pty) = app.pty.as_mut() {
@@ -457,7 +566,9 @@ async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
                 .to_owned();
         } else {
             app.new_thread = NewThreadState::default();
+            app.reset_new_thread_catalog();
             app.overlay = Overlay::NewThread;
+            app.request_new_thread_models(client);
         }
         return;
     }
@@ -747,7 +858,9 @@ async fn handle_add_project_key(app: &mut App, key: KeyEvent, client: &Client) {
                 && !app.providers.is_empty()
             {
                 app.new_thread = NewThreadState::default();
+                app.reset_new_thread_catalog();
                 app.overlay = Overlay::NewThread;
+                app.request_new_thread_models(client);
                 app.status = "Sélection du projet annulée".to_owned();
             } else {
                 app.overlay = Overlay::None;
@@ -795,7 +908,9 @@ async fn handle_add_project_key(app: &mut App, key: KeyEvent, client: &Client) {
                                 provider,
                                 ..Default::default()
                             };
+                            app.reset_new_thread_catalog();
                             app.overlay = Overlay::NewThread;
+                            app.request_new_thread_models(client);
                         } else if app.providers.is_empty() {
                             app.overlay = Overlay::None;
                             app.status = "Projet ajouté, mais aucun provider actif : configurez config.toml puis relancez rucher serve".to_owned();
@@ -819,33 +934,59 @@ async fn handle_add_project_key(app: &mut App, key: KeyEvent, client: &Client) {
 }
 
 async fn handle_new_thread_key(app: &mut App, key: KeyEvent, client: &Client) {
+    const FIELDS: usize = 6;
     match key.code {
-        KeyCode::Esc => app.overlay = Overlay::None,
-        KeyCode::Tab => app.new_thread.field = (app.new_thread.field + 1) % 5,
-        KeyCode::BackTab => app.new_thread.field = (app.new_thread.field + 4) % 5,
-        KeyCode::Up => app.new_thread.field = (app.new_thread.field + 4) % 5,
-        KeyCode::Down => app.new_thread.field = (app.new_thread.field + 1) % 5,
+        KeyCode::Esc => {
+            app.catalog_request_id = app.catalog_request_id.wrapping_add(1);
+            app.catalog_loading = false;
+            app.overlay = Overlay::None;
+        }
+        KeyCode::Tab => app.new_thread.field = (app.new_thread.field + 1) % FIELDS,
+        KeyCode::BackTab => app.new_thread.field = (app.new_thread.field + FIELDS - 1) % FIELDS,
+        KeyCode::Up => app.new_thread.field = (app.new_thread.field + FIELDS - 1) % FIELDS,
+        KeyCode::Down => app.new_thread.field = (app.new_thread.field + 1) % FIELDS,
         KeyCode::Left | KeyCode::Right => {
             let delta: isize = if key.code == KeyCode::Right { 1 } else { -1 };
             match app.new_thread.field {
                 0 => {
                     let count = app.projects.len().max(1) as isize;
-                    app.new_thread.project =
+                    let next =
                         ((app.new_thread.project as isize + delta).rem_euclid(count)) as usize;
-                    app.normalize_new_thread_worktree();
+                    if next != app.new_thread.project {
+                        app.new_thread.project = next;
+                        app.normalize_new_thread_worktree();
+                        app.reset_new_thread_catalog();
+                        app.new_thread.model = 0;
+                        app.new_thread.variant = 0;
+                        app.request_new_thread_models(client);
+                    }
                 }
                 1 => {
                     let count = app.providers.len().max(1) as isize;
-                    app.new_thread.provider =
+                    let next =
                         ((app.new_thread.provider as isize + delta).rem_euclid(count)) as usize;
-                    app.new_thread.model = 0;
+                    if next != app.new_thread.provider {
+                        app.new_thread.provider = next;
+                        app.reset_new_thread_catalog();
+                        app.new_thread.model = 0;
+                        app.new_thread.variant = 0;
+                        app.request_new_thread_models(client);
+                    }
                 }
                 2 => {
                     let count = app.models_for_provider().len().max(1) as isize;
-                    app.new_thread.model =
-                        ((app.new_thread.model as isize + delta).rem_euclid(count)) as usize;
+                    let next = ((app.new_thread.model as isize + delta).rem_euclid(count)) as usize;
+                    if next != app.new_thread.model {
+                        app.new_thread.model = next;
+                        app.new_thread.variant = 0;
+                    }
                 }
                 3 => {
+                    let count = app.variant_choices().len().max(1) as isize;
+                    app.new_thread.variant =
+                        ((app.new_thread.variant as isize + delta).rem_euclid(count)) as usize;
+                }
+                4 => {
                     app.new_thread.runtime_mode =
                         cycle_runtime_mode(app.new_thread.runtime_mode, delta);
                 }
@@ -886,11 +1027,13 @@ async fn handle_new_thread_key(app: &mut App, key: KeyEvent, client: &Client) {
                 .get(app.new_thread.model)
                 .map(|model| model.id.clone())
                 .unwrap_or_else(|| provider.id.clone());
+            let model_variant = app.selected_model_variant();
             let params = ThreadCreateParams {
                 project_id: project.id,
                 title: Some(format!("Thread {}", app.threads.len() + 1)),
                 provider_id: provider.id,
                 model_id,
+                model_variant,
                 runtime_mode: app.new_thread.runtime_mode,
                 use_worktree: app.new_thread.worktree && project.is_git,
             };
@@ -1356,10 +1499,30 @@ fn draw_overlay(frame: &mut Frame, app: &App) {
                 .map(|provider| provider.id.clone())
                 .unwrap_or_else(|| "—".to_owned());
             let models = app.models_for_provider();
+            let loading_suffix = if app.catalog_loading {
+                " (chargement…)"
+            } else {
+                ""
+            };
             let model = models
                 .get(app.new_thread.model)
-                .map(|model| model.id.clone())
+                .map(|model| {
+                    if model.name.trim().is_empty() {
+                        model.id.clone()
+                    } else {
+                        model.name.clone()
+                    }
+                })
                 .unwrap_or_else(|| "defaut".to_owned());
+            let variant_choices = app.variant_choices();
+            let variant_label = if variant_choices.len() <= 1 {
+                "— (aucun variant pour ce modèle)".to_owned()
+            } else {
+                variant_choices
+                    .get(app.new_thread.variant.min(variant_choices.len() - 1))
+                    .map(|(_, label)| label.clone())
+                    .unwrap_or_else(|| "défaut".to_owned())
+            };
             let marker = |field: usize| {
                 if app.new_thread.field == field {
                     ">"
@@ -1377,16 +1540,19 @@ fn draw_overlay(frame: &mut Frame, app: &App) {
             (
                 " Nouveau thread ",
                 format!(
-                    "{} Projet   : {}\n{} Provider : {}\n{} Modèle   : {}\n{} Mode     : {}\n{} Worktree : {}\n\nTab/↑↓ champ · ←→ valeur · w worktree · Ctrl+P projet · Entrée créer · Échap annuler",
+                    "{} Projet   : {}\n{} Provider : {}\n{} Modèle   : {}{}\n{} Variant  : {}\n{} Mode     : {}\n{} Worktree : {}\n\nTab/↑↓ champ · ←→ valeur · w worktree · Ctrl+P projet · Entrée créer · Échap annuler",
                     marker(0),
                     project_label,
                     marker(1),
                     provider,
                     marker(2),
                     model,
+                    loading_suffix,
                     marker(3),
-                    runtime_mode_label(app.new_thread.runtime_mode),
+                    variant_label,
                     marker(4),
+                    runtime_mode_label(app.new_thread.runtime_mode),
+                    marker(5),
                     worktree_label
                 ),
             )
@@ -1507,6 +1673,8 @@ mod tests {
         terminal.draw(|frame| draw(frame, &app)).unwrap();
         let text = rendered_text(&terminal);
         assert!(text.contains("Nouveau thread"));
+        assert!(text.contains("Modèle"));
+        assert!(text.contains("Variant"));
         assert!(text.contains("Mode"));
         assert!(text.contains("fullAccess"));
         assert!(text.contains("répertoire local"));
@@ -1527,5 +1695,62 @@ mod tests {
         // Très petite taille : pas de panic.
         let mut tiny = Terminal::new(TestBackend::new(20, 5)).unwrap();
         tiny.draw(|frame| draw(frame, &app)).unwrap();
+    }
+
+    #[test]
+    fn new_thread_catalog_variants_follow_selected_model() {
+        let mut app = App::new();
+        app.providers.push(ProviderInfo {
+            id: "opencode".to_owned(),
+            name: "OpenCode".to_owned(),
+            available: true,
+            detail: None,
+            capabilities: rucher_protocol::ProviderCapabilities {
+                models: vec![ModelInfo::new("opencode-default", "OpenCode (défaut)")],
+                resume: true,
+                permission_modes: vec![RuntimeMode::Auto],
+                steering: false,
+                conversation_rollback: false,
+            },
+        });
+        app.projects.push(Project {
+            id: rucher_protocol::ProjectId::new(),
+            name: "local".to_owned(),
+            path: "D:\\local".to_owned(),
+            created_at: 0,
+            is_git: false,
+        });
+        app.catalog_request_id = 1;
+        app.apply_catalog(CatalogFetch {
+            request_id: 1,
+            result: Ok(vec![
+                ModelInfo::new("opencode-default", "OpenCode (défaut)"),
+                ModelInfo::new("prov/model", "Prov / Model").with_variants(vec![
+                    ModelVariant::new("low", "Low"),
+                    ModelVariant::new("high", "High"),
+                ]),
+            ]),
+        });
+        assert_eq!(app.models_for_provider().len(), 2);
+        assert_eq!(app.new_thread.model, 0);
+        assert_eq!(app.variant_choices().len(), 1);
+        assert_eq!(app.selected_model_variant(), None);
+
+        app.new_thread.model = 1;
+        assert_eq!(app.variant_choices().len(), 3);
+        app.new_thread.variant = 1;
+        assert_eq!(app.selected_model_variant(), Some("low".to_owned()));
+        app.new_thread.variant = 2;
+        assert_eq!(app.selected_model_variant(), Some("high".to_owned()));
+        app.new_thread.variant = 0;
+        assert_eq!(app.selected_model_variant(), None);
+
+        app.new_thread.variant = 2;
+        app.overlay = Overlay::NewThread;
+        let mut terminal = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let text = rendered_text(&terminal);
+        assert!(text.contains("Prov / Model"), "{text}");
+        assert!(text.contains("High"), "{text}");
     }
 }

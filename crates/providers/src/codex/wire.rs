@@ -3,13 +3,14 @@
 //! Le schéma upstream évolue : tout est confiné ici, les notifications inconnues
 //! sont ignorées et les formats courants (`thread.id`/`threadId`) tolérés.
 
-use rucher_protocol::{PermissionDecision, RuntimeMode, Usage};
+use rucher_protocol::{ModelInfo, ModelVariant, PermissionDecision, RuntimeMode, Usage};
 use serde_json::{Value, json};
 
 use crate::traits::ProviderEvent;
 
 pub const INITIALIZE: &str = "initialize";
 pub const INITIALIZED: &str = "initialized";
+pub const MODEL_LIST: &str = "model/list";
 pub const THREAD_START: &str = "thread/start";
 pub const THREAD_RESUME: &str = "thread/resume";
 pub const TURN_START: &str = "turn/start";
@@ -42,7 +43,114 @@ pub fn sandbox_policy(mode: RuntimeMode) -> (&'static str, &'static str) {
     }
 }
 
-pub fn thread_start_params(cwd: &str, model: &str, mode: RuntimeMode) -> Value {
+pub fn model_list_params(cursor: Option<&str>) -> Value {
+    match cursor {
+        Some(cursor) => json!({ "cursor": cursor }),
+        None => json!({}),
+    }
+}
+
+/// Extrait une page de `model/list` : modèles non masqués + curseur suivant.
+pub fn parse_models_response(result: &Value) -> (Vec<ModelInfo>, Option<String>) {
+    let mut models = Vec::new();
+    let Some(entries) = result.get("data").and_then(Value::as_array) else {
+        return (models, None);
+    };
+    for entry in entries {
+        if entry.get("hidden").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(id) = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| entry.get("model").and_then(Value::as_str))
+            .filter(|id| !id.trim().is_empty())
+        else {
+            continue;
+        };
+        if models.iter().any(|existing: &ModelInfo| existing.id == id) {
+            continue;
+        }
+        let name = entry
+            .get("displayName")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(id);
+        let description = entry
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut variants: Vec<ModelVariant> = Vec::new();
+        if let Some(efforts) = entry
+            .get("supportedReasoningEfforts")
+            .and_then(Value::as_array)
+        {
+            for effort in efforts {
+                let Some(effort_id) = effort
+                    .get("reasoningEffort")
+                    .and_then(Value::as_str)
+                    .filter(|effort| {
+                        !effort.trim().is_empty() && !effort.eq_ignore_ascii_case("default")
+                    })
+                else {
+                    continue;
+                };
+                if variants.iter().any(|existing| existing.id == effort_id) {
+                    continue;
+                }
+                variants.push(ModelVariant::new(
+                    effort_id,
+                    reasoning_effort_label(effort_id),
+                ));
+            }
+        }
+        models.push(ModelInfo {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            description,
+            variants,
+        });
+    }
+    let next_cursor = result
+        .get("nextCursor")
+        .and_then(Value::as_str)
+        .filter(|cursor| !cursor.trim().is_empty())
+        .map(str::to_owned);
+    (models, next_cursor)
+}
+
+fn reasoning_effort_label(id: &str) -> String {
+    match id.to_ascii_lowercase().as_str() {
+        "none" => "None".to_owned(),
+        "minimal" => "Minimal".to_owned(),
+        "low" => "Low".to_owned(),
+        "medium" => "Medium".to_owned(),
+        "high" => "High".to_owned(),
+        "xhigh" => "XHigh".to_owned(),
+        "max" => "Max".to_owned(),
+        "ultra" => "Ultra".to_owned(),
+        "persistent" => "Persistent".to_owned(),
+        _ => id
+            .split(['_', '-'])
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let mut chars = part.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+pub fn thread_start_params(
+    cwd: &str,
+    model: &str,
+    model_variant: Option<&str>,
+    mode: RuntimeMode,
+) -> Value {
     let (approval_policy, sandbox) = sandbox_policy(mode);
     let mut params = json!({
         "cwd": cwd,
@@ -52,11 +160,22 @@ pub fn thread_start_params(cwd: &str, model: &str, mode: RuntimeMode) -> Value {
     if !model.is_empty() && model != "codex-default" {
         params["model"] = json!(model);
     }
+    if let Some(variant) = model_variant
+        .filter(|variant| !variant.trim().is_empty() && !variant.eq_ignore_ascii_case("default"))
+    {
+        params["reasoningEffort"] = json!(variant);
+    }
     params
 }
 
-pub fn thread_resume_params(thread_id: &str, cwd: &str, model: &str, mode: RuntimeMode) -> Value {
-    let mut params = thread_start_params(cwd, model, mode);
+pub fn thread_resume_params(
+    thread_id: &str,
+    cwd: &str,
+    model: &str,
+    model_variant: Option<&str>,
+    mode: RuntimeMode,
+) -> Value {
+    let mut params = thread_start_params(cwd, model, model_variant, mode);
     params["threadId"] = json!(thread_id);
     params
 }
@@ -362,6 +481,70 @@ mod tests {
             }]
         );
         assert!(map_notification("future/event", &json!({})).is_empty());
+    }
+
+    #[test]
+    fn parses_model_list_and_reasoning_efforts() {
+        let result = json!({
+            "data": [
+                {
+                    "id": "gpt-6-luna",
+                    "displayName": "GPT-6-Luna",
+                    "description": "Fast model",
+                    "hidden": false,
+                    "supportedReasoningEfforts": [
+                        {"reasoningEffort": "low", "description": "Fast"},
+                        {"reasoningEffort": "medium", "description": "Balanced"},
+                        {"reasoningEffort": "xhigh", "description": "Extra"}
+                    ],
+                    "nextCursor": null
+                },
+                {"id": "masque", "hidden": true}
+            ],
+            "nextCursor": "suite"
+        });
+        let (models, cursor) = parse_models_response(&result);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "gpt-6-luna");
+        assert_eq!(models[0].name, "GPT-6-Luna");
+        assert_eq!(
+            models[0]
+                .variants
+                .iter()
+                .map(|variant| (variant.id.as_str(), variant.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("low", "Low"), ("medium", "Medium"), ("xhigh", "XHigh")]
+        );
+        assert_eq!(cursor.as_deref(), Some("suite"));
+    }
+
+    #[test]
+    fn thread_start_includes_model_and_reasoning_effort() {
+        let selected =
+            thread_start_params("/tmp/projet", "gpt-6-luna", Some("high"), RuntimeMode::Auto);
+        assert_eq!(selected["model"], "gpt-6-luna");
+        assert_eq!(selected["reasoningEffort"], "high");
+        let selected_default_variant = thread_start_params(
+            "/tmp/projet",
+            "gpt-6-luna",
+            Some("default"),
+            RuntimeMode::Auto,
+        );
+        assert_eq!(selected_default_variant["model"], "gpt-6-luna");
+        assert!(selected_default_variant.get("reasoningEffort").is_none());
+        let sentinel = thread_start_params("/tmp/projet", "codex-default", None, RuntimeMode::Auto);
+        assert!(sentinel.get("model").is_none());
+        assert!(sentinel.get("reasoningEffort").is_none());
+        let resumed = thread_resume_params(
+            "thread-1",
+            "/tmp/projet",
+            "gpt-6-luna",
+            Some("low"),
+            RuntimeMode::Auto,
+        );
+        assert_eq!(resumed["threadId"], "thread-1");
+        assert_eq!(resumed["model"], "gpt-6-luna");
+        assert_eq!(resumed["reasoningEffort"], "low");
     }
 
     #[test]

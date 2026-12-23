@@ -105,6 +105,15 @@ fn create_thread(
             "modelId must not be empty".to_owned(),
         ));
     }
+    if config
+        .model_variant
+        .as_deref()
+        .is_some_and(|variant| variant.trim().is_empty())
+    {
+        return Err(DomainError::InvalidConfig(
+            "modelVariant must not be empty".to_owned(),
+        ));
+    }
     Ok(vec![Event::ThreadCreated {
         thread_id: ctx.thread_id,
         config,

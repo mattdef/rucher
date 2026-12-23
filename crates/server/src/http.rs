@@ -14,11 +14,12 @@ use rucher_core::DomainError;
 use rucher_protocol::{
     ActivityListParams, ActivityListResult, ErrorCode, InitializeParams, InitializeResult, Method,
     NotificationMethod, PROTOCOL_VERSION, PermissionRespondParams, PermissionRespondResult,
-    Project, ProjectAddParams, ProjectId, ProjectListResult, ProviderListResult, Request, Response,
-    RpcError, ServerStopping, ThreadCommitParams, ThreadCommitResult, ThreadCreateParams,
-    ThreadDetail, ThreadDiffParams, ThreadGetParams, ThreadId, ThreadListParams, ThreadListResult,
-    ThreadPrParams, ThreadPushParams, ThreadRollbackParams, ThreadSendParams, ThreadSendResult,
-    ThreadStopParams, ThreadSummary,
+    Project, ProjectAddParams, ProjectId, ProjectListResult, ProviderListResult,
+    ProviderModelsParams, ProviderModelsResult, Request, Response, RpcError, ServerStopping,
+    ThreadCommitParams, ThreadCommitResult, ThreadCreateParams, ThreadDetail, ThreadDiffParams,
+    ThreadGetParams, ThreadId, ThreadListParams, ThreadListResult, ThreadPrParams,
+    ThreadPushParams, ThreadRollbackParams, ThreadSendParams, ThreadSendResult, ThreadStopParams,
+    ThreadSummary,
 };
 use rucher_store::StoreError;
 use rucher_vcs::VcsError;
@@ -419,6 +420,44 @@ async fn dispatch(
                 providers: state.registry.list(),
             })
         }
+        Method::ProviderModels => {
+            check_scopes(scopes, Scopes::READ)?;
+            let params: ProviderModelsParams = parse_params(request)?;
+            let projections = state.store.load_projections().await.map_err(store_error)?;
+            let project = projections
+                .projects
+                .into_iter()
+                .find(|project| project.id == params.project_id)
+                .ok_or_else(|| {
+                    protocol_error(
+                        ErrorCode::NotFound,
+                        format!("projet {} introuvable", params.project_id),
+                    )
+                })?;
+            let provider = state.registry.get(&params.provider_id).ok_or_else(|| {
+                protocol_error(
+                    ErrorCode::NotFound,
+                    format!("provider inconnu: {}", params.provider_id),
+                )
+            })?;
+            let info = provider.info();
+            if !info.available {
+                return Err(protocol_error(
+                    ErrorCode::ProviderUnavailable,
+                    format!("provider indisponible: {}", params.provider_id),
+                ));
+            }
+            let models = provider
+                .list_models(Path::new(&project.path))
+                .await
+                .map_err(|err| match err {
+                    rucher_providers::ProviderError::Unavailable(_) => {
+                        protocol_error(ErrorCode::ProviderUnavailable, err.to_string())
+                    }
+                    other => protocol_error(ErrorCode::ProviderError, other.to_string()),
+                })?;
+            to_value(&ProviderModelsResult { models })
+        }
         Method::ProjectList => {
             check_scopes(scopes, Scopes::READ)?;
             let projections = state.store.load_projections().await.map_err(store_error)?;
@@ -498,7 +537,51 @@ async fn dispatch(
                     format!("provider indisponible: {}", params.provider_id),
                 ));
             }
-            if !info.capabilities.models.is_empty()
+            let model_variant = match params.model_variant.clone() {
+                Some(variant) if variant.trim().is_empty() => {
+                    return Err(protocol_error(
+                        ErrorCode::InvalidParams,
+                        "variant de modèle vide",
+                    ));
+                }
+                Some(variant) if variant.trim().eq_ignore_ascii_case("default") => None,
+                Some(variant) => Some(variant.trim().to_owned()),
+                None => None,
+            };
+            let catalog = match provider.list_models(Path::new(&project.path)).await {
+                Ok(models) if !models.is_empty() => Some(models),
+                Ok(_) => None,
+                Err(err) => {
+                    tracing::warn!(
+                        provider = %params.provider_id,
+                        error = %err,
+                        "catalogue modèles indisponible pour thread.create"
+                    );
+                    None
+                }
+            };
+            if let Some(models) = catalog {
+                let model = models
+                    .iter()
+                    .find(|model| model.id == params.model_id)
+                    .ok_or_else(|| {
+                        protocol_error(
+                            ErrorCode::InvalidParams,
+                            format!("modèle inconnu: {}", params.model_id),
+                        )
+                    })?;
+                if let Some(variant) = model_variant.as_deref()
+                    && !model
+                        .variants
+                        .iter()
+                        .any(|candidate| candidate.id == variant)
+                {
+                    return Err(protocol_error(
+                        ErrorCode::InvalidParams,
+                        format!("variant inconnu pour {}: {variant}", params.model_id),
+                    ));
+                }
+            } else if !info.capabilities.models.is_empty()
                 && !info
                     .capabilities
                     .models
@@ -536,6 +619,7 @@ async fn dispatch(
                     .unwrap_or_else(|| "Nouveau thread".to_owned()),
                 provider_id: params.provider_id,
                 model_id: params.model_id,
+                model_variant,
                 runtime_mode: params.runtime_mode,
                 worktree,
                 conversation_rollback: info.capabilities.conversation_rollback,

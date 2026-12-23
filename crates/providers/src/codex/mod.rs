@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use rucher_protocol::{
     ModelInfo, PermissionDecision, ProviderCapabilities, ProviderInfo, RuntimeMode,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -25,11 +25,19 @@ use crate::supervise::SupervisedChild;
 use crate::traits::{Provider, ProviderEvent, ProviderFuture, ProviderSession, StartSessionParams};
 
 const AUTO_REFRESH_TTL: Duration = Duration::from_secs(5);
+const CATALOG_TTL: Duration = Duration::from_secs(60);
+const CATALOG_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct CodexCache {
     resolved: Option<ResolvedCommand>,
     detail: String,
     last_attempt: Instant,
+}
+
+#[derive(Default)]
+struct CatalogCache {
+    fetched_at: Option<Instant>,
+    models: Vec<ModelInfo>,
 }
 
 fn codex_info(available: bool, detail: Option<String>) -> ProviderInfo {
@@ -80,6 +88,7 @@ pub struct CodexProvider {
     configured: Option<String>,
     args: Vec<String>,
     cache: Arc<Mutex<CodexCache>>,
+    catalog: Arc<tokio::sync::Mutex<CatalogCache>>,
 }
 
 impl CodexProvider {
@@ -110,6 +119,7 @@ impl CodexProvider {
             configured,
             args,
             cache,
+            catalog: Arc::new(tokio::sync::Mutex::new(CatalogCache::default())),
         }
     }
 
@@ -204,6 +214,55 @@ impl Provider for CodexProvider {
             Ok(Box::new(session) as Box<dyn ProviderSession>)
         })
     }
+
+    fn list_models(&self, cwd: &Path) -> ProviderFuture<'_, Result<Vec<ModelInfo>, ProviderError>> {
+        let configured = self.configured.clone();
+        let args = self.args.clone();
+        let sentinel = self.info().capabilities.models;
+        let cache = Arc::clone(&self.cache);
+        let catalog = Arc::clone(&self.catalog);
+        let cwd = cwd.to_path_buf();
+        Box::pin(async move {
+            let mut guard = catalog.lock().await;
+            if guard
+                .fetched_at
+                .is_some_and(|at| at.elapsed() < CATALOG_TTL)
+                && !guard.models.is_empty()
+            {
+                return Ok(guard.models.clone());
+            }
+            let resolved = update_cache(&cache, resolve_codex_command(configured.as_deref()))
+                .map_err(ProviderError::Unavailable)?;
+            let probed = match tokio::time::timeout(
+                CATALOG_PROBE_TIMEOUT,
+                probe_catalog(&resolved.program, &args, &cwd),
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) => {
+                    return Err(ProviderError::Protocol(format!(
+                        "catalogue Codex timeout après {}s",
+                        CATALOG_PROBE_TIMEOUT.as_secs()
+                    )));
+                }
+            };
+            if probed.is_empty() {
+                return Err(ProviderError::Protocol(
+                    "aucun modèle exposé par le provider codex".to_owned(),
+                ));
+            }
+            let mut models = sentinel;
+            for model in probed {
+                if !models.iter().any(|existing| existing.id == model.id) {
+                    models.push(model);
+                }
+            }
+            guard.fetched_at = Some(Instant::now());
+            guard.models = models.clone();
+            Ok(models)
+        })
+    }
 }
 struct CodexState {
     thread_id: String,
@@ -247,6 +306,7 @@ impl CodexSession {
                         &resume_id,
                         &cwd,
                         &params.model_id,
+                        params.model_variant.as_deref(),
                         params.runtime_mode,
                     ),
                 )
@@ -257,7 +317,12 @@ impl CodexSession {
             let result = client
                 .request(
                     wire::THREAD_START,
-                    wire::thread_start_params(&cwd, &params.model_id, params.runtime_mode),
+                    wire::thread_start_params(
+                        &cwd,
+                        &params.model_id,
+                        params.model_variant.as_deref(),
+                        params.runtime_mode,
+                    ),
                 )
                 .await
                 .map_err(|err| rpc_error("thread/start", err))?;
@@ -407,6 +472,50 @@ impl ProviderSession for CodexSession {
             Ok(())
         })
     }
+}
+
+async fn probe_catalog(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+) -> Result<Vec<ModelInfo>, ProviderError> {
+    let (supervisor, pipes) = SupervisedChild::spawn(program, args, Some(cwd)).await?;
+    let RpcConnection {
+        client,
+        incoming: _incoming,
+    } = spawn_jsonrpc(pipes.stdout, pipes.stdin);
+    let result = probe_catalog_session(&client).await;
+    drop(client);
+    let _ = supervisor.shutdown(Duration::from_millis(300)).await;
+    result
+}
+
+/// Initialise Codex app-server et parcourt `model/list` (pagination incluse).
+async fn probe_catalog_session(client: &RpcClient) -> Result<Vec<ModelInfo>, ProviderError> {
+    client
+        .request(wire::INITIALIZE, wire::initialize_params())
+        .await
+        .map_err(|err| rpc_error("initialize", err))?;
+    let _ = client.notify(wire::INITIALIZED, json!({}));
+    let mut models: Vec<ModelInfo> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..20 {
+        let response = client
+            .request(wire::MODEL_LIST, wire::model_list_params(cursor.as_deref()))
+            .await
+            .map_err(|err| rpc_error("model/list", err))?;
+        let (page, next_cursor) = wire::parse_models_response(&response);
+        for model in page {
+            if !models.iter().any(|existing| existing.id == model.id) {
+                models.push(model);
+            }
+        }
+        cursor = next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(models)
 }
 
 fn rpc_error(what: &str, err: JsonRpcError) -> ProviderError {

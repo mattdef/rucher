@@ -3,16 +3,16 @@ use std::fmt::Debug;
 use rucher_protocol::{
     ActivityEntry, ActivityKind, ActivityListParams, ActivityListResult, Checkpoint, CheckpointId,
     DeltaKind, DiffSummary, ErrorCode, FileDiff, FileStatus, InitializeParams, InitializeResult,
-    Message, MessageId, MessageRole, Method, ModelInfo, Notification, NotificationMethod,
-    PermissionDecision, PermissionId, PermissionRequest, PermissionResolved,
+    Message, MessageId, MessageRole, Method, ModelInfo, ModelVariant, Notification,
+    NotificationMethod, PermissionDecision, PermissionId, PermissionRequest, PermissionResolved,
     PermissionRespondParams, PermissionRespondResult, Project, ProjectAddParams, ProjectId,
-    ProjectListResult, ProviderCapabilities, ProviderInfo, ProviderListResult, Request, RequestId,
-    Response, Run, RunCompleted, RunDelta, RunId, RunStarted, RunStatus, RuntimeMode,
-    ServerStopping, ThreadCommitParams, ThreadCommitResult, ThreadCreateParams, ThreadDetail,
-    ThreadDiffParams, ThreadGetParams, ThreadId, ThreadListParams, ThreadListResult,
-    ThreadPrParams, ThreadPrResult, ThreadPushParams, ThreadPushResult, ThreadRollbackParams,
-    ThreadSendParams, ThreadSendResult, ThreadStatus, ThreadStopParams, ThreadSummary, Usage,
-    WorktreeInfo,
+    ProjectListResult, ProviderCapabilities, ProviderInfo, ProviderListResult,
+    ProviderModelsParams, ProviderModelsResult, Request, RequestId, Response, Run, RunCompleted,
+    RunDelta, RunId, RunStarted, RunStatus, RuntimeMode, ServerStopping, ThreadCommitParams,
+    ThreadCommitResult, ThreadCreateParams, ThreadDetail, ThreadDiffParams, ThreadGetParams,
+    ThreadId, ThreadListParams, ThreadListResult, ThreadPrParams, ThreadPrResult, ThreadPushParams,
+    ThreadPushResult, ThreadRollbackParams, ThreadSendParams, ThreadSendResult, ThreadStatus,
+    ThreadStopParams, ThreadSummary, Usage, WorktreeInfo,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -130,6 +130,7 @@ fn thread_summary() -> ThreadSummary {
         title: "Test du parseur".to_owned(),
         provider_id: "fake".to_owned(),
         model_id: "fake-fast".to_owned(),
+        model_variant: None,
         runtime_mode: RuntimeMode::Auto,
         status: ThreadStatus::Running,
         worktree: Some(WorktreeInfo {
@@ -255,6 +256,7 @@ fn all_protocol_types_round_trip() {
         title: Some("Test du parseur".to_owned()),
         provider_id: "fake".to_owned(),
         model_id: "fake-fast".to_owned(),
+        model_variant: None,
         runtime_mode: RuntimeMode::Auto,
         use_worktree: true,
     });
@@ -566,6 +568,26 @@ fn snapshot_run_completed_notification() {
     )
     .unwrap();
     insta::assert_json_snapshot!("run_completed_notification", notification);
+}
+
+#[test]
+fn models_and_variants_round_trip() {
+    let model = ModelInfo::new("provider/model-a", "Provider / Model A").with_variants(vec![
+        ModelVariant::new("low", "Low"),
+        ModelVariant::new("high", "High"),
+    ]);
+    assert_round_trip(&model);
+    assert_round_trip(&ProviderModelsParams {
+        provider_id: "opencode".to_owned(),
+        project_id: project_id(),
+    });
+    assert_round_trip(&ProviderModelsResult {
+        models: vec![model],
+    });
+    assert_eq!(
+        Method::from_name("provider.models").as_str(),
+        "provider.models"
+    );
 }
 
 #[test]

@@ -8,5 +8,5 @@
 - Git : worktrees par thread, diff/commit/push/PR, checkpoints sur refs cachées `refs/rucher/checkpoints/...`, rollback des fichiers suivis.
 - Serveur HTTP/WebSocket axum : santé, pairing à usage unique, jetons hachés, scopes, RPC complet.
 - Client Rust asynchrone (notifications continues, reconnexion) et CLI `rucher serve|pair|attach|doctor`.
-- TUI ratatui : threads, streaming texte/réflexion, composer multi-ligne, permissions, diff, activité, commit/push/PR, aide, nouveau thread.
+- TUI ratatui : threads, streaming texte/réflexion, composer multi-ligne, permissions, diff, activité, commit/push/PR, aide, nouveau thread (modèle et variant dynamiques pour OpenCode, Mistral Vibe et Codex via `provider.models`).
 - Licence MIT.

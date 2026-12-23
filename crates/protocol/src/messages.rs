@@ -4,7 +4,7 @@ use crate::PROTOCOL_VERSION;
 use crate::error::{ErrorCode, RpcError};
 use crate::ids::{CheckpointId, MessageId, PermissionId, ProjectId, RunId, ThreadId};
 use crate::types::{
-    ActivityEntry, DiffSummary, Message, PermissionDecision, PermissionRequest, Project,
+    ActivityEntry, DiffSummary, Message, ModelInfo, PermissionDecision, PermissionRequest, Project,
     ProviderInfo, Run, RuntimeMode, ThreadSummary,
 };
 
@@ -70,12 +70,25 @@ impl InitializeResult {
     }
 }
 
-// --- provider.list --------------------------------------------------------
+// --- provider.list / provider.models -------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderListResult {
     pub providers: Vec<ProviderInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModelsParams {
+    pub provider_id: String,
+    pub project_id: ProjectId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModelsResult {
+    pub models: Vec<ModelInfo>,
 }
 
 // --- project.add / project.list -------------------------------------------
@@ -102,6 +115,8 @@ pub struct ThreadCreateParams {
     pub title: Option<String>,
     pub provider_id: String,
     pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_variant: Option<String>,
     #[serde(default)]
     pub runtime_mode: RuntimeMode,
     #[serde(default)]

@@ -16,6 +16,7 @@ fn params(resume_id: Option<&str>) -> StartSessionParams {
         run_id: RunId::new(),
         cwd: PathBuf::from("/tmp/projet-test"),
         model_id: "codex-default".to_owned(),
+        model_variant: None,
         runtime_mode: RuntimeMode::Auto,
         resume_id: resume_id.map(str::to_owned),
     }
@@ -322,6 +323,167 @@ async fn fixture_turn_failed_maps_error_message() {
     );
     session.shutdown().await.unwrap();
     agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_applies_model_and_reasoning_effort() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_request(&mut agent_lines).await;
+        assert_eq!(init["method"], "initialize");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{"userAgent":"codex-test"}}),
+        )
+        .await;
+        let start = read_request(&mut agent_lines).await;
+        assert_eq!(start["method"], "thread/start");
+        assert_eq!(start["params"]["model"], "gpt-6-luna");
+        assert_eq!(start["params"]["reasoningEffort"], "high");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":start["id"],"result":{"thread":{"id":"thread-2"}}}),
+        )
+        .await;
+    });
+    let mut session_params = params(None);
+    session_params.model_id = "gpt-6-luna".to_owned();
+    session_params.model_variant = Some("high".to_owned());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = CodexSession::connect(connection(client_stream), None, tx, &session_params)
+        .await
+        .unwrap();
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_probe_catalog_lists_models_and_efforts() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_request(&mut agent_lines).await;
+        assert_eq!(init["method"], "initialize");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{"userAgent":"codex-test"}}),
+        )
+        .await;
+        let first = read_request(&mut agent_lines).await;
+        assert_eq!(first["method"], "model/list");
+        assert!(first["params"].get("cursor").is_none());
+        write_json(
+            &mut agent_out,
+            &json!({
+                "jsonrpc":"2.0","id":first["id"],"result":{
+                    "data":[
+                        {
+                            "id":"gpt-6-luna",
+                            "displayName":"GPT-6-Luna",
+                            "description":"Fast model",
+                            "hidden":false,
+                            "supportedReasoningEfforts":[
+                                {"reasoningEffort":"low","description":"Fast"},
+                                {"reasoningEffort":"high","description":"Deep"},
+                                {"reasoningEffort":"xhigh","description":"Extra"}
+                            ]
+                        },
+                        {
+                            "id":"modele-cache",
+                            "hidden":true,
+                            "supportedReasoningEfforts":[]
+                        }
+                    ],
+                    "nextCursor":"page-2"
+                }}
+            ),
+        )
+        .await;
+        let second = read_request(&mut agent_lines).await;
+        assert_eq!(second["method"], "model/list");
+        assert_eq!(second["params"]["cursor"], "page-2");
+        write_json(
+            &mut agent_out,
+            &json!({
+                "jsonrpc":"2.0","id":second["id"],"result":{
+                    "data":[{
+                        "id":"gpt-5.6-luna",
+                        "displayName":"GPT-5.6-Luna",
+                        "hidden":false,
+                        "supportedReasoningEfforts":[
+                            {"reasoningEffort":"medium","description":"Balanced"}
+                        ]
+                    }],
+                    "nextCursor":null
+                }}
+            ),
+        )
+        .await;
+    });
+    let RpcConnection {
+        client,
+        incoming: _incoming,
+    } = connection(client_stream);
+    let models = probe_catalog_session(&client).await.unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].id, "gpt-6-luna");
+    assert_eq!(models[0].name, "GPT-6-Luna");
+    assert_eq!(
+        models[0]
+            .variants
+            .iter()
+            .map(|variant| (variant.id.as_str(), variant.name.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("low", "Low"), ("high", "High"), ("xhigh", "XHigh")]
+    );
+    assert_eq!(models[1].id, "gpt-5.6-luna");
+    assert_eq!(models[1].variants[0].id, "medium");
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "sonde réelle Codex app-server (catalogue modèles/efforts)"]
+async fn probe_codex_catalog() {
+    let provider = match std::env::var("RUCHER_TEST_CODEX_COMMAND") {
+        Ok(command) if !command.trim().is_empty() && !command.eq_ignore_ascii_case("auto") => {
+            CodexProvider::new(command, vec!["app-server".to_owned()])
+        }
+        _ => CodexProvider::auto(),
+    };
+    assert!(provider.info().available, "{:?}", provider.info().detail);
+    let dir = tempfile::TempDir::new().unwrap();
+    let models = timeout(Duration::from_secs(45), provider.list_models(dir.path()))
+        .await
+        .expect("timeout catalogue Codex")
+        .expect("catalogue Codex");
+    assert_eq!(models[0].id, "codex-default");
+    assert!(models.len() > 1, "modèles: {models:?}");
+    for model in &models {
+        eprintln!(
+            "model={} name={} variants={:?}",
+            model.id,
+            model.name,
+            model
+                .variants
+                .iter()
+                .map(|variant| variant.id.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+    let selected = models
+        .iter()
+        .find(|model| model.id != "codex-default" && !model.variants.is_empty())
+        .expect("modèle Codex avec efforts");
+    let mut session_params = params(None);
+    session_params.cwd = dir.path().to_path_buf();
+    session_params.model_id = selected.id.clone();
+    session_params.model_variant = Some(selected.variants[0].id.clone());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = provider
+        .start_session(session_params, tx)
+        .await
+        .expect("session Codex avec modèle + reasoningEffort");
+    assert!(session.resume_id().is_some());
+    session.shutdown().await.unwrap();
 }
 
 #[tokio::test]
