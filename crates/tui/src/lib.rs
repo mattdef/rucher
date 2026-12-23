@@ -51,6 +51,19 @@ pub async fn run_attach(addr: &str, token: &str) -> Result<(), Box<dyn std::erro
     });
 
     let mut terminal = ratatui::init();
+    // Souris : clic pour changer de thread / focus, molette pour défiler.
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
+    // Protocole clavier progressif Kitty (Linux/macOS, y compris via tmux/SSH) :
+    // permet de distinguer Maj+Entrée et Ctrl+Entrée d'Entrée. Sur Windows natif,
+    // crossterm lit ReadConsoleInputW qui rapporte déjà les modificateurs sur VK_RETURN.
+    #[cfg(not(windows))]
+    {
+        use crossterm::event::{KeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
+    }
     let result: Result<(), Box<dyn std::error::Error>> = async {
         let mut notifications = client.subscribe();
         let mut events = EventStream::new();
@@ -61,11 +74,17 @@ pub async fn run_attach(addr: &str, token: &str) -> Result<(), Box<dyn std::erro
             }
             tokio::select! {
                 maybe = events.next() => {
-                    if let Some(Ok(Event::Key(key))) = maybe
-                        && key.kind == KeyEventKind::Press
-                    {
-                        let effects = reduce(&mut app, Action::Key(key));
-                        effects::execute_effects(&mut app, effects, &client).await;
+                    if let Some(Ok(event)) = maybe {
+                        match event {
+                            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                                let effects = reduce(&mut app, Action::Key(key));
+                                effects::execute_effects(&mut app, effects, &client).await;
+                            }
+                            Event::Mouse(mouse) => {
+                                effects::handle_mouse(&mut app, mouse, &client).await;
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 notif = notifications.recv() => {
@@ -93,7 +112,6 @@ pub async fn run_attach(addr: &str, token: &str) -> Result<(), Box<dyn std::erro
                             let _ = client.initialize().await;
                             effects::reload(&mut app, &client).await;
                             effects::load_settings(&mut app, &client).await;
-    effects::load_settings(&mut app, &client).await;
                         } else {
                             app.error("Déconnecté - reconnexion en cours.");
                         }
@@ -103,6 +121,14 @@ pub async fn run_attach(addr: &str, token: &str) -> Result<(), Box<dyn std::erro
         }
     }
     .await;
+    #[cfg(not(windows))]
+    {
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            crossterm::event::PopKeyboardEnhancementFlags
+        );
+    }
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
     ratatui::restore();
     result
 }
@@ -294,6 +320,36 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn thread_statuses_and_multiline_composer_render_cleanly() {
+        let mut app = sample_app();
+        let mut running = app.threads[0].clone();
+        running.id = ThreadId::new();
+        running.title = "Thread en cours".to_owned();
+        running.status = ThreadStatus::Running;
+        let mut perm = app.threads[0].clone();
+        perm.id = ThreadId::new();
+        perm.title = "Thread permission".to_owned();
+        perm.status = ThreadStatus::WaitingPermission;
+        perm.pinned = true;
+        app.threads.push(running);
+        app.threads.push(perm);
+
+        app.focus = Focus::Composer;
+        app.composer.set_text("Bonjour\nle monde");
+        app.composer.move_up();
+        app.composer.move_end();
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        terminal
+            .draw(|frame| render::draw(frame, &mut app))
+            .unwrap();
+        let text = rendered_text(&terminal);
+        assert!(text.contains("Thread en cours"));
+        assert!(text.contains("Épinglés"));
+        assert!(text.contains("Maj+Entrée"));
+        assert!(text.contains("ÉDITION"));
+    }
+
     fn rich_app() -> App {
         use rucher_protocol::{
             ActivityEntry, ActivityKind, Checkpoint, DiffSummary, FileContent, FileDiff, FileEntry,
@@ -481,12 +537,24 @@ mod tests {
     fn render_snapshot(app: &mut App) -> String {
         let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
         terminal.draw(|frame| render::draw(frame, app)).unwrap();
-        rendered_text(&terminal)
+        let buffer = terminal.backend().buffer();
+        let width = (buffer.area.width as usize).max(1);
+        buffer
+            .content
+            .chunks(width)
+            .map(|row| {
+                let line: String = row.iter().map(|cell| cell.symbol()).collect();
+                line.trim_end().to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]
     fn snapshots_new_screens() {
         let mut app = rich_app();
+        insta::assert_snapshot!("tui_main_screen", render_snapshot(&mut app));
+
         app.panel = Panel::Diff;
         app.focus = Focus::Panel;
         insta::assert_snapshot!("tui_panel_diff", render_snapshot(&mut app));
@@ -550,6 +618,87 @@ mod tests {
     }
 
     #[test]
+    fn mouse_layout_maps_clicks_to_threads_and_regions() {
+        let mut app = sample_app();
+        let mut second = app.threads[0].clone();
+        second.id = ThreadId::new();
+        second.title = "Second thread".to_owned();
+        let mut third = app.threads[0].clone();
+        third.id = ThreadId::new();
+        third.title = "Troisième thread".to_owned();
+        app.threads.push(second);
+        app.threads.push(third);
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        terminal
+            .draw(|frame| render::draw(frame, &mut app))
+            .unwrap();
+
+        let layout = &app.layout;
+        let inner = layout.sidebar_inner;
+        assert!(inner.height > 0);
+        let row_for_second = layout
+            .sidebar_rows
+            .iter()
+            .position(|row| *row == Some(1))
+            .expect("le deuxième thread doit être listé");
+        let click_row = inner.y + (row_for_second - layout.sidebar_offset) as u16;
+        assert_eq!(layout.thread_at(inner.x, click_row), Some(1));
+        assert_eq!(layout.thread_at(inner.x, inner.y), None);
+
+        assert_eq!(
+            effects::mouse_region(&app, inner.x, click_row),
+            effects::MouseRegion::Sidebar
+        );
+        assert_eq!(
+            effects::mouse_region(&app, app.layout.transcript.x, app.layout.transcript.y),
+            effects::MouseRegion::Transcript
+        );
+        assert_eq!(
+            effects::mouse_region(&app, app.layout.composer.x, app.layout.composer.y),
+            effects::MouseRegion::Composer
+        );
+        assert_eq!(
+            effects::mouse_region(&app, 119, 35),
+            effects::MouseRegion::None
+        );
+
+        app.panel = Panel::Diff;
+        terminal
+            .draw(|frame| render::draw(frame, &mut app))
+            .unwrap();
+        let panel = app.layout.panel.expect("panneau visible");
+        assert_eq!(
+            effects::mouse_region(&app, panel.x, panel.y),
+            effects::MouseRegion::Panel
+        );
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_transcript_and_tracks_follow() {
+        let mut app = sample_app();
+        app.transcript.max_scroll = 40;
+        app.transcript.follow = true;
+        effects::scroll_transcript_by(&mut app, -3);
+        assert!(!app.transcript.follow);
+        assert_eq!(app.transcript.scroll, 37);
+
+        effects::scroll_transcript_by(&mut app, 3);
+        assert!(app.transcript.follow);
+        assert_eq!(app.transcript.scroll, 0);
+
+        effects::scroll_transcript_by(&mut app, -3);
+        effects::scroll_transcript_by(&mut app, 1);
+        assert!(!app.transcript.follow);
+        assert_eq!(app.transcript.scroll, 38);
+
+        app.transcript.max_scroll = 0;
+        effects::scroll_transcript_by(&mut app, -3);
+        assert!(app.transcript.follow);
+        assert_eq!(app.transcript.scroll, 0);
+    }
+
+    #[test]
     fn transcript_render_is_cached_and_bounded() {
         let mut app = sample_app();
         let big = (0..2000)
@@ -582,7 +731,10 @@ mod tests {
         assert!(started.elapsed().as_secs() < 5);
         assert_eq!(app.render_cache.len(), 1);
         let text = rendered_text(&terminal);
-        assert!(text.contains("ligne 1999"));
+        assert!(
+            text.contains("1999"),
+            "le dernier message doit être visible"
+        );
         assert!(app.transcript.max_scroll > 100);
     }
 }

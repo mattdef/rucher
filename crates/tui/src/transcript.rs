@@ -1,56 +1,195 @@
 //! Virtualisation et wrapping pur des lignes du transcript.
 
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
+fn char_width(ch: char) -> usize {
+    if ch == '\t' {
+        4
+    } else {
+        UnicodeWidthChar::width(ch).unwrap_or(0)
+    }
+}
+
+fn push_expanded(out: &mut Vec<(char, Style)>, ch: char, style: Style) {
+    if ch == '\t' {
+        for _ in 0..4 {
+            out.push((' ', style));
+        }
+    } else {
+        out.push((ch, style));
+    }
+}
+
+fn coalesce(chars: &[(char, Style)]) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for &(ch, style) in chars {
+        if let Some(last) = spans.last_mut()
+            && last.style == style
+        {
+            last.content.to_mut().push(ch);
+            continue;
+        }
+        let mut s = String::new();
+        s.push(ch);
+        spans.push(Span::styled(s, style));
+    }
+    spans
+}
+
+/// Calcule les segments `(début, fin)` de caractères couverts par chaque ligne visuelle.
+///
+/// Coupe de préférence sur les espaces (jamais au milieu d'un mot sauf mot plus long
+/// que la largeur), ignore les espaces en fin de ligne et réserve `cont_indent`
+/// colonnes d'indentation aux lignes de continuation.
+pub fn wrap_ranges(
+    widths: &[usize],
+    is_space: &[bool],
+    width: usize,
+    cont_indent: usize,
+) -> Vec<(usize, usize)> {
+    let n = widths.len();
+    if n == 0 {
+        return vec![(0, 0)];
+    }
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let mut start = 0usize;
+    let mut first_row = true;
+    while start < n {
+        if !first_row {
+            while start < n && is_space[start] {
+                start += 1;
+            }
+            if start >= n {
+                break;
+            }
+        }
+        let avail = if first_row {
+            width
+        } else {
+            width.saturating_sub(cont_indent).max(1)
+        };
+        let mut cur = 0usize;
+        let mut last_break: Option<(usize, usize)> = None;
+        let mut in_space = false;
+        let mut run_start = start;
+        let mut j = start;
+        let mut chosen: Option<(usize, usize)> = None;
+        while j < n {
+            let space = is_space[j];
+            if space {
+                if !in_space {
+                    in_space = true;
+                    run_start = j;
+                }
+            } else if in_space {
+                last_break = Some((run_start, j));
+                in_space = false;
+            }
+            cur += widths[j];
+            if !space && cur > avail {
+                if let Some((bs, be)) = last_break
+                    && bs > start
+                    && be < n
+                {
+                    chosen = Some((bs, be));
+                } else {
+                    let end = if j == start { j + 1 } else { j };
+                    chosen = Some((end, end));
+                }
+                break;
+            }
+            j += 1;
+        }
+        match chosen {
+            Some((line_end, next_start)) => {
+                rows.push((start, line_end));
+                start = next_start.min(n);
+            }
+            None => {
+                rows.push((start, n));
+                start = n;
+            }
+        }
+        first_row = false;
+    }
+    if rows.is_empty() {
+        rows.push((0, 0));
+    }
+    rows
+}
+
 /// Découpe les lignes stylées en lignes visuelles de largeur `width` maximum.
+///
+/// Préserve les styles, remplace les tabulations par 4 espaces et conserve une
+/// indentation (ou un filet latéral `│`/`▎`) sur les lignes de continuation.
 pub fn virtualize(lines: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
     let width = width.max(1);
     let mut rows = Vec::with_capacity(lines.len());
     for line in lines {
-        if line.width() <= width {
+        let mut chars: Vec<(char, Style)> = Vec::new();
+        for span in &line.spans {
+            for ch in span.content.chars() {
+                push_expanded(&mut chars, ch, span.style);
+            }
+        }
+        let widths: Vec<usize> = chars.iter().map(|(ch, _)| char_width(*ch)).collect();
+        let total: usize = widths.iter().sum();
+        if total <= width && !line.spans.iter().any(|s| s.content.contains('\t')) {
             rows.push(line.clone());
             continue;
         }
-        let mut current: Vec<Span<'static>> = Vec::new();
-        let mut current_text = String::new();
-        let mut current_width = 0usize;
-        let mut current_style = None;
-        for span in &line.spans {
-            let style = span.style;
-            for ch in span.content.chars() {
-                let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-                if current_width > 0 && current_width + char_width > width {
-                    if !current_text.is_empty() {
-                        current.push(Span::styled(
-                            std::mem::take(&mut current_text),
-                            current_style.unwrap_or(style),
-                        ));
-                    }
-                    rows.push(Line::from(std::mem::take(&mut current)));
-                    current_width = 0;
-                }
-                if current_style != Some(style) && !current_text.is_empty() {
-                    current.push(Span::styled(
-                        std::mem::take(&mut current_text),
-                        current_style.unwrap_or(style),
-                    ));
-                }
-                current_style = Some(style);
-                current_text.push(ch);
-                current_width += char_width;
-            }
-        }
-        if !current_text.is_empty() {
-            current.push(Span::styled(
-                current_text,
-                current_style.unwrap_or_default(),
-            ));
-        }
-        if current.is_empty() {
+        if chars.is_empty() {
             rows.push(Line::default());
+            continue;
+        }
+
+        let is_space: Vec<bool> = chars.iter().map(|(ch, _)| *ch == ' ').collect();
+        let lead_spaces = chars
+            .iter()
+            .take_while(|(ch, _)| *ch == ' ')
+            .count()
+            .min(10);
+        let mut cont_hang: Vec<(char, Style)> = Vec::new();
+        let rail_style = chars
+            .get(lead_spaces)
+            .map(|(_, style)| *style)
+            .unwrap_or(Style::default());
+        if matches!(chars.get(lead_spaces), Some(('│' | '▎' | '|', _)))
+            && chars.get(lead_spaces + 1).is_some_and(|(ch, _)| *ch == ' ')
+        {
+            // Filet latéral répété sur chaque ligne de continuation.
+            for _ in 0..lead_spaces {
+                cont_hang.push((' ', rail_style));
+            }
+            let rail_ch = chars[lead_spaces].0;
+            cont_hang.push((rail_ch, rail_style));
+            cont_hang.push((' ', rail_style));
         } else {
-            rows.push(Line::from(current));
+            let bullet_extra = if matches!(chars.get(lead_spaces), Some(('•' | '-' | '*', _)))
+                && chars.get(lead_spaces + 1).is_some_and(|(ch, _)| *ch == ' ')
+            {
+                2
+            } else {
+                0
+            };
+            let indent = (lead_spaces + bullet_extra).min(12);
+            cont_hang.extend(std::iter::repeat_n((' ', Style::default()), indent));
+        }
+
+        let cont_indent: usize = cont_hang.iter().map(|(ch, _)| char_width(*ch)).sum();
+        for (index, (start, end)) in wrap_ranges(&widths, &is_space, width, cont_indent)
+            .into_iter()
+            .enumerate()
+        {
+            let mut row_chars = Vec::new();
+            if index > 0 {
+                row_chars.extend_from_slice(&cont_hang);
+            }
+            row_chars.extend_from_slice(&chars[start..end]);
+            rows.push(Line::from(coalesce(&row_chars)));
         }
     }
     rows
@@ -66,9 +205,30 @@ pub fn max_scroll(rows: usize, height: usize) -> u16 {
     rows.saturating_sub(height).min(u16::MAX as usize) as u16
 }
 
+/// Largeur d'affichage des caractères `chars[start..end]` (tabulations sur 4 colonnes).
+pub fn width_between(chars: &[char], start: usize, end: usize) -> usize {
+    chars
+        .get(start..end)
+        .unwrap_or(&[])
+        .iter()
+        .map(|ch| char_width(*ch))
+        .sum()
+}
+
+/// Remplace une tabulation par 4 espaces pour l'affichage.
+pub fn display_char(ch: char) -> String {
+    if ch == '\t' {
+        "    ".to_owned()
+    } else {
+        ch.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::Color;
+    use unicode_width::UnicodeWidthStr;
 
     #[test]
     fn wraps_wide_lines_and_windows_without_rendering_everything() {
@@ -76,6 +236,30 @@ mod tests {
         let rows = virtualize(&lines, 10);
         assert_eq!(rows.len(), 3);
         assert!(rows.iter().all(|line| line.width() <= 10));
+    }
+
+    #[test]
+    fn wraps_on_word_boundaries_not_mid_word() {
+        let text = "Tu as prévu quelque chose pour Noël ?";
+        let rows = virtualize(&[Line::from(text)], 18);
+        let joined: Vec<String> = rows.iter().map(|l| l.to_string()).collect();
+        assert!(joined.iter().all(|line| line.width() <= 18), "{joined:?}");
+        assert!(!joined.iter().any(|line| line.trim_end().ends_with("prév")));
+        assert_eq!(joined.join(" "), text);
+    }
+
+    #[test]
+    fn preserves_rail_and_styles_on_wrapped_lines() {
+        let line = Line::from(vec![
+            Span::styled("│ ", Style::default().fg(Color::Cyan)),
+            Span::raw("un message utilisateur assez long pour dépasser la largeur"),
+        ]);
+        let rows = virtualize(&[line], 24);
+        assert!(rows.len() > 1);
+        for row in &rows {
+            assert!(row.to_string().starts_with("│ "), "{row:?}");
+            assert!(row.width() <= 24);
+        }
     }
 
     #[test]

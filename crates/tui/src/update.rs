@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rucher_protocol::{MessageAttachment, Notification};
 
 use crate::commands::palette_items;
-use crate::keymap::{Action as KeyAction, is_text_input};
+use crate::keymap::{Action as KeyAction, Keymap, is_text_input};
 use crate::state::{App, CatalogFetch, Focus, Overlay, PaletteMode};
 
 pub use crate::effects::runtime_mode_label;
@@ -39,6 +39,7 @@ pub fn reduce(app: &mut App, action: Action) -> Vec<Effect> {
         }
         Action::Catalog(fetch) => vec![Effect::ApplyCatalog(fetch)],
         Action::Tick => {
+            app.spinner_tick = app.spinner_tick.wrapping_add(1);
             app.expire_toasts();
             vec![Effect::Tick]
         }
@@ -66,41 +67,121 @@ fn reduce_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
 }
 
 fn reduce_composer_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
+    if key.code == KeyCode::Esc {
+        app.focus = Focus::Transcript;
+        app.composer.focused = false;
+        return Vec::new();
+    }
+    if apply_composer_edit(app, key) {
+        Vec::new()
+    } else {
+        vec![Effect::DelegateKey(key)]
+    }
+}
+
+/// Vrai si la touche insère une nouvelle ligne dans le composer.
+///
+/// `Maj+Entrée` (configurable via `newline` dans `keybindings.toml`), `Ctrl+Entrée`
+/// et `Alt+Entrée` sont acceptés par défaut. Les séquences Kitty `CSI 10;...u`
+/// (`Char('\n')`) sont aussi traitées comme une nouvelle ligne.
+pub fn is_composer_newline(key: KeyEvent, keymap: &Keymap) -> bool {
+    if matches!(key.code, KeyCode::Char('\n')) {
+        return true;
+    }
+    if keymap.matches(KeyAction::Newline, key) {
+        return true;
+    }
+    if key.code == KeyCode::Enter {
+        return key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT);
+    }
+    false
+}
+
+/// Applique une édition pure au composer. Retourne `true` si la touche a été consommée
+/// (sinon l'appelant la délègue au moteur d'effets, ex. Entrée pour envoyer).
+pub fn apply_composer_edit(app: &mut App, key: KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+    if is_composer_newline(key, &app.keymap) {
+        app.composer.insert_newline();
+        return true;
+    }
+
     match key.code {
-        KeyCode::Esc => {
-            app.focus = Focus::Transcript;
-            app.composer.focused = false;
-            Vec::new()
+        KeyCode::Enter if !ctrl && !alt && !shift => false,
+        KeyCode::Char('w') if ctrl && !alt => {
+            app.composer.delete_word_back();
+            true
         }
-        KeyCode::Char('j') if ctrl => {
-            app.composer.text.push('\n');
-            Vec::new()
-        }
-        KeyCode::Enter if alt => {
-            app.composer.text.push('\n');
-            Vec::new()
+        KeyCode::Char('u') if ctrl && !alt => {
+            app.composer.delete_to_line_start();
+            true
         }
         KeyCode::Up if app.composer.text.is_empty() => {
             recall_prompt(app, true);
-            Vec::new()
+            true
         }
         KeyCode::Down if app.composer.text.is_empty() => {
             recall_prompt(app, false);
-            Vec::new()
+            true
         }
-        KeyCode::Char(ch) if is_text_input(key.modifiers) => {
-            app.composer.text.push(ch);
-            app.composer.history_index = None;
-            Vec::new()
+        KeyCode::Up if !ctrl && !alt => {
+            if !app.composer.move_up() {
+                recall_prompt(app, true);
+            }
+            true
+        }
+        KeyCode::Down if !ctrl && !alt => {
+            if !app.composer.move_down() && app.composer.history_index.is_some() {
+                recall_prompt(app, false);
+            }
+            true
+        }
+        KeyCode::Left if ctrl && !alt => {
+            app.composer.move_word_left();
+            true
+        }
+        KeyCode::Right if ctrl && !alt => {
+            app.composer.move_word_right();
+            true
+        }
+        KeyCode::Left if !alt => {
+            app.composer.move_left();
+            true
+        }
+        KeyCode::Right if !alt => {
+            app.composer.move_right();
+            true
+        }
+        KeyCode::Home if !ctrl && !alt => {
+            app.composer.move_home();
+            true
+        }
+        KeyCode::End if !ctrl && !alt => {
+            app.composer.move_end();
+            true
+        }
+        KeyCode::Delete if !ctrl && !alt => {
+            app.composer.delete_forward();
+            true
+        }
+        KeyCode::Backspace if ctrl && !alt => {
+            app.composer.delete_word_back();
+            true
         }
         KeyCode::Backspace if !ctrl && !alt => {
-            app.composer.text.pop();
-            app.composer.history_index = None;
-            Vec::new()
+            app.composer.backspace();
+            true
         }
-        _ => vec![Effect::DelegateKey(key)],
+        KeyCode::Char(ch) if is_text_input(key.modifiers) => {
+            app.composer.insert_char(ch);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -132,8 +213,10 @@ fn recall_prompt(app: &mut App, older: bool) {
         }
         (None, false) => None,
     };
-    app.composer.history_index = next;
     app.composer.text = next.map(|index| prompts[index].clone()).unwrap_or_default();
+    app.composer.cursor = app.composer.text.len();
+    app.composer.history_index = next;
+    app.composer.scroll = 0;
 }
 
 fn reduce_overlay_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
@@ -384,6 +467,72 @@ mod tests {
         assert_eq!(app.composer.text, "ab");
         let effects = reduce(&mut app, Action::Key(key(KeyCode::Enter)));
         assert!(matches!(effects.as_slice(), [Effect::DelegateKey(_)]));
+    }
+
+    #[test]
+    fn newline_uses_shift_or_ctrl_enter_not_ctrl_j() {
+        let mut app = sample_app();
+        app.focus = Focus::Composer;
+        // Ctrl+J n'insère plus de saut de ligne.
+        let effects = reduce(
+            &mut app,
+            Action::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL)),
+        );
+        assert_eq!(app.composer.text, "");
+        assert!(matches!(effects.as_slice(), [Effect::DelegateKey(_)]));
+        assert!(effects.iter().all(|effect| matches!(
+            effect,
+            Effect::DelegateKey(k) if k.code == KeyCode::Char('j')
+        )));
+
+        for modifiers in [
+            KeyModifiers::SHIFT,
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+        ] {
+            assert!(
+                reduce(
+                    &mut app,
+                    Action::Key(KeyEvent::new(KeyCode::Enter, modifiers))
+                )
+                .is_empty()
+            );
+        }
+        assert_eq!(app.composer.text, "\n\n\n");
+    }
+
+    #[test]
+    fn composer_cursor_edits_at_position() {
+        let mut app = sample_app();
+        app.focus = Focus::Composer;
+        for ch in "hlo".chars() {
+            reduce(&mut app, Action::Key(key(KeyCode::Char(ch))));
+        }
+        assert_eq!(app.composer.text, "hlo");
+        reduce(
+            &mut app,
+            Action::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+        );
+        reduce(&mut app, Action::Key(key(KeyCode::Char('l'))));
+        assert_eq!(app.composer.text, "hllo");
+        assert_eq!(app.composer.cursor, 3);
+        reduce(
+            &mut app,
+            Action::Key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+        );
+        assert_eq!(app.composer.text, "o");
+        assert_eq!(app.composer.cursor, 0);
+        reduce(
+            &mut app,
+            Action::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)),
+        );
+        assert_eq!(app.composer.cursor, 1);
+        reduce(
+            &mut app,
+            Action::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+        );
+        assert_eq!(app.composer.text, "");
+        assert_eq!(app.composer.cursor, 0);
     }
 
     #[test]

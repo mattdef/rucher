@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use rucher_client::Client;
 use rucher_protocol::{
     ActivityEntry, ActivityListResult, DeltaKind, DiffScope, DiffSummary, FileContent,
@@ -20,9 +20,9 @@ use serde_json::{Value, json};
 use crate::commands::palette_items;
 use crate::keymap::{Action, is_text_input};
 use crate::state::{
-    App, CatalogFetch, CatalogTarget, ConfirmAction, ConfirmState, Focus, MessageActionsState,
-    Overlay, PaletteItemKind, PaletteMode, Panel, ReviewCommentState, ThreadSettingsState,
-    UndoAction,
+    App, CatalogFetch, CatalogTarget, ConfirmAction, ConfirmState, Focus, LayoutState,
+    MessageActionsState, Overlay, PaletteItemKind, PaletteMode, Panel, ReviewCommentState,
+    ThreadSettingsState, UndoAction,
 };
 
 pub async fn fetch_json<T: serde::de::DeserializeOwned>(
@@ -128,9 +128,8 @@ pub async fn select_thread(app: &mut App, client: &Client, index: usize) {
         return;
     }
     app.selected = index;
-    app.composer.text.clear();
+    app.composer.clear();
     app.composer.chips.clear();
-    app.composer.history_index = None;
     app.queue_edit_run = None;
     if let Some(thread) = app.selected_thread() {
         load_thread(app, client, thread.id).await;
@@ -714,6 +713,7 @@ pub async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
     }
     if app.keymap.matches(Action::Help, key) && app.focus != Focus::Composer {
         app.overlay = Overlay::Help;
+        app.overlay_scroll = 0;
         return;
     }
     if app.keymap.matches(Action::NewThread, key) {
@@ -1219,7 +1219,7 @@ async fn handle_new_thread_key(app: &mut App, key: KeyEvent, client: &Client) {
                         app.queue.clear();
                         app.activity.entries.clear();
                         app.overlay = Overlay::None;
-                        app.composer.text.clear();
+                        app.composer.clear();
                         app.composer.chips.clear();
                         app.focus = Focus::Composer;
                         app.success("Thread créé");
@@ -1339,7 +1339,7 @@ async fn handle_queue_key(app: &mut App, key: KeyEvent, client: &Client) {
         }
         KeyCode::Char('e') | KeyCode::Enter => {
             if let Some(turn) = app.queue.get(app.queue_selected).cloned() {
-                app.composer.text = turn.message.content;
+                app.composer.set_text(turn.message.content);
                 app.queue_edit_run = Some(turn.run.id);
                 app.overlay = Overlay::None;
                 app.focus = Focus::Composer;
@@ -2058,7 +2058,10 @@ async fn handle_transcript_key(app: &mut App, key: KeyEvent, client: &Client) {
         KeyCode::Char('p') => execute_command(app, "push", client).await,
         KeyCode::Char('P') => execute_command(app, "pr", client).await,
         KeyCode::Char('r') => execute_command(app, "refresh", client).await,
-        KeyCode::Char('?') => app.overlay = Overlay::Help,
+        KeyCode::Char('?') => {
+            app.overlay = Overlay::Help;
+            app.overlay_scroll = 0;
+        }
         KeyCode::Char('q') => app.quit = true,
         _ => {}
     }
@@ -2629,79 +2632,28 @@ async fn handle_settings_panel_key(app: &mut App, key: KeyEvent, client: &Client
 }
 
 async fn handle_composer_key(app: &mut App, key: KeyEvent, client: &Client) {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
-    match key.code {
-        KeyCode::Esc => {
-            app.focus = Focus::Transcript;
-            app.composer.focused = false;
-        }
-        KeyCode::Enter => {
-            if alt {
-                app.composer.text.push('\n');
-            } else {
-                send_composer(app, client).await;
-            }
-        }
-        KeyCode::Char('j') if ctrl => app.composer.text.push('\n'),
-        KeyCode::Up if app.composer.text.is_empty() => {
-            recall_prompt(app, true);
-        }
-        KeyCode::Down if app.composer.text.is_empty() => {
-            recall_prompt(app, false);
-        }
-        KeyCode::Char(ch) if is_text_input(key.modifiers) => {
-            app.composer.text.push(ch);
-            app.composer.history_index = None;
-        }
-        KeyCode::Backspace => {
-            app.composer.text.pop();
-            app.composer.history_index = None;
-        }
-        _ => {}
-    }
-}
-
-fn recall_prompt(app: &mut App, older: bool) {
-    let prompts: Vec<String> = app
-        .detail
-        .as_ref()
-        .map(|detail| {
-            detail
-                .messages
-                .iter()
-                .filter(|message| message.role == rucher_protocol::MessageRole::User)
-                .map(|message| message.content.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    if prompts.is_empty() {
+    if key.code == KeyCode::Enter
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        send_composer(app, client).await;
         return;
     }
-    let next = match (app.composer.history_index, older) {
-        (None, true) => Some(prompts.len() - 1),
-        (Some(index), true) => Some(index.saturating_sub(1)),
-        (Some(index), false) => {
-            if index + 1 < prompts.len() {
-                Some(index + 1)
-            } else {
-                None
-            }
-        }
-        (None, false) => None,
-    };
-    app.composer.history_index = next;
-    app.composer.text = next.map(|index| prompts[index].clone()).unwrap_or_default();
+    crate::update::apply_composer_edit(app, key);
 }
 
 async fn send_composer(app: &mut App, client: &Client) {
     let content = std::mem::take(&mut app.composer.text);
+    app.composer.cursor = 0;
+    app.composer.scroll = 0;
+    app.composer.history_index = None;
     if content.trim().is_empty() && app.composer.chips.is_empty() {
         return;
     }
     if let Some(run_id) = app.queue_edit_run.take() {
         let Some(thread) = app.selected_thread() else {
-            app.composer.text = content;
+            app.composer.set_text(content);
             return;
         };
         let params = ThreadQueueEditParams {
@@ -2731,7 +2683,7 @@ async fn send_composer(app: &mut App, client: &Client) {
         return;
     }
     let Some(thread) = app.selected_thread() else {
-        app.composer.text = content;
+        app.composer.set_text(content);
         app.error("Aucun thread sélectionné");
         return;
     };
@@ -2769,7 +2721,7 @@ async fn send_composer(app: &mut App, client: &Client) {
             app.transcript.follow = true;
         }
         Err(err) => {
-            app.composer.text = content;
+            app.composer.set_text(content);
             app.error(format!("Envoi échoué: {err}"));
         }
     }
@@ -3309,13 +3261,15 @@ pub async fn execute_command(app: &mut App, command: &str, client: &Client) {
         "stash" => {
             if app.composer.text.trim().is_empty() {
                 if let Some(stashed) = app.composer.stash.pop() {
-                    app.composer.text = stashed;
+                    app.composer.set_text(stashed);
                     app.success("Brouillon restauré");
                 } else {
                     app.info("Aucun brouillon en stash");
                 }
             } else {
                 let text = std::mem::take(&mut app.composer.text);
+                app.composer.cursor = 0;
+                app.composer.scroll = 0;
                 app.composer.stash.push(text);
                 app.success("Brouillon mis en stash");
             }
@@ -3496,6 +3450,132 @@ fn notify_bell() {
 }
 
 use crate::update::Effect;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseRegion {
+    Sidebar,
+    Transcript,
+    Composer,
+    Panel,
+    None,
+}
+
+/// Zone de l'interface sous le pointeur, d'après le dernier rendu.
+pub fn mouse_region(app: &App, column: u16, row: u16) -> MouseRegion {
+    let contains = LayoutState::rect_contains;
+    if contains(app.layout.sidebar, column, row) {
+        MouseRegion::Sidebar
+    } else if contains(app.layout.transcript, column, row) {
+        MouseRegion::Transcript
+    } else if contains(app.layout.composer, column, row) {
+        MouseRegion::Composer
+    } else if app
+        .layout
+        .panel
+        .is_some_and(|rect| contains(rect, column, row))
+    {
+        MouseRegion::Panel
+    } else {
+        MouseRegion::None
+    }
+}
+
+/// Fait défiler le transcript de `delta` lignes (négatif = vers le haut).
+pub fn scroll_transcript_by(app: &mut App, delta: i32) {
+    let max = app.transcript.max_scroll;
+    if max == 0 {
+        app.transcript.scroll = 0;
+        app.transcript.follow = true;
+        return;
+    }
+    if delta < 0 {
+        let step = delta.unsigned_abs().min(u16::MAX as u32) as u16;
+        if app.transcript.follow {
+            app.transcript.follow = false;
+            app.transcript.scroll = max.saturating_sub(step);
+        } else {
+            app.transcript.scroll = app.transcript.scroll.saturating_sub(step);
+        }
+    } else if delta > 0 {
+        if app.transcript.follow {
+            return;
+        }
+        let step = delta.min(u16::MAX as i32) as u16;
+        let next = app.transcript.scroll.saturating_add(step);
+        if next >= max {
+            app.transcript.scroll = 0;
+            app.transcript.follow = true;
+        } else {
+            app.transcript.scroll = next;
+        }
+    }
+}
+
+/// Gère les clics et la molette : sélection de thread, focus de zone, défilement.
+pub async fn handle_mouse(app: &mut App, mouse: MouseEvent, client: &Client) {
+    if app.overlay != Overlay::None {
+        return;
+    }
+    let region = mouse_region(app, mouse.column, mouse.row);
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            if region != MouseRegion::Panel {
+                app.terminals.input_focus = false;
+            }
+            match region {
+                MouseRegion::Sidebar => {
+                    app.focus = Focus::Sidebar;
+                    app.composer.focused = false;
+                    if let Some(index) = app.layout.thread_at(mouse.column, mouse.row)
+                        && index != app.selected
+                    {
+                        select_thread(app, client, index).await;
+                    }
+                }
+                MouseRegion::Transcript => {
+                    app.focus = Focus::Transcript;
+                    app.composer.focused = false;
+                }
+                MouseRegion::Composer => {
+                    app.focus = Focus::Composer;
+                    app.composer.focused = true;
+                }
+                MouseRegion::Panel => {
+                    app.focus = Focus::Panel;
+                    app.composer.focused = false;
+                }
+                MouseRegion::None => {}
+            }
+        }
+        MouseEventKind::ScrollUp => match region {
+            MouseRegion::Transcript => scroll_transcript_by(app, -3),
+            MouseRegion::Sidebar => {
+                app.focus = Focus::Sidebar;
+                app.composer.focused = false;
+                app.terminals.input_focus = false;
+                if app.selected > 0 {
+                    let index = app.selected - 1;
+                    select_thread(app, client, index).await;
+                }
+            }
+            _ => {}
+        },
+        MouseEventKind::ScrollDown => match region {
+            MouseRegion::Transcript => scroll_transcript_by(app, 3),
+            MouseRegion::Sidebar => {
+                app.focus = Focus::Sidebar;
+                app.composer.focused = false;
+                app.terminals.input_focus = false;
+                if app.selected + 1 < app.threads.len() {
+                    let index = app.selected + 1;
+                    select_thread(app, client, index).await;
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
 
 /// Exécute les effets produits par le reducer pur (`update::reduce`).
 pub async fn execute_effects(app: &mut App, effects: Vec<Effect>, client: &Client) {

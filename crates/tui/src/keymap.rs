@@ -241,7 +241,7 @@ impl Keymap {
             (Action::MarkRead, "m"),
             (Action::SearchTranscript, "/"),
             (Action::Send, "enter"),
-            (Action::Newline, "ctrl+j"),
+            (Action::Newline, "shift+enter"),
             (Action::Escape, "esc"),
             (Action::Up, "up"),
             (Action::Down, "down"),
@@ -338,6 +338,8 @@ pub fn key_chord(key: KeyEvent) -> String {
         parts.push("shift".to_owned());
     }
     let code = match key.code {
+        KeyCode::Char('\n' | '\r') => "enter".to_owned(),
+        KeyCode::Char('\t') => "tab".to_owned(),
         KeyCode::Char(ch) => ch.to_lowercase().to_string(),
         KeyCode::Enter => "enter".to_owned(),
         KeyCode::Esc => "esc".to_owned(),
@@ -368,6 +370,102 @@ fn normalize_chord(chord: &str) -> String {
         .join("+")
 }
 
+/// Formate un accord pour l'affichage (`ctrl+k` -> `Ctrl+K`, `shift+enter` -> `Maj+Entrée`).
+pub fn display_chord(chord: &str) -> String {
+    if chord.is_empty() {
+        return "-".to_owned();
+    }
+    chord
+        .split('+')
+        .map(|part| match part {
+            "ctrl" => "Ctrl".to_owned(),
+            "alt" => "Alt".to_owned(),
+            "shift" => "Maj".to_owned(),
+            "enter" => "Entrée".to_owned(),
+            "esc" => "Échap".to_owned(),
+            "tab" => "Tab".to_owned(),
+            "backtab" => "Maj+Tab".to_owned(),
+            "backspace" => "Retour".to_owned(),
+            "delete" => "Suppr".to_owned(),
+            "up" => "↑".to_owned(),
+            "down" => "↓".to_owned(),
+            "left" => "←".to_owned(),
+            "right" => "→".to_owned(),
+            "pageup" => "PgHaut".to_owned(),
+            "pagedown" => "PgBas".to_owned(),
+            "home" => "Début".to_owned(),
+            "end" => "Fin".to_owned(),
+            single if single.chars().count() == 1 => single.to_uppercase(),
+            fkey if fkey.starts_with('f') && fkey[1..].chars().all(|c| c.is_ascii_digit()) => {
+                fkey.to_uppercase()
+            }
+            other => other.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// Libellé lisible d'une action pour l'écran d'aide.
+pub fn action_label(action: Action) -> &'static str {
+    match action {
+        Action::Quit => "Quitter",
+        Action::Help => "Afficher l'aide",
+        Action::Palette => "Palette de commandes",
+        Action::Search => "Recherche globale",
+        Action::NewThread => "Nouveau thread",
+        Action::AddProject => "Ajouter un projet",
+        Action::TogglePanel => "Afficher / masquer le panneau Diff",
+        Action::NextPanel => "Panneau suivant",
+        Action::FocusSidebar => "Focus sur la liste des threads",
+        Action::FocusTranscript => "Focus sur le transcript",
+        Action::FocusComposer => "Focus sur le composer",
+        Action::FocusPanel => "Focus sur le panneau latéral",
+        Action::ThreadSettings => "Paramètres du thread (modèle / mode)",
+        Action::Queue => "File de messages",
+        Action::MessageActions => "Actions sur les messages",
+        Action::Fork => "Forker le thread",
+        Action::Rewind => "Rewind conversation",
+        Action::Rollback => "Rollback checkpoint",
+        Action::Stop => "Arrêter le run en cours",
+        Action::Refresh => "Recharger l'état",
+        Action::Undo => "Annuler la dernière action",
+        Action::Commit => "Committer (contexte diff)",
+        Action::Push => "Push (contexte diff)",
+        Action::Pr => "Créer une PR (contexte diff)",
+        Action::Diff => "Panneau Diff",
+        Action::Files => "Panneau Fichiers",
+        Action::Activity => "Panneau Activité",
+        Action::Terminal => "Panneau Terminal",
+        Action::Checkpoints => "Panneau Checkpoints",
+        Action::Settings => "Panneau Paramètres",
+        Action::Stash => "Stasher / restaurer le brouillon",
+        Action::AttachFile => "Joindre un fichier",
+        Action::Rename => "Renommer (contexte threads)",
+        Action::Pin => "Épingler (contexte threads)",
+        Action::Settle => "Terminer / rouvrir (contexte threads)",
+        Action::Archive => "Archiver (contexte threads)",
+        Action::Unarchive => "Désarchiver (contexte threads)",
+        Action::Snooze => "Mettre en pause (contexte threads)",
+        Action::Wake => "Réveiller (contexte threads)",
+        Action::MarkRead => "Marquer comme lu (contexte threads)",
+        Action::SearchTranscript => "Rechercher dans le transcript",
+        Action::Send => "Envoyer le message",
+        Action::Newline => "Nouvelle ligne (Ctrl+Entrée et Alt+Entrée aussi)",
+        Action::Escape => "Quitter le focus / fermer",
+        Action::Up => "Monter",
+        Action::Down => "Descendre",
+        Action::Left => "Gauche",
+        Action::Right => "Droite",
+        Action::PageUp => "Page précédente",
+        Action::PageDown => "Page suivante",
+        Action::Home => "Début",
+        Action::End => "Fin",
+        Action::Enter => "Valider",
+        Action::Tab => "Champ / focus suivant",
+        Action::BackTab => "Champ précédent",
+    }
+}
+
 pub fn config_dir() -> Option<PathBuf> {
     if let Some(value) = std::env::var_os("RUCHER_CONFIG_DIR")
         && !value.is_empty()
@@ -375,4 +473,28 @@ pub fn config_dir() -> Option<PathBuf> {
         return Some(PathBuf::from(value));
     }
     directories::BaseDirs::new().map(|dirs| dirs.config_dir().join("rucher"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newline_defaults_to_shift_enter_with_ctrl_enter_chord() {
+        let keymap = Keymap::load_default();
+        assert!(keymap.matches(
+            Action::Newline,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)
+        ));
+        assert!(!keymap.matches(
+            Action::Newline,
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL)
+        ));
+        assert_eq!(
+            key_chord(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)),
+            "ctrl+enter"
+        );
+        assert_eq!(display_chord("shift+enter"), "Maj+Entrée");
+        assert_eq!(display_chord("ctrl+k"), "Ctrl+K");
+    }
 }

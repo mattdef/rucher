@@ -127,10 +127,15 @@ Les réglages d'interface sont locaux au client, dans `~/.config/rucher/` (surch
 `RUCHER_CONFIG_DIR`) :
 
 - `keybindings.toml` : `[keys]` associe un nom d'action à une touche, par ex.
-  `palette = "ctrl+k"`, `newThread = "ctrl+n"`, `diff = "d"`. Les noms d'actions sont listés
-  dans l'aide (`?`) et dans `crates/tui/src/keymap.rs`.
-- `theme.toml` : couleurs `accent`, `success`, `warning`, `error`, `muted`, `border`
-  (noms de couleurs ou `#rrggbb`). `NO_COLOR` désactive les couleurs.
+  `palette = "ctrl+k"`, `newThread = "ctrl+n"`, `newline = "shift+enter"`, `diff = "d"`.
+  Par défaut `newline` est `shift+enter` (`Ctrl+Entrée` et `Alt+Entrée` fonctionnent aussi).
+  Les noms d'actions sont listés dans l'aide (`?`) et dans `crates/tui/src/keymap.rs`.
+- `theme.toml` : couleurs `accent`, `purple`, `success`, `warning`, `error`, `muted`, `border`,
+  `user`, `assistant`, `text`, `surface`, `selected_bg`, `inline_code_bg` (noms de couleurs
+  ou `#rrggbb`). `NO_COLOR` désactive les couleurs.
+- Raccourcis `Shift+Entrée` / `Ctrl+Entrée` : sous Windows (Console API), `VK_RETURN` rapporte
+  directement les modificateurs ; sous Linux/macOS, la TUI active le protocole clavier Kitty
+  (`DISAMBIGUATE_ESCAPE_CODES`) à l'ouverture du terminal.
 - `RUCHER_TUI_BELL=1` active le bip terminal lors des notifications en arrière-plan.
 
 Les défauts de nouveau thread (provider/modèle/mode/worktree, comportement de suivi

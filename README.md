@@ -45,9 +45,12 @@ caractère revient en édition.
 | Touche | Action |
 |---|---|
 | `Entrée` | En édition : envoyer le message · En navigation : reprendre la saisie |
-| `Ctrl+J` / `Alt+Entrée` | Nouvelle ligne dans le composer |
+| `Maj+Entrée` / `Ctrl+Entrée` (ou `Alt+Entrée`) | Nouvelle ligne dans le composer |
+| `←` / `→` / `Home` / `End` / `Ctrl+←` / `Ctrl+→` | Déplacer le curseur dans le composer (mot par mot avec `Ctrl`) |
+| `Ctrl+W` / `Ctrl+U` | Effacer le mot précédent / depuis le début de la ligne dans le composer |
 | `Échap` | En édition → navigation · En navigation → effacer le statut / fermer overlay |
-| `↑` / `↓` | Sélectionner un thread (navigation) |
+| `F4` puis `↑` / `↓`, `Entrée` | Choisir un thread dans la liste puis ouvrir le composer (`Ctrl+K` permet aussi de chercher un thread) |
+| Souris | Clic sur un thread pour l'ouvrir, clic sur une zone pour lui donner le focus, molette pour défiler le transcript ou la liste des threads |
 | `Ctrl+N` | Nouveau thread (projet, provider, modèle, variant, mode ReadOnly/Auto/FullAccess, worktree si dépôt Git) |
 | `Ctrl+P` | Ajouter un projet (chemin d'un dépôt Git ou d'un répertoire local), depuis la TUI principale ou `Ctrl+N` |
 | `r` | Recharger projets, providers et threads (navigation) |
@@ -149,7 +152,7 @@ couvre le cœur du pilotage d'agents :
 | `Ctrl+B` / `Ctrl+R` / `Ctrl+G` | Fork / rewind / rollback dernier checkpoint |
 | `Ctrl+X` / `Ctrl+Z` | Arrêter le run / annuler la dernière action |
 | `F2` / `F3` | Ouvrir-fermer / onglet de panneau suivant |
-| `F4`–`F7` | Focus sidebar / transcript / composer / panneau |
+| `F4`–`F7` | Focus sidebar (threads) / transcript / composer / panneau |
 | `d` / `e` / `a` / `t` / `k` / `s` | Panneaux Diff / Fichiers / Activité / Terminal / Checkpoints / Paramètres |
 | `c` / `p` / `P` | Commit / push / PR |
 | `?` | Aide (raccourcis effectifs) |
