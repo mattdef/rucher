@@ -35,6 +35,13 @@ pub enum ClientError {
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>>;
 
+/// Verrouille un mutex en récupérant l'état même si un thread l'a empoisonné.
+fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 struct Inner {
     generation: AtomicU64,
     next_id: Arc<AtomicU64>,
@@ -85,7 +92,7 @@ impl Client {
         let generation = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (mut sink, mut source) = stream.split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
-        *self.inner.outgoing.lock().unwrap() = Some(out_tx);
+        *lock_mutex(&self.inner.outgoing) = Some(out_tx);
         self.inner.connected.send_replace(true);
 
         tokio::spawn(async move {
@@ -108,7 +115,7 @@ impl Client {
                             continue;
                         };
                         if let Some(id) = value.get("id").and_then(Value::as_u64) {
-                            if let Some(tx) = inner.pending.lock().unwrap().remove(&id) {
+                            if let Some(tx) = lock_mutex(&inner.pending).remove(&id) {
                                 let result = if let Some(error) = value.get("error") {
                                     Err(RpcError::new(
                                         ErrorCode::from_i32(
@@ -141,7 +148,7 @@ impl Client {
             }
             if inner.generation.load(Ordering::SeqCst) == generation {
                 inner.connected.send_replace(false);
-                *inner.outgoing.lock().unwrap() = None;
+                *lock_mutex(&inner.outgoing) = None;
                 fail_pending(&inner.pending);
             }
         });
@@ -150,7 +157,7 @@ impl Client {
 
     /// Tente une nouvelle connexion (backoff géré par l'appelant).
     pub async fn reconnect(&self) -> Result<(), ClientError> {
-        *self.inner.outgoing.lock().unwrap() = None;
+        *lock_mutex(&self.inner.outgoing) = None;
         fail_pending(&self.inner.pending);
         self.establish().await
     }
@@ -177,12 +184,8 @@ impl Client {
     pub async fn call(&self, method: Method, params: Option<Value>) -> Result<Value, ClientError> {
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.inner.pending.lock().unwrap().insert(id, tx);
-        let outgoing = self
-            .inner
-            .outgoing
-            .lock()
-            .unwrap()
+        lock_mutex(&self.inner.pending).insert(id, tx);
+        let outgoing = lock_mutex(&self.inner.outgoing)
             .clone()
             .ok_or(ClientError::Closed)?;
         let mut request = serde_json::Map::new();
@@ -193,7 +196,7 @@ impl Client {
             request.insert("params".to_owned(), params);
         }
         if outgoing.send(Value::Object(request)).is_err() {
-            self.inner.pending.lock().unwrap().remove(&id);
+            lock_mutex(&self.inner.pending).remove(&id);
             return Err(ClientError::Closed);
         }
         rx.await
@@ -308,11 +311,29 @@ impl ClientState {
 }
 
 fn fail_pending(pending: &Pending) {
-    let drained: Vec<_> = pending.lock().unwrap().drain().collect();
+    let drained: Vec<_> = lock_mutex(pending).drain().collect();
     for (_, tx) in drained {
         let _ = tx.send(Err(RpcError::new(
             ErrorCode::InternalError,
             "connection closed",
         )));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_mutex_recovers_poisoned_state() {
+        let mutex = Arc::new(Mutex::new(vec![1_u8]));
+        let poisoner = Arc::clone(&mutex);
+        let result = std::thread::spawn(move || {
+            let _guard = poisoner.lock().unwrap();
+            panic!("empoisonne le mutex");
+        })
+        .join();
+        assert!(result.is_err());
+        assert_eq!(*lock_mutex(&mutex), vec![1_u8]);
     }
 }

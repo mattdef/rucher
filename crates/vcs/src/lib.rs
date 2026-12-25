@@ -72,7 +72,10 @@ impl Vcs {
     }
 
     fn lock_for_key(&self, key: PathBuf) -> Arc<AsyncMutex<()>> {
-        let mut locks = self.locks.lock().unwrap();
+        let mut locks = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         locks
             .entry(key)
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))

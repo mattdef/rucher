@@ -3,6 +3,19 @@
 Fichier : `~/.config/rucher/config.toml` (surcharge : variable `RUCHER_CONFIG`).
 Données : `~/.rucher` (surcharge : `RUCHER_HOME`), base SQLite `rucher.db`, worktrees dans `worktrees/`.
 
+## Configuration automatique
+
+`rucher setup` détecte les agents installés (Codex CLI, OpenCode, Mistral Vibe) et écrit
+un `config.toml` minimal avec `enabled = true` pour chacun :
+- `--dry-run` affiche le chemin cible et le TOML sans rien écrire ;
+- sans `--force`, une configuration existante n'est jamais écrasée ;
+- les étapes suivantes (auth, sandbox Windows Codex, `rucher doctor`, lancement) sont
+  affichées ; si aucun agent n'est détecté, rien n'est écrit.
+
+`rucher doctor --json` produit le même diagnostic que `rucher doctor` au format JSON
+structuré (outils, config, providers/auth/sandbox, agents détectés non configurés,
+répertoire de données, suggestions) pour le scripting.
+
 ## Providers
 
 Le provider `fake` est activé par `RUCHER_FAKE_PROVIDER=1` ou par configuration :
@@ -110,6 +123,9 @@ args = ["acp"]
   par `session/set_config_option` (`model` puis `effort`).
 - **Reprise** : `session/load` est activé (`capabilities.resume = true`) et validé
   sur OpenCode v2.6.7.
+- **Rewind** : sans rewind natif ACP, `thread.rewind` invalide la session provider
+  (`provider_session:<thread>`) ; la session suivante repart vierge et reçoit le contexte
+  borné des messages restants (handoff, comme un fork ou un changement de provider).
 
 ## Serveur
 
@@ -137,6 +153,9 @@ Les réglages d'interface sont locaux au client, dans `~/.config/rucher/` (surch
   directement les modificateurs ; sous Linux/macOS, la TUI active le protocole clavier Kitty
   (`DISAMBIGUATE_ESCAPE_CODES`) à l'ouverture du terminal.
 - `RUCHER_TUI_BELL=1` active le bip terminal lors des notifications en arrière-plan.
+- Rechargement à chaud : `theme.toml` et `keybindings.toml` sont surveillés (vérification
+  au plus une fois par seconde) ; une création, modification ou suppression est appliquée
+  à chaud avec un toast de confirmation, sans relancer la TUI.
 
 Les défauts de nouveau thread (provider/modèle/mode/worktree, comportement de suivi
 `queue`/`steer`) se règlent dans l'écran Paramètres de la TUI (`s` dans un panneau ou via la

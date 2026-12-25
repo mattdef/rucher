@@ -1,0 +1,115 @@
+use super::*;
+
+/// Ajoute le projet s'il est absent et retourne son index dans la liste.
+pub(super) fn apply_added_project(app: &mut App, project: Project) -> usize {
+    if !app
+        .projects
+        .iter()
+        .any(|existing| existing.id == project.id)
+    {
+        app.projects.push(project.clone());
+    }
+    app.projects
+        .iter()
+        .position(|existing| existing.id == project.id)
+        .unwrap_or_else(|| app.projects.len().saturating_sub(1))
+}
+
+/// Réinitialise le formulaire de nouveau thread pour un projet donné (ou le
+/// projet le plus récent par défaut) et applique les paramètres par défaut.
+pub(super) fn reset_new_thread(app: &mut App, project: Option<usize>) {
+    app.new_thread = Default::default();
+    app.new_thread.project = project.unwrap_or_else(|| app.projects.len().saturating_sub(1));
+    app.new_thread_models.clear();
+    app.new_thread.request_id = app.catalog_request_id.wrapping_add(1);
+    if let Some(result) = app.settings.result.clone() {
+        let defaults = result.defaults;
+        if let Some(provider_id) = defaults.provider_id.as_deref()
+            && let Some(index) = app
+                .providers
+                .iter()
+                .position(|provider| provider.id == provider_id)
+        {
+            app.new_thread.provider = index;
+        }
+        if let Some(model_id) = defaults.model_id.as_deref() {
+            let models = app.models_for_provider();
+            if let Some(index) = models.iter().position(|model| model.id == model_id) {
+                app.new_thread.model = index;
+            }
+        }
+        let modes = app.provider_modes(app.new_thread.provider);
+        app.new_thread.runtime_mode = if modes.contains(&defaults.runtime_mode) {
+            defaults.runtime_mode
+        } else {
+            modes.first().copied().unwrap_or(RuntimeMode::Auto)
+        };
+        app.new_thread.worktree = defaults.use_worktree;
+    }
+    app.normalize_new_thread_worktree();
+}
+
+pub(super) fn open_new_thread_with_project(app: &mut App, client: &Client, project: Option<usize>) {
+    reset_new_thread(app, project);
+    app.overlay = Overlay::NewThread;
+    request_catalog(app, client, CatalogTarget::NewThread);
+}
+
+pub(super) fn open_new_thread(app: &mut App, client: &Client) {
+    if app.providers.is_empty() {
+        app.error("Aucun provider actif : configurez config.toml puis relancez rucher serve");
+    } else if app.projects.is_empty() {
+        app.open_new_thread_after_project = true;
+        app.new_project_path.clear();
+        app.overlay = Overlay::AddProject;
+        app.info("Aucun projet : ajoutez un répertoire local ou un dépôt Git");
+    } else {
+        open_new_thread_with_project(app, client, None);
+    }
+}
+
+pub(super) fn open_thread_settings(app: &mut App, client: &Client) {
+    let Some(detail) = app.detail.as_ref() else {
+        app.error("Aucun thread sélectionné");
+        return;
+    };
+    let provider_index = app
+        .providers
+        .iter()
+        .position(|provider| provider.id == detail.summary.provider_id)
+        .unwrap_or(0);
+    let models = app
+        .providers
+        .get(provider_index)
+        .map(|provider| provider.capabilities.models.clone())
+        .unwrap_or_default();
+    let model_index = models
+        .iter()
+        .position(|model| model.id == detail.summary.model_id)
+        .unwrap_or(0);
+    let variant_index = models
+        .get(model_index)
+        .and_then(|model| {
+            detail.summary.model_variant.as_ref().and_then(|variant| {
+                model
+                    .variants
+                    .iter()
+                    .position(|candidate| &candidate.id == variant)
+                    .map(|index| index + 1)
+            })
+        })
+        .unwrap_or(0);
+    app.thread_settings = ThreadSettingsState {
+        field: 0,
+        provider: provider_index,
+        model: model_index,
+        variant: variant_index,
+        runtime_mode: detail.summary.runtime_mode,
+        models,
+        loading: false,
+        request_id: app.catalog_request_id.wrapping_add(1),
+        catalog_error: None,
+    };
+    app.overlay = Overlay::ThreadSettings;
+    request_catalog(app, client, CatalogTarget::ThreadSettings);
+}

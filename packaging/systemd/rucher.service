@@ -1,0 +1,20 @@
+[Unit]
+Description=Rucher - serveur local pour agents de code
+Documentation=https://github.com/mattdef/rucher
+After=network.target
+
+[Service]
+Type=simple
+# Unité utilisateur (`systemctl --user`) : adapter le chemin si besoin
+# (installation système : /usr/local/bin/rucher, et retirer %h des chemins).
+ExecStart=%h/.cargo/bin/rucher serve --host 127.0.0.1 --port 7878 --log-file %h/.rucher/logs/rucher.log
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+# Pour un service système, décommenter et adapter :
+# User=rucher
+# Group=rucher
+# WorkingDirectory=/home/rucher
+
+[Install]
+WantedBy=default.target

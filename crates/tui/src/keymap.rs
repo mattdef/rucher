@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -485,6 +486,66 @@ pub fn config_dir() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|dirs| dirs.config_dir().join("rucher"))
 }
 
+/// Fichiers de configuration dont la modification est surveillee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ConfigChanges {
+    pub keybindings: bool,
+    pub theme: bool,
+}
+
+/// Surveille les mtimes de `keybindings.toml` et `theme.toml`.
+///
+/// Le veilleur prend un instantane des mtimes a la creation ; `poll()` signale
+/// les fichiers crees, supprimes ou modifies depuis l'appel precedent.
+#[derive(Debug, Clone)]
+pub struct ConfigWatch {
+    dir: Option<PathBuf>,
+    keybindings: Option<SystemTime>,
+    theme: Option<SystemTime>,
+}
+
+impl ConfigWatch {
+    pub fn new() -> Self {
+        Self::with_dir(config_dir())
+    }
+
+    pub fn with_dir(dir: Option<PathBuf>) -> Self {
+        let mut watch = Self {
+            dir,
+            keybindings: None,
+            theme: None,
+        };
+        watch.keybindings = watch.mtime("keybindings.toml");
+        watch.theme = watch.mtime("theme.toml");
+        watch
+    }
+
+    fn mtime(&self, name: &str) -> Option<SystemTime> {
+        let path = self.dir.as_ref()?.join(name);
+        std::fs::metadata(path)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+    }
+
+    pub fn poll(&mut self) -> ConfigChanges {
+        let keybindings = self.mtime("keybindings.toml");
+        let theme = self.mtime("theme.toml");
+        let changes = ConfigChanges {
+            keybindings: keybindings != self.keybindings,
+            theme: theme != self.theme,
+        };
+        self.keybindings = keybindings;
+        self.theme = theme;
+        changes
+    }
+}
+
+impl Default for ConfigWatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,5 +567,44 @@ mod tests {
         );
         assert_eq!(display_chord("shift+enter"), "Maj+Entrée");
         assert_eq!(display_chord("ctrl+k"), "Ctrl+K");
+    }
+
+    #[test]
+    fn config_watch_reports_created_modified_and_deleted_files() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rucher-tui-config-watch-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("creation du repertoire temporaire");
+
+        let mut watch = ConfigWatch::with_dir(Some(dir.clone()));
+        assert_eq!(watch.poll(), ConfigChanges::default());
+
+        let keybindings = dir.join("keybindings.toml");
+        let theme = dir.join("theme.toml");
+        std::fs::write(&keybindings, "[keys]\n").expect("ecriture keybindings.toml");
+        std::fs::write(&theme, "accent = \"#ffffff\"\n").expect("ecriture theme.toml");
+
+        let created = watch.poll();
+        assert!(created.keybindings);
+        assert!(created.theme);
+        assert_eq!(watch.poll(), ConfigChanges::default());
+
+        std::fs::remove_file(&theme).expect("suppression theme.toml");
+        let deleted = watch.poll();
+        assert!(!deleted.keybindings);
+        assert!(deleted.theme);
+        assert_eq!(watch.poll(), ConfigChanges::default());
+
+        std::fs::remove_file(&keybindings).expect("suppression keybindings.toml");
+        let deleted = watch.poll();
+        assert!(deleted.keybindings);
+        assert!(!deleted.theme);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

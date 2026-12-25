@@ -47,54 +47,41 @@ pub(super) fn draw_panel(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(paragraph, inner);
 }
 
-fn panel_hints(app: &App) -> Vec<Span<'static>> {
-    match app.panel {
-        Panel::None => Vec::new(),
-        Panel::Diff => key_hints_spans(
-            app,
-            &[
-                ("↑↓", "fichier"),
-                ("s", "scope"),
-                ("f", "filtre"),
-                ("Échap", ""),
-            ],
-        ),
-        Panel::Files => key_hints_spans(
-            app,
-            &[
-                ("↵", "ouvrir"),
-                ("e", "éditer"),
-                ("a", "joindre"),
-                ("o", "externe"),
-            ],
-        ),
-        Panel::Activity => key_hints_spans(
-            app,
-            &[
-                ("f", "filtre"),
-                ("Entrée", "diff"),
-                ("r", "recharger"),
-                ("Échap", ""),
-            ],
-        ),
-        Panel::Terminal => key_hints_spans(
-            app,
-            &[
-                ("Entrée", "activer"),
-                ("n", "nouveau"),
-                ("x", "fermer"),
-                ("Échap", ""),
-            ],
-        ),
-        Panel::Subagents => key_hints_spans(app, &[("Échap", "fermer le panneau")]),
-        Panel::Checkpoints => {
-            key_hints_spans(app, &[("Entrée", "rollback"), ("d", "diff"), ("Échap", "")])
-        }
-        Panel::Settings => key_hints_spans(
-            app,
-            &[("←→", "modifier"), ("s", "enregistrer"), ("Échap", "")],
-        ),
+pub(super) fn panel_hint_pairs(panel: Panel) -> &'static [(&'static str, &'static str)] {
+    match panel {
+        Panel::None => &[],
+        Panel::Diff => &[
+            ("↑↓", "fichier"),
+            ("s", "scope"),
+            ("f", "filtre"),
+            ("Échap", ""),
+        ],
+        Panel::Files => &[
+            ("↵", "ouvrir"),
+            ("e", "éditer"),
+            ("a", "joindre"),
+            ("o", "externe"),
+        ],
+        Panel::Activity => &[
+            ("f", "filtre"),
+            ("Entrée", "diff"),
+            ("r", "recharger"),
+            ("Échap", ""),
+        ],
+        Panel::Terminal => &[
+            ("Entrée", "activer"),
+            ("n", "nouveau"),
+            ("x", "fermer"),
+            ("Échap", ""),
+        ],
+        Panel::Subagents => &[("Échap", "fermer le panneau")],
+        Panel::Checkpoints => &[("Entrée", "rollback"), ("d", "diff"), ("Échap", "")],
+        Panel::Settings => &[("←→", "modifier"), ("s", "enregistrer"), ("Échap", "")],
     }
+}
+
+fn panel_hints(app: &App) -> Vec<Span<'static>> {
+    key_hints_spans(app, panel_hint_pairs(app.panel))
 }
 
 fn diff_lines(app: &App, inner_width: usize) -> Vec<Line<'static>> {

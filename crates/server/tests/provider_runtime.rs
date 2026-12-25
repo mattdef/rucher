@@ -101,6 +101,21 @@ impl TestRuntime {
     }
 }
 
+fn spawn_provider_workers(
+    store: &Store,
+    runtime: Arc<ProviderRuntime>,
+) -> rucher_server::WorkerHandles {
+    let worker = Arc::new(EffectWorker::new(
+        store.clone(),
+        runtime,
+        WorkerConfig {
+            lease_ms: 5_000,
+            poll_interval: Duration::from_millis(5),
+        },
+    ));
+    worker.spawn(CancellationToken::new())
+}
+
 async fn wait_for<F>(rx: &mut broadcast::Receiver<Notification>, predicate: F) -> Notification
 where
     F: Fn(&Notification) -> bool,
@@ -673,4 +688,245 @@ async fn unknown_or_unavailable_provider_fails_run_cleanly() {
     .await;
     assert_eq!(detail.messages.len(), 1);
     test.stop_all().await;
+}
+
+#[tokio::test]
+async fn provider_exit_mid_run_fails_run_and_next_turn_recovers() {
+    let scenario = FakeScenario {
+        turns: vec![
+            FakeTurn {
+                steps: vec![
+                    FakeStep::TextDelta {
+                        text: "partiel".to_owned(),
+                        delay_ms: 0,
+                    },
+                    FakeStep::Exit {
+                        code: Some(1),
+                        delay_ms: 0,
+                    },
+                ],
+            },
+            FakeTurn {
+                steps: vec![
+                    FakeStep::TextDelta {
+                        text: "récupéré".to_owned(),
+                        delay_ms: 0,
+                    },
+                    FakeStep::Complete {
+                        usage: None,
+                        delay_ms: 0,
+                    },
+                ],
+            },
+        ],
+    };
+    let test = TestRuntime::start(scenario).await;
+    let mut rx = test.orchestrator.subscribe();
+    let project_id = test.store.load_projections().await.unwrap().projects[0].id;
+    let thread_id = test.create_thread(project_id, "fake").await;
+
+    test.orchestrator
+        .send_message(thread_id, "Crash")
+        .await
+        .unwrap();
+    let notification = wait_for(&mut rx, |notification| {
+        notification.method == NotificationMethod::RunCompleted
+            && notification
+                .params_as::<RunCompleted>()
+                .is_ok_and(|payload| payload.run.status == RunStatus::Failed)
+    })
+    .await;
+    let failed = notification.params_as::<RunCompleted>().unwrap();
+    assert!(failed.message.is_none());
+    assert_eq!(
+        failed.run.error.as_deref(),
+        Some("provider exited (Some(1))")
+    );
+    let detail = wait_detail(&test.store, thread_id, |detail| {
+        detail.summary.status == ThreadStatus::Idle
+            && detail.runs.len() == 1
+            && detail.runs[0].status == RunStatus::Failed
+    })
+    .await;
+    assert!(detail.summary.active_run.is_none());
+    assert_eq!(detail.messages.len(), 1);
+
+    // La session provider est nettoyée après la sortie du process.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while test.runtime.active_sessions() != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session non nettoyée après sortie provider"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Le thread reste utilisable et le tour suivant consomme le scénario suivant.
+    test.orchestrator
+        .send_message(thread_id, "Reprise")
+        .await
+        .unwrap();
+    let notification = wait_for(&mut rx, |notification| {
+        notification.method == NotificationMethod::RunCompleted
+            && notification
+                .params_as::<RunCompleted>()
+                .is_ok_and(|payload| payload.run.status == RunStatus::Completed)
+    })
+    .await;
+    let completed = notification.params_as::<RunCompleted>().unwrap();
+    assert_eq!(completed.message.unwrap().content, "récupéré");
+    let detail = wait_detail(&test.store, thread_id, |detail| {
+        detail.summary.status == ThreadStatus::Idle
+            && detail.runs.len() == 2
+            && detail.runs.iter().all(|run| run.status.is_terminal())
+    })
+    .await;
+    assert_eq!(
+        detail.runs.iter().map(|run| run.status).collect::<Vec<_>>(),
+        vec![RunStatus::Failed, RunStatus::Completed]
+    );
+    test.stop_all().await;
+}
+
+#[tokio::test]
+async fn restart_recovers_inflight_provider_run_and_runs_queued_turn() {
+    let (dir, store, project) = temp_store();
+    store.insert_project(project.clone()).await.unwrap();
+    let registry = Arc::new(ProviderRegistry::with_fake(FakeScenario {
+        turns: vec![
+            FakeTurn {
+                steps: vec![
+                    FakeStep::PermissionRequest {
+                        id: "p-bloque".to_owned(),
+                        tool: "shell".to_owned(),
+                        detail: "attend une décision".to_owned(),
+                        delay_ms: 0,
+                    },
+                    FakeStep::Complete {
+                        usage: None,
+                        delay_ms: 0,
+                    },
+                ],
+            },
+            FakeTurn {
+                steps: vec![
+                    FakeStep::TextDelta {
+                        text: "après redémarrage".to_owned(),
+                        delay_ms: 0,
+                    },
+                    FakeStep::Complete {
+                        usage: None,
+                        delay_ms: 0,
+                    },
+                ],
+            },
+        ],
+    }));
+
+    // Première vie : un run attend une permission, un second tour est mis en file.
+    let orchestrator1 = Orchestrator::start(store.clone()).await.unwrap();
+    let runtime1 = Arc::new(ProviderRuntime::new(
+        Arc::clone(&registry),
+        orchestrator1.clone(),
+        store.clone(),
+    ));
+    let workers1 = spawn_provider_workers(&store, Arc::clone(&runtime1));
+    let mut rx1 = orchestrator1.subscribe();
+    let thread_id = orchestrator1
+        .create_thread(config(project.id, "fake"))
+        .await
+        .unwrap()
+        .thread_id;
+    orchestrator1
+        .send_message(thread_id, "Tour interrompu")
+        .await
+        .unwrap();
+    wait_for(&mut rx1, |notification| {
+        notification.method == NotificationMethod::PermissionRequested
+    })
+    .await;
+    let waiting = wait_detail(&store, thread_id, |detail| {
+        detail.summary.status == ThreadStatus::WaitingPermission
+    })
+    .await;
+    let run1 = waiting.summary.active_run.unwrap().id;
+    assert_eq!(waiting.pending_permissions.len(), 1);
+
+    let queued = orchestrator1
+        .send_message(thread_id, "Tour après redémarrage")
+        .await
+        .unwrap();
+    assert!(queued.queued);
+    let detail = store.load_thread_detail(thread_id).await.unwrap().unwrap();
+    assert_eq!(detail.runs.len(), 2);
+    let run2 = detail.runs[1].id;
+
+    // Crash simulé : on arrête workers et acteur sans annuler le run ni fermer
+    // proprement la session provider (le process mourrait sur un vrai crash).
+    workers1.shutdown().await;
+    orchestrator1.shutdown().await.unwrap();
+    drop(runtime1);
+
+    // Redémarrage sur la même base : run1 devient Interrupted, run2 est promu et
+    // démarre une nouvelle session provider qui consomme le tour suivant du scénario.
+    let orchestrator2 = Orchestrator::start(store.clone()).await.unwrap();
+    let mut rx2 = orchestrator2.subscribe();
+    let runtime2 = Arc::new(ProviderRuntime::new(
+        Arc::clone(&registry),
+        orchestrator2.clone(),
+        store.clone(),
+    ));
+    let workers2 = spawn_provider_workers(&store, Arc::clone(&runtime2));
+
+    let notification = wait_for(&mut rx2, |notification| {
+        notification.method == NotificationMethod::RunCompleted
+            && notification
+                .params_as::<RunCompleted>()
+                .is_ok_and(|payload| payload.run.id == run2)
+    })
+    .await;
+    let completed = notification.params_as::<RunCompleted>().unwrap();
+    assert_eq!(completed.run.status, RunStatus::Completed);
+    assert_eq!(completed.message.unwrap().content, "après redémarrage");
+
+    let detail = wait_detail(&store, thread_id, |detail| {
+        detail.summary.status == ThreadStatus::Idle
+            && detail.runs.iter().all(|run| run.status.is_terminal())
+    })
+    .await;
+    assert!(detail.summary.active_run.is_none());
+    assert!(detail.pending_permissions.is_empty());
+    assert_eq!(
+        detail
+            .runs
+            .iter()
+            .map(|run| (run.id, run.status))
+            .collect::<Vec<_>>(),
+        vec![(run1, RunStatus::Interrupted), (run2, RunStatus::Completed)]
+    );
+    let contents: Vec<_> = detail
+        .messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect();
+    assert_eq!(
+        contents,
+        vec![
+            "Tour interrompu",
+            "Tour après redémarrage",
+            "après redémarrage"
+        ]
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while runtime2.active_sessions() != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session provider non nettoyée après le tour"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    workers2.shutdown().await;
+    orchestrator2.shutdown().await.unwrap();
+    drop(dir);
 }

@@ -1017,6 +1017,39 @@ fn rollback_is_refused_when_provider_lacks_conversation_rollback() {
 }
 
 #[test]
+fn rewind_is_allowed_without_native_conversation_rollback() {
+    let mut config = config();
+    config.conversation_rollback = false;
+    let mut harness = Harness::with_thread_config(config);
+    let run1 = harness.send("Bonjour");
+    harness.complete_run(run1, "Terminé");
+    let run2 = harness.send("Encore");
+    harness.complete_run(run2, "Suite");
+
+    let second_user = harness
+        .state
+        .messages
+        .iter()
+        .filter(|message| message.role == MessageRole::User)
+        .nth(1)
+        .expect("second message utilisateur")
+        .id;
+    let events = harness.execute(Command::RewindThread {
+        from_message_id: second_user,
+        restore_files: false,
+    });
+    assert!(
+        matches!(
+            events.as_slice(),
+            [Event::ThreadRewound { from_message_id, .. }] if *from_message_id == second_user
+        ),
+        "événements inattendus: {events:?}"
+    );
+    assert_eq!(harness.state.messages.len(), 2);
+    assert!(harness.state.messages.iter().all(|m| m.id != second_user));
+}
+
+#[test]
 fn archive_thread_requires_idle_thread_and_blocks_future_commands() {
     let mut harness = Harness::with_thread();
     let run1 = harness.send("Bonjour");

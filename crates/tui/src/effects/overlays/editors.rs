@@ -1,0 +1,158 @@
+use super::*;
+
+pub(super) async fn handle_rename_key(app: &mut App, key: KeyEvent, client: &Client) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Esc => app.overlay = Overlay::None,
+        KeyCode::Backspace => {
+            app.rename.input.pop();
+        }
+        KeyCode::Char('u') if ctrl => app.rename.input.clear(),
+        KeyCode::Char(ch) if is_text_input(key.modifiers) => app.rename.input.push(ch),
+        KeyCode::Enter => {
+            let title = app.rename.input.trim().to_owned();
+            if title.is_empty() {
+                app.error("Titre vide");
+                return;
+            }
+            if let Some(thread) = app.selected_thread() {
+                let params = ThreadOrganizeParams {
+                    thread_id: thread.id,
+                    title: Some(title),
+                    ..Default::default()
+                };
+                match client
+                    .call(Method::ThreadOrganize, params_value(&params))
+                    .await
+                {
+                    Ok(value) => {
+                        if let Ok(summary) = serde_json::from_value::<ThreadSummary>(value) {
+                            upsert_thread(app, summary);
+                        }
+                        app.overlay = Overlay::None;
+                        app.success("Thread renommé");
+                    }
+                    Err(err) => app.error(format!("Renommage échoué: {err}")),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) async fn handle_review_comment_key(app: &mut App, key: KeyEvent, client: &Client) {
+    match key.code {
+        KeyCode::Esc => {
+            app.overlay = Overlay::None;
+            app.review_comment = None;
+        }
+        KeyCode::Tab => {
+            if let Some(state) = app.review_comment.as_mut() {
+                state.field = (state.field + 1) % 3;
+            }
+        }
+        KeyCode::BackTab => {
+            if let Some(state) = app.review_comment.as_mut() {
+                state.field = (state.field + 2) % 3;
+            }
+        }
+        KeyCode::Up | KeyCode::Left | KeyCode::Down | KeyCode::Right => {
+            let delta: i64 = match key.code {
+                KeyCode::Up | KeyCode::Left => -1,
+                _ => 1,
+            };
+            if let Some(state) = app.review_comment.as_mut() {
+                match state.field {
+                    0 => {
+                        let next = (i64::from(state.start_line) + delta).max(1) as u32;
+                        state.start_line = next.min(state.end_line);
+                    }
+                    1 => {
+                        state.end_line = (i64::from(state.end_line) + delta)
+                            .max(i64::from(state.start_line))
+                            as u32;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        KeyCode::Backspace => {
+            if let Some(state) = app.review_comment.as_mut()
+                && state.field == 2
+            {
+                state.comment.pop();
+            }
+        }
+        KeyCode::Char(ch) if is_text_input(key.modifiers) => {
+            if let Some(state) = app.review_comment.as_mut()
+                && state.field == 2
+            {
+                state.comment.push(ch);
+            }
+        }
+        KeyCode::Enter => {
+            if let Some(state) = app.review_comment.take() {
+                app.composer.chips.push(MessageAttachment::Quote {
+                    path: state.path,
+                    start_line: state.start_line,
+                    end_line: state.end_line,
+                    snippet: state.snippet,
+                    comment: if state.comment.trim().is_empty() {
+                        None
+                    } else {
+                        Some(state.comment.trim().to_owned())
+                    },
+                });
+                app.overlay = Overlay::None;
+                app.focus = Focus::Composer;
+                app.success("Commentaire ajouté au composer");
+            }
+        }
+        _ => {}
+    }
+    let _ = client;
+}
+
+pub(super) async fn handle_diff_find_key(app: &mut App, key: KeyEvent, client: &Client) {
+    match key.code {
+        KeyCode::Esc => app.overlay = Overlay::None,
+        KeyCode::Backspace => {
+            if let Some(find) = app.diff.find.as_mut() {
+                find.pop();
+            }
+        }
+        KeyCode::Char(ch) if is_text_input(key.modifiers) => {
+            app.diff.find.get_or_insert_with(String::new).push(ch);
+        }
+        KeyCode::Enter => {
+            app.overlay = Overlay::None;
+        }
+        _ => {}
+    }
+    let _ = client;
+}
+
+pub(super) async fn handle_transcript_search_key(app: &mut App, key: KeyEvent, client: &Client) {
+    match key.code {
+        KeyCode::Esc => app.overlay = Overlay::None,
+        KeyCode::Backspace => {
+            app.transcript_search_input.pop();
+        }
+        KeyCode::Char(ch) if is_text_input(key.modifiers) => {
+            app.transcript_search_input.push(ch);
+        }
+        KeyCode::Enter => {
+            let query = app.transcript_search_input.trim().to_owned();
+            if query.is_empty() {
+                app.transcript.search = None;
+            } else {
+                app.transcript.search = Some(query);
+                app.transcript.search_index = 0;
+                app.transcript.follow = false;
+            }
+            app.overlay = Overlay::None;
+        }
+        _ => {}
+    }
+    let _ = client;
+}

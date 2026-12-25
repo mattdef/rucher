@@ -413,10 +413,12 @@ fn rewind_thread(
     if state.has_active_run() || !state.queue.is_empty() {
         return Err(DomainError::ThreadBusy);
     }
-    let config = state.config.as_ref().ok_or(DomainError::ThreadNotCreated)?;
-    if !config.conversation_rollback {
-        return Err(DomainError::RollbackUnsupported);
+    if state.config.is_none() {
+        return Err(DomainError::ThreadNotCreated);
     }
+    // Le rewind est autorisé même sans rollback conversationnel natif du provider :
+    // le runtime reconstruit alors le contexte des messages restants à la session
+    // suivante (session provider invalidée côté serveur).
     if !state
         .messages
         .iter()

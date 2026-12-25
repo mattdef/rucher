@@ -1,9 +1,9 @@
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use rucher_protocol::{ModelInfo, ProviderCapabilities, ProviderInfo, SubagentStatus};
+use rucher_protocol::{ModelInfo, ProviderCapabilities, ProviderInfo, RuntimeMode, SubagentStatus};
 use rucher_providers::{
     FakeScenario, FakeStep, FakeTurn, Provider, ProviderError, ProviderEvent, ProviderFuture,
     ProviderRegistry, ProviderSession, StartSessionParams,
@@ -590,6 +590,160 @@ async fn pairing_flow_ws_auth_and_fake_run_over_rpc() {
         .unwrap_err();
     assert_eq!(denied["code"], -32001);
     let _ = &server.state;
+}
+
+/// Table de vérité des scopes RPC : toute méthode connue est classée et
+/// contrôlée (lecture seule vs opérateur), y compris l'endpoint admin HTTP.
+#[tokio::test]
+async fn rpc_scopes_are_enforced_for_every_known_method() {
+    const READ_METHODS: &[&str] = &[
+        "provider.list",
+        "provider.models",
+        "project.list",
+        "thread.list",
+        "thread.get",
+        "thread.search",
+        "thread.commits",
+        "thread.checkpointDiff",
+        "thread.diff",
+        "thread.queue.list",
+        "fs.list",
+        "fs.read",
+        "terminal.list",
+        "settings.get",
+        "activity.list",
+    ];
+    const OPERATE_METHODS: &[&str] = &[
+        "project.add",
+        "thread.create",
+        "thread.update",
+        "thread.send",
+        "thread.stop",
+        "thread.rollback",
+        "thread.archive",
+        "thread.unarchive",
+        "thread.organize",
+        "thread.fork",
+        "thread.rewind",
+        "thread.queue.edit",
+        "thread.queue.remove",
+        "thread.queue.promote",
+        "permission.respond",
+        "thread.commit",
+        "thread.push",
+        "thread.pr",
+        "fs.write",
+        "terminal.create",
+        "terminal.input",
+        "terminal.resize",
+        "terminal.close",
+        "settings.update",
+        "agent.restartSession",
+    ];
+    let mut classified: Vec<&str> = READ_METHODS
+        .iter()
+        .chain(OPERATE_METHODS)
+        .copied()
+        .chain(std::iter::once(rucher_protocol::method_names::INITIALIZE))
+        .collect();
+    classified.sort_unstable();
+    let mut expected = rucher_protocol::method_names::ALL.to_vec();
+    expected.sort_unstable();
+    assert_eq!(
+        classified, expected,
+        "chaque méthode RPC doit être classée read/operate (ou initialize)"
+    );
+
+    let server = start_server().await;
+    let read_token = server.state.auth.issue_token(Scopes::READ).unwrap();
+    let operate_token = server.state.auth.issue_token(Scopes::OPERATE).unwrap();
+
+    let mut read_ws = connect_ws(server.addr, &read_token).await.unwrap();
+    read_ws
+        .call("initialize", json!({"protocolVersion": 2}))
+        .await
+        .unwrap();
+    for method in READ_METHODS {
+        let result = read_ws.call(method, json!({})).await;
+        if let Err(error) = &result {
+            assert_ne!(
+                error["code"], -32001,
+                "méthode de lecture refusée pour un jeton read: {method} -> {error}"
+            );
+        }
+    }
+    for method in OPERATE_METHODS {
+        let error = read_ws.call(method, json!({})).await.expect_err(&format!(
+            "méthode d'écriture acceptée avec un jeton read: {method}"
+        ));
+        assert_eq!(
+            error["code"], -32001,
+            "code d'erreur inattendu pour {method} avec jeton read: {error}"
+        );
+    }
+
+    let mut operate_ws = connect_ws(server.addr, &operate_token).await.unwrap();
+    operate_ws
+        .call("initialize", json!({"protocolVersion": 2}))
+        .await
+        .unwrap();
+    for method in READ_METHODS.iter().chain(OPERATE_METHODS) {
+        let result = operate_ws.call(method, json!({})).await;
+        if let Err(error) = &result {
+            assert_ne!(
+                error["code"], -32001,
+                "méthode refusée pour un jeton operate: {method} -> {error}"
+            );
+        }
+    }
+
+    // Le scope admin reste réservé au jeton admin sur HTTP.
+    for token in [&read_token, &operate_token] {
+        let (status, _) = http_post(server.addr, "/admin/pairing-codes", Some(token), None).await;
+        assert_eq!(
+            status, 403,
+            "l'endpoint admin doit refuser un jeton non-admin"
+        );
+    }
+    let (status, _) = http_post(
+        server.addr,
+        "/admin/pairing-codes",
+        Some(&server.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn pairing_redeem_rate_limit_is_enforced_over_http() {
+    let server = start_server().await;
+    let invalid = json!({ "code": "AAAAAAAA" }).to_string();
+    for attempt in 1..=10 {
+        let (status, _) = http_post(server.addr, "/pair/redeem", None, Some(&invalid)).await;
+        assert_eq!(status, 401, "tentative {attempt} doit être rejetée en 401");
+    }
+    let (status, body) = http_post(server.addr, "/pair/redeem", None, Some(&invalid)).await;
+    assert_eq!(status, 429, "la 11e tentative doit être limitée: {body}");
+
+    // Même un code valide est refusé tant que la fenêtre de rate-limit est pleine.
+    let (status, body) = http_post(
+        server.addr,
+        "/admin/pairing-codes",
+        Some(&server.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let code = body["code"].as_str().unwrap().to_owned();
+    let (status, _) = http_post(
+        server.addr,
+        "/pair/redeem",
+        None,
+        Some(&json!({ "code": code }).to_string()),
+    )
+    .await;
+    assert_eq!(status, 429);
 }
 
 #[tokio::test]
@@ -1273,6 +1427,212 @@ async fn missing_project_directory_is_rejected_with_clear_error() {
             .contains("répertoire du projet introuvable"),
         "message: {update_err}"
     );
+}
+
+/// Provider ACP-like : reprise de session active, mais pas de rewind natif.
+#[derive(Clone, Default)]
+struct ContextProvider {
+    start_resume_ids: Arc<Mutex<Vec<Option<String>>>>,
+    prompts: Arc<Mutex<Vec<String>>>,
+}
+
+struct ContextSession {
+    events: tokio::sync::mpsc::UnboundedSender<ProviderEvent>,
+    prompts: Arc<Mutex<Vec<String>>>,
+}
+
+impl Provider for ContextProvider {
+    fn info(&self) -> ProviderInfo {
+        ProviderInfo {
+            id: "context".to_owned(),
+            name: "Contexte".to_owned(),
+            available: true,
+            detail: None,
+            capabilities: ProviderCapabilities {
+                models: vec![ModelInfo::new("ctx-1", "Context 1")],
+                resume: true,
+                permission_modes: vec![RuntimeMode::Auto],
+                steering: false,
+                conversation_rollback: false,
+                subagents: false,
+            },
+        }
+    }
+
+    fn start_session(
+        &self,
+        params: StartSessionParams,
+        events: tokio::sync::mpsc::UnboundedSender<ProviderEvent>,
+    ) -> ProviderFuture<'_, Result<Box<dyn ProviderSession>, ProviderError>> {
+        self.start_resume_ids
+            .lock()
+            .unwrap()
+            .push(params.resume_id.clone());
+        let prompts = Arc::clone(&self.prompts);
+        Box::pin(async move {
+            Ok(Box::new(ContextSession { events, prompts }) as Box<dyn ProviderSession>)
+        })
+    }
+}
+
+impl ProviderSession for ContextSession {
+    fn send_turn(&self, prompt: String) -> ProviderFuture<'_, Result<(), ProviderError>> {
+        Box::pin(async move {
+            self.prompts.lock().unwrap().push(prompt);
+            let _ = self.events.send(ProviderEvent::TextDelta("ok".to_owned()));
+            let _ = self
+                .events
+                .send(ProviderEvent::TurnCompleted { usage: None });
+            Ok(())
+        })
+    }
+
+    fn respond_permission(
+        &self,
+        _request_id: &str,
+        _decision: rucher_protocol::PermissionDecision,
+    ) -> ProviderFuture<'_, Result<(), ProviderError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn cancel(&self) -> ProviderFuture<'_, Result<(), ProviderError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn shutdown(&self) -> ProviderFuture<'_, Result<(), ProviderError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn resume_id(&self) -> Option<String> {
+        Some("ctx-native-session".to_owned())
+    }
+}
+
+#[tokio::test]
+async fn rewind_without_native_rollback_rebuilds_context_from_remaining_messages() {
+    let provider = Arc::new(ContextProvider::default());
+    let mut registry = ProviderRegistry::new();
+    registry.register(provider.clone());
+    let server = start_server_with_registry(registry).await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": 2}))
+        .await
+        .unwrap();
+    let project = ws
+        .call(
+            "project.add",
+            json!({"path": server.repo.path().to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+    let detail = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project["id"],
+                "title": "Context rewind",
+                "providerId": "context",
+                "modelId": "ctx-1",
+                "runtimeMode": "auto",
+                "useWorktree": false
+            }),
+        )
+        .await
+        .unwrap();
+    let thread_id = detail["id"].as_str().unwrap().to_owned();
+
+    for (index, content) in ["Premier", "Deuxième"].into_iter().enumerate() {
+        ws.call(
+            "thread.send",
+            json!({"threadId": thread_id, "content": content}),
+        )
+        .await
+        .unwrap();
+        ws.notification("run.completed", |params| {
+            params["run"]["status"] == "completed" && params["message"]["content"] == "ok"
+        })
+        .await;
+        let detail = wait_for_detail(&mut ws, &thread_id, |detail| {
+            detail["messages"].as_array().unwrap().len() == (index + 1) * 2
+        })
+        .await;
+        assert_eq!(
+            detail["messages"].as_array().unwrap().len(),
+            (index + 1) * 2
+        );
+    }
+    assert_eq!(
+        *provider.start_resume_ids.lock().unwrap(),
+        vec![None, Some("ctx-native-session".to_owned())]
+    );
+    let meta_key = format!("provider_session:{thread_id}");
+    assert!(
+        server
+            .state
+            .store
+            .get_meta(meta_key.clone())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let detail = ws
+        .call("thread.get", json!({"threadId": thread_id}))
+        .await
+        .unwrap();
+    let second_user = detail["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .nth(1)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rewound = ws
+        .call(
+            "thread.rewind",
+            json!({"threadId": thread_id, "fromMessageId": second_user, "restoreFiles": false}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rewound["messages"].as_array().unwrap().len(), 2);
+    assert!(
+        server
+            .state
+            .store
+            .get_meta(meta_key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    ws.call(
+        "thread.send",
+        json!({"threadId": thread_id, "content": "Troisième"}),
+    )
+    .await
+    .unwrap();
+    ws.notification("run.completed", |params| {
+        params["run"]["status"] == "completed" && params["message"]["content"] == "ok"
+    })
+    .await;
+    wait_for_detail(&mut ws, &thread_id, |detail| {
+        detail["messages"].as_array().unwrap().len() == 4
+    })
+    .await;
+
+    let starts = provider.start_resume_ids.lock().unwrap().clone();
+    assert_eq!(starts.len(), 3);
+    assert_eq!(starts[2], None, "la session provider doit repartir vierge");
+    let prompts = provider.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 3);
+    let last = prompts.last().unwrap();
+    assert!(last.starts_with("[Contexte des messages précédents]\n"));
+    assert!(last.contains("Utilisateur: Premier"));
+    assert!(last.contains("Assistant: ok"));
+    assert!(last.ends_with("Troisième"));
 }
 
 /// Provider lent pour vérifier que les requêtes WS ne bloquent pas la boucle.

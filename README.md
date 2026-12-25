@@ -15,10 +15,12 @@ RUCHER_FAKE_PROVIDER=1 rucher          # démarre un serveur local si besoin pui
 Autres commandes :
 
 ```sh
-rucher serve [--host 127.0.0.1] [--port 7878]
+rucher serve [--host 127.0.0.1] [--port 7878] [--log-file <chemin>] [--log-level info]
 rucher pair                              # génère un code de pairing local (TTL 5 min, usage unique)
 rucher attach <hôte:port> --pair <code>  # ou --token <jeton>
 rucher doctor                            # diagnostic actionnable (outils, config, auth, sandbox, suggestions)
+rucher doctor --json                     # même diagnostic en JSON structuré (scripting)
+rucher setup [--dry-run] [--force]       # détecte les agents et écrit config.toml
 rucher completions <bash|zsh|fish|powershell|elvish>  # script de complétion shell
 rucher project add <chemin>              # enregistre un dépôt Git ou un répertoire local (idempotent)
 rucher project list                      # liste les projets (type git/local)
@@ -37,6 +39,7 @@ Git **ou d'un répertoire local**).
 
 Configuration : `~/.config/rucher/config.toml` (voir [docs/config.md](docs/config.md)).
 Données : `~/.rucher` (base SQLite, `server.json`, worktrees). Sécurité : [docs/security.md](docs/security.md).
+Service, logs, accès distant et paquets : [docs/ops.md](docs/ops.md).
 
 ## TUI
 
@@ -46,7 +49,7 @@ voir [docs/tui.md](docs/tui.md).
 ## Architecture
 
 ```
-apps/rucher        binaire unique (serve, attach, pair, doctor)
+apps/rucher        binaire unique (serve, attach, pair, doctor, setup)
 crates/protocol    JSON-RPC 2.0 versionné (v2) et DTOs partagés
 crates/core        domaine pur : ThreadState, Command, decide, Event, Effect
 crates/store       SQLite (WAL, migrations, projections, outbox, rétention)
@@ -65,6 +68,10 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo audit                    # base RustSec (dépendances)
+cargo deny check               # licences, bans, sources et avis RustSec (deny.toml)
+cargo bench -p rucher-core --bench decide -- --quick
+cargo bench -p rucher-store --bench store -- --quick
+cargo bench -p rucher-tui --bench markdown -- --quick   # micro-benchmarks criterion
 bash scripts/real-provider-smoke.sh   # sondes réelles installées (catalogues/handshakes)
 RUCHER_SMOKE_TURNS=1 bash scripts/real-provider-smoke.sh  # + tours LLM simples
 cargo run -p rucher -- --version
@@ -76,18 +83,25 @@ Prérequis : Rust stable `1.99.1` (épinglé par `rust-toolchain.toml` et lu par
 
 - Version `0.2.0` : protocole v2, TUI parité cœur, providers ACP (OpenCode, Mistral Vibe)
   et Codex avec catalogue dynamique, sous-agents et stderr dans l'activité, rollback
-  conversationnel natif Codex, terminal PTY serveur.
+  conversationnel natif Codex, rewind ACP par reconstruction de contexte borné, terminal
+  PTY serveur.
 - Expérience : streaming throttlé (deltas bufferisés au tick 120 ms + cache Markdown par
-  run), ouverture externe des fichiers (`o` dans le panneau Fichiers), `rucher doctor`
-  actionnable (auth providers, sandbox Windows, suggestions), archives précompilées +
-  complétions shell + `cargo binstall`.
-- Limites principales : pas de rewind conversationnel natif ACP ; Codex `Auto` nécessite un
-  sandbox Windows configuré (échec explicite sinon, `FullAccess` disponible) ; le prompt
-  Mistral Vibe dépend de l'offre Mistral du compte ; voir [docs/status.md](docs/status.md)
-  pour l'état détaillé, les validations réelles et [docs/tui.md](docs/tui.md#limites-connues)
-  pour les limites de la TUI.
-- CI Linux + Windows sur toolchain épinglée, `cargo audit`, smoke tests réels optionnels
-  (`workflow_dispatch` self-hosted) ; macOS best-effort non couvert par la CI.
+  run), ouverture externe des fichiers (`o` dans le panneau Fichiers), aide contextuelle et
+  rechargement à chaud de `theme.toml`/`keybindings.toml`, `rucher setup` (config
+  automatique), `rucher doctor [--json]` actionnable (auth providers, sandbox Windows,
+  suggestions), benchmarks `criterion`, archives précompilées + complétions shell +
+  `cargo binstall`.
+- Limites principales : pas de rollback checkpoint conversationnel natif ACP (le rewind de
+  messages fonctionne par reconstruction de contexte ; le rollback de checkpoint reste
+  réservé aux providers avec rollback natif) ; Codex `Auto` nécessite un sandbox Windows
+  configuré (échec explicite sinon, `FullAccess` disponible) ; le prompt Mistral Vibe
+  dépend de l'offre Mistral du compte ; voir [docs/status.md](docs/status.md) pour l'état
+  détaillé, les validations réelles et [docs/tui.md](docs/tui.md#limites-connues) pour les
+  limites de la TUI.
+- CI Linux + Windows sur toolchain épinglée, `cargo audit`, `cargo deny`, couverture
+  informative et smoke tests réels optionnels (`workflow_dispatch` self-hosted) ; macOS
+  best-effort non couvert par la CI. Releases : archives + `SHA256SUMS` + bundle de
+  manifestes Homebrew/Scoop/winget/AUR (`docs/ops.md`).
 
 ## Licence
 

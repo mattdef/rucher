@@ -1,0 +1,140 @@
+use super::*;
+
+pub(super) fn request_catalog(app: &mut App, client: &Client, target: CatalogTarget) {
+    let Some(tx) = app.catalog_tx.as_ref().cloned() else {
+        return;
+    };
+    let (provider_index, project_id) = match target {
+        CatalogTarget::NewThread => {
+            if app.providers.get(app.new_thread.provider).is_none() {
+                return;
+            }
+            let Some(project) = app.projects.get(app.new_thread.project) else {
+                return;
+            };
+            (app.new_thread.provider, project.id)
+        }
+        CatalogTarget::ThreadSettings => {
+            if app.providers.get(app.thread_settings.provider).is_none() {
+                return;
+            }
+            let Some(detail) = app.detail.as_ref() else {
+                return;
+            };
+            (app.thread_settings.provider, detail.summary.project_id)
+        }
+    };
+    let Some(provider) = app.providers.get(provider_index) else {
+        return;
+    };
+    let provider_id = provider.id.clone();
+    match target {
+        CatalogTarget::NewThread => {
+            app.catalog_request_id = app.catalog_request_id.wrapping_add(1);
+            app.new_thread.request_id = app.catalog_request_id;
+            app.new_thread.catalog_error = None;
+            app.catalog_loading = true;
+        }
+        CatalogTarget::ThreadSettings => {
+            app.catalog_request_id = app.catalog_request_id.wrapping_add(1);
+            app.thread_settings.request_id = app.catalog_request_id;
+            app.thread_settings.catalog_error = None;
+            app.thread_settings.loading = true;
+        }
+    }
+    let request_id = app.catalog_request_id;
+    let client = client.clone();
+    tokio::spawn(async move {
+        let result = fetch_json::<ProviderModelsResult>(
+            &client,
+            Method::ProviderModels,
+            Some(json!({ "providerId": provider_id, "projectId": project_id })),
+        )
+        .await
+        .map(|result| result.models);
+        let _ = tx.send(CatalogFetch {
+            target,
+            request_id,
+            result,
+        });
+    });
+}
+
+pub(super) fn apply_catalog(app: &mut App, fetch: CatalogFetch) {
+    match fetch.target {
+        CatalogTarget::NewThread => {
+            if fetch.request_id != app.new_thread.request_id {
+                return;
+            }
+            app.catalog_loading = false;
+            match fetch.result {
+                Ok(models) if !models.is_empty() => {
+                    app.new_thread.catalog_error = None;
+                    let previous_model_id = app
+                        .models_for_provider()
+                        .get(app.new_thread.model)
+                        .map(|model| model.id.clone());
+                    let previous_variant_id = app.selected_model_variant();
+                    app.new_thread_models = models;
+                    let models = &app.new_thread_models;
+                    app.new_thread.model = previous_model_id
+                        .and_then(|id| models.iter().position(|model| model.id == id))
+                        .unwrap_or(0);
+                    let choices = app.variant_choices();
+                    app.new_thread.variant = previous_variant_id
+                        .and_then(|id| {
+                            choices.iter().position(|(candidate, _)| {
+                                candidate.as_deref() == Some(id.as_str())
+                            })
+                        })
+                        .unwrap_or(0);
+                }
+                Ok(_) => {
+                    let message =
+                        "Catalogue de modèles vide : modèles statiques utilisés".to_owned();
+                    app.new_thread.catalog_error = Some(message.clone());
+                    app.info(message);
+                }
+                Err(err) => {
+                    let detail = err.strip_prefix("RPC error: ").unwrap_or(&err);
+                    let message = format!("Catalogue modèles indisponible : {detail}");
+                    app.new_thread.catalog_error = Some(message.clone());
+                    app.error(message);
+                }
+            }
+        }
+        CatalogTarget::ThreadSettings => {
+            if fetch.request_id != app.thread_settings.request_id {
+                return;
+            }
+            app.thread_settings.loading = false;
+            match fetch.result {
+                Ok(models) if !models.is_empty() => {
+                    app.thread_settings.catalog_error = None;
+                    app.thread_settings.models = models;
+                    app.thread_settings.model = app
+                        .thread_settings
+                        .model
+                        .min(app.thread_settings.models.len().saturating_sub(1));
+                    let choices = app.settings_variant_choices();
+                    app.thread_settings.variant = app
+                        .thread_settings
+                        .variant
+                        .min(choices.len().saturating_sub(1));
+                }
+                Ok(_) => {
+                    let message =
+                        "Catalogue de modèles vide : modèles statiques utilisés".to_owned();
+                    app.thread_settings.catalog_error = Some(message.clone());
+                    app.info(message);
+                }
+                Err(err) => {
+                    let detail = err.strip_prefix("RPC error: ").unwrap_or(&err);
+                    let message = format!("Catalogue modèles indisponible : {detail}");
+                    app.thread_settings.catalog_error = Some(message.clone());
+                    app.error(message);
+                }
+            }
+        }
+    }
+}

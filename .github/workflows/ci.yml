@@ -35,6 +35,35 @@ jobs:
           tool: cargo-audit
       - run: cargo audit
 
+  # Politique licences / bans / sources / avis RustSec (voir deny.toml).
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  # Couverture de tests : informative (aucun seuil bloquant pour l'instant),
+  # résumé dans le job summary et rapport LCOV en artefact.
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: Installer llvm-tools-preview
+        run: rustup component add llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Mesurer la couverture
+        run: cargo llvm-cov --workspace --lcov --output-path target/coverage/lcov.info
+      - name: Résumé de couverture
+        run: cargo llvm-cov report --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-lcov
+          path: target/coverage/lcov.info
+
   # Smoke tests réels (catalogues/handshakes, sans tour LLM par défaut) :
   # uniquement sur dispatch manuel et si le dépôt expose un runner self-hosted
   # avec les agents installés/authentifiés (variable RUCHER_REAL_PROVIDERS=1).

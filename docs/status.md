@@ -19,33 +19,67 @@ du README pour le garder lisible.
   (session disparue ou non matérialisée, ex. Vibe avant le premier message), repli sur
   `session/new` au lieu de bloquer le thread. Rollback conversationnel : Codex natif via
   `thread/revert` (nombre de tours calculé depuis checkpoint/messages) ; ACP sans rewind
-  natif (`conversation_rollback = false`).
+  natif (`conversation_rollback = false`) : `thread.rewind` reste disponible et invalide
+  la session provider, la suivante repart vierge avec le contexte borné des messages
+  restants (handoff).
 - Archivage RPC `thread.archive`, purge des vieux checkpoints (10/thread) et des effets
   outbox terminés ; stderr provider remonté dans l'activité (`ActivityKind::ProviderStderr`,
   plafonné à 100 lignes/run, en plus de l'anneau borné de 200 lignes).
 - CI : `ubuntu-latest` et `windows-latest` (fmt, clippy `-D warnings`, tests, build release)
-  sur la toolchain épinglée lue depuis `rust-toolchain.toml` ; job `cargo audit` ;
+  sur la toolchain épinglée lue depuis `rust-toolchain.toml` ; jobs `cargo audit`,
+  `cargo deny check` (licences/bans/sources/avis, `deny.toml`) et couverture informative
+  (`cargo llvm-cov`, résumé + LCOV en artefact) ;
   `macos-latest` retiré de la matrice (jobs annulés par l'infrastructure, aucune couverture
   réelle) — support macOS best-effort non testé en CI. Job manuel `workflow_dispatch`
   (`RUCHER_REAL_PROVIDERS=1`, runner self-hosted) exécutant `scripts/real-provider-smoke.sh`.
 - Distribution : workflow `release.yml` sur tag `v*` (ou dispatch manuel) produisant des
   archives `rucher-<version>-<target>.tgz` / `.zip` pour Linux x64, Windows x64, macOS
   arm64/x64, avec binaire, `completions/` (bash, zsh, fish, powershell, elvish), README et
-  LICENSE ; métadonnées `[package.metadata.binstall]` pour
+  LICENSE ; `SHA256SUMS` (vérifié en CI) et bundle
+  `rucher-<version>-packaging.tar.gz` avec manifestes Homebrew, Scoop, winget et AUR
+  générés par `scripts/render-package-manifests.sh` (publication vers les index externes
+  manuelle, voir `docs/ops.md`) ; métadonnées `[package.metadata.binstall]` pour
   `cargo binstall --manifest-path apps/rucher/Cargo.toml rucher` et sous-commande
   `rucher completions <shell>`.
+- Exploitation : `rucher serve` journalise via `tracing` (stderr par défaut, `--log-file`
+  avec rotation quotidienne UTC et 14 fichiers conservés, `--log-level` /
+  `RUCHER_LOG` / `RUCHER_LOG_FILE`), arrêt gracieux SIGINT + SIGTERM (Unix) ; modèles
+  systemd (`packaging/systemd/rucher.service`) et tâche planifiée Windows
+  (`packaging/windows/install-rucher-task.ps1`) ; documentation service, accès distant
+  (SSH/reverse proxy TLS) et export de diagnostic (`rucher doctor --json`) dans
+  `docs/ops.md`.
 - Onboarding : `rucher doctor` vérifie outils (`git`/`gh`), config TOML, providers
   disponibles, authentification (clé `MISTRAL_API_KEY` dans l'env ou `~/.vibe/.env`,
   `~/.codex/auth.json`, `opencode auth list`), sonde `windowsSandbox/readiness` du Codex
   sur Windows, détecte les agents installés non configurés, et affiche une section
-  « Suggestions » actionnable.
+  « Suggestions » actionnable. `rucher doctor --json` expose le même rapport structuré
+  (scripting). `rucher setup [--dry-run] [--force]` détecte les agents installés et écrit
+  `config.toml` (sans écraser sans `--force`, écriture atomique), puis affiche les étapes
+  d'auth/sandbox restantes.
 - UX streaming : deltas `run.delta` bufferisés par run et appliqués au tick (120 ms) ;
   cache de rendu Markdown par run pour le message en cours.
-- Fiabilité : verrous `Mutex` récupérés en cas de poison (serveur + providers), aucun
-  `unwrap`/`expect`/`unreachable!` sur les chemins de requête, erreurs RNG propagées
-  proprement, DACL Windows sur les fichiers de jetons, tests de propriétés déterministes
-  sur `decide()` (16 séquences × 250 commandes, invariants + déterminisme) et sur les
-  enveloppes JSON-RPC, fuzz léger de la connexion WebSocket.
+- UX TUI : aide contextuelle `?` selon le focus/panneau courant (touches effectives de
+  `keybindings.toml`) ; rechargement à chaud de `theme.toml` et `keybindings.toml`
+  (surveillance des mtimes, au plus une vérification par seconde, toast de confirmation).
+- Performance : benchmarks `criterion` dans `crates/core/benches/decide.rs`,
+  `crates/store/benches/store.rs` et `crates/tui/benches/markdown.rs` (ex.
+  `cargo bench -p rucher-core --bench decide -- --quick`, et de même pour
+  `rucher-store --bench store` et `rucher-tui --bench markdown`).
+- Fiabilité : verrous `Mutex` récupérés en cas de poison (serveur + providers + client +
+  vcs), aucun `unwrap`/`expect`/`unreachable!` sur les chemins de requête, erreurs RNG
+  propagées proprement, DACL Windows sur les fichiers de jetons, tests de propriétés
+  déterministes sur `decide()` (16 séquences × 250 commandes, invariants + déterminisme)
+  et sur les enveloppes JSON-RPC, fuzz léger de la connexion WebSocket ; tests de sortie
+  provider en plein run et de reprise après redémarrage (run orphelin interrompu, tour en
+  file promu).
+- Sécurité : `fs.*` durci et testé (traversées `..`/absolu/lecteur/NUL, noms réservés
+  Windows et flux alternatifs, liens symboliques et jonctions hors workspace ignorés par
+  `fs.list`, casse Windows) ; test table-driven des scopes `read`/`operate` sur toutes
+  les méthodes RPC et du scope `admin` HTTP ; rate-limit `/pair/redeem` vérifié en HTTP
+  (401 puis 429) ; test de capture `tracing` (jetons, codes de pairing, jeton invalide et
+  clé API factice absents des logs) ayant conduit à plafonner `tungstenite` /
+  `tokio_tungstenite` à `warn` (leurs traces de handshake incluent l'en-tête
+  `Authorization`).
 
 ## Providers : validations réelles
 
@@ -87,6 +121,9 @@ du README pour le garder lisible.
 
 ## Limites connues
 
+- Le rollback de checkpoint conversationnel reste limité aux providers avec rollback
+  natif (Codex, fake) ; pour ACP, `thread.rewind` fonctionne par reconstruction de contexte
+  mais le rollback de checkpoint est refusé (`RollbackUnsupported`).
 - Voir [docs/tui.md](tui.md#limites-connues) pour les limites de la TUI (parité cœur hors
   périmètre, modes de permission, sous-agents, rendu Markdown).
 - `cargo audit` : deux avertissements « unmaintained » transitifs (bincode, yaml-rust via

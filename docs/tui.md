@@ -73,8 +73,12 @@ La TUI couvre le cœur du pilotage d'agents :
   dans la barre de statut, écran Paramètres (défauts de nouveau thread, providers, chemins,
   redémarrage de session agent).
 - **Personnalisation** : `~/.config/rucher/keybindings.toml` (`[keys] action = "ctrl+k"`),
-  `~/.config/rucher/theme.toml` (couleurs), respect de `NO_COLOR`, toasts, confirmations et
-  notifications optionnelles (`RUCHER_TUI_BELL=1`).
+  `~/.config/rucher/theme.toml` (couleurs), rechargement à chaud des deux fichiers (sans
+  relancer la TUI), respect de `NO_COLOR`, toasts, confirmations et notifications
+  optionnelles (`RUCHER_TUI_BELL=1`).
+- **Aide contextuelle** : `?` affiche en tête de l'aide les raccourcis du contexte courant
+  (panneau ouvert, liste des threads, transcript, composer), avec les touches effectives
+  de `keybindings.toml`, puis la liste complète des actions.
 
 ### Keybindings principaux (défauts)
 
@@ -113,5 +117,9 @@ La TUI couvre le cœur du pilotage d'agents :
 - Streaming throttlé : les deltas `run.delta` sont bufferisés et appliqués au tick TUI
   (120 ms), et le message en cours est mis en cache Markdown par run ; un burst de
   deltas ne déclenche plus un re-parsing complet par delta.
+- Rewind : pour les providers sans rewind natif (ACP : OpenCode, Vibe), `rewind` tronque
+  les messages côté domaine et invalide la session provider ; le tour suivant reçoit un
+  contexte borné des messages restants. Le rollback de checkpoint conversationnel reste
+  limité aux providers avec rollback natif (Codex, fake).
 - Panneau Fichiers : `o` ouvre le fichier sélectionné avec l'application système par
   défaut (preview externe images/PDF/HTML), `Entrée` l'affiche dans la TUI, `e` l'édite.

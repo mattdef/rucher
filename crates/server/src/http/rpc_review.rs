@@ -161,8 +161,12 @@ pub(super) async fn dispatch(
                     .await
                     .map_err(vcs_error)?;
             }
+            let native_rollback = state
+                .registry
+                .get(&detail.summary.provider_id)
+                .is_some_and(|provider| provider.info().capabilities.conversation_rollback);
             if let Some(provider) = state.registry.get(&detail.summary.provider_id)
-                && provider.info().capabilities.conversation_rollback
+                && native_rollback
             {
                 let cutoff = target
                     .run_id
@@ -201,6 +205,13 @@ pub(super) async fn dispatch(
                 )
                 .await
                 .map_err(orchestrator_error)?;
+            if !native_rollback {
+                // Pas de rewind natif côté provider (ex. ACP) : la prochaine session
+                // repart d'une conversation vierge et reçoit le contexte borné des
+                // messages restants (handoff) au lieu de recharger l'ancienne session.
+                let key = format!("provider_session:{}", params.thread_id);
+                state.store.delete_meta(key).await.map_err(store_error)?;
+            }
             let detail = thread_detail(state, params.thread_id).await?;
             to_value(&detail)
         }

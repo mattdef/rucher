@@ -14,7 +14,16 @@ pub fn resolve_workspace_path(root: &Path, relative: &str) -> Result<PathBuf, St
     let root_canonical = root
         .canonicalize()
         .map_err(|err| format!("workspace introuvable: {err}"))?;
+    if relative.contains('\0') {
+        return Err("chemin invalide".to_owned());
+    }
     let clean = relative.trim().replace('\\', "/");
+    // Refuse aussi les chemins à lecteur Windows (`C:...`) sur toutes les
+    // plateformes pour un comportement identique et testable sous Unix.
+    if clean.len() >= 2 && clean.as_bytes()[0].is_ascii_alphabetic() && clean.as_bytes()[1] == b':'
+    {
+        return Err("chemin absolu refusé".to_owned());
+    }
     let candidate = if clean.is_empty() || clean == "." {
         root_canonical.clone()
     } else {
@@ -22,11 +31,22 @@ pub fn resolve_workspace_path(root: &Path, relative: &str) -> Result<PathBuf, St
         if path.is_absolute() {
             return Err("chemin absolu refusé".to_owned());
         }
-        if path
-            .components()
-            .any(|component| matches!(component, Component::ParentDir | Component::Prefix(_)))
-        {
+        if path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::Prefix(_) | Component::RootDir
+            )
+        }) {
             return Err("chemin hors workspace refusé".to_owned());
+        }
+        #[cfg(windows)]
+        for component in path.components() {
+            if let Component::Normal(part) = component {
+                let part = part.to_string_lossy();
+                if part.contains(':') || is_windows_reserved_name(&part) {
+                    return Err("nom de chemin refusé".to_owned());
+                }
+            }
         }
         root_canonical.join(path)
     };
@@ -45,6 +65,40 @@ pub fn resolve_workspace_path(root: &Path, relative: &str) -> Result<PathBuf, St
         return Err("chemin hors workspace refusé".to_owned());
     }
     Ok(candidate)
+}
+
+/// Noms de périphériques réservés Windows (`CON`, `NUL`, `COM1`, …) : `foo.txt`
+/// et `foo` sont refusés car Windows les résout vers le périphérique.
+fn is_windows_reserved_name(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or(component)
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0')
+}
+
+/// Vrai pour un lien symbolique ou un point de réparation Windows (jonction,
+/// montage) : ces entrées ne sont ni suivies ni listées récursivement.
+fn is_link_or_reparse(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 pub fn list_entries(
@@ -71,15 +125,26 @@ pub fn list_entries(
             }
             let path = child.path();
             let name = child.file_name().to_string_lossy().into_owned();
-            if name == ".git" || name == "node_modules" || name == "target" {
+            if name.eq_ignore_ascii_case(".git")
+                || name.eq_ignore_ascii_case("node_modules")
+                || name.eq_ignore_ascii_case("target")
+            {
                 continue;
             }
-            let metadata = match child.metadata() {
+            let metadata = match std::fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
                 Err(_) => continue,
             };
+            if is_link_or_reparse(&metadata) {
+                continue;
+            }
             if metadata.is_dir() {
-                stack.push(path.clone());
+                // Ceinture et bretelles : même sans attribut de réparation, un
+                // répertoire dont la cible canonique sort du workspace est ignoré.
+                match std::fs::canonicalize(&path) {
+                    Ok(canonical) if canonical.starts_with(&base) => stack.push(path.clone()),
+                    _ => continue,
+                }
             }
             let relative = path
                 .strip_prefix(&base)
@@ -231,14 +296,107 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    #[cfg(unix)]
+    fn create_dir_link(link: &Path, target: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[cfg(windows)]
+    fn create_dir_link(link: &Path, target: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn create_dir_link(_link: &Path, _target: &Path) -> bool {
+        false
+    }
+
     #[test]
     fn rejects_traversal_and_absolute_paths() {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("ok.txt"), "ok").unwrap();
         assert!(resolve_workspace_path(dir.path(), "ok.txt").is_ok());
-        assert!(resolve_workspace_path(dir.path(), "../escape.txt").is_err());
-        assert!(resolve_workspace_path(dir.path(), "a/../../escape.txt").is_err());
-        assert!(resolve_workspace_path(dir.path(), "C:\\Windows\\win.ini").is_err());
+        for bad in [
+            "../escape.txt",
+            "a/../../escape.txt",
+            "a/../b.txt",
+            "..\\escape.txt",
+            "/etc/passwd",
+            "\\\\server\\share\\file.txt",
+            "C:\\Windows\\win.ini",
+            "C:relative.txt",
+            "bad\0name.txt",
+        ] {
+            assert!(
+                resolve_workspace_path(dir.path(), bad).is_err(),
+                "chemin accepté à tort: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn symlink_or_junction_cannot_escape_workspace() {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+        let link = dir.path().join("escape");
+        if !create_dir_link(&link, outside.path()) {
+            eprintln!("création du lien/junction impossible sur cette machine : test ignoré");
+            return;
+        }
+        assert!(resolve_workspace_path(dir.path(), "escape").is_err());
+        assert!(resolve_workspace_path(dir.path(), "escape/secret.txt").is_err());
+        assert!(read_file(dir.path(), "escape/secret.txt", 1024).is_err());
+        assert!(write_file(dir.path(), "escape/new.txt", "x", None, 1024).is_err());
+        let entries = list_entries(dir.path(), None, 100).unwrap();
+        assert!(
+            entries
+                .iter()
+                .all(|entry| !entry.path.starts_with("escape") && entry.name != "secret.txt"),
+            "le lien a fuité hors du workspace: {entries:?}"
+        );
+        assert!(!outside.path().join("new.txt").exists());
+    }
+
+    #[test]
+    fn windows_reserved_names_are_detected() {
+        for name in ["CON", "nul.txt", "PRN", "AUX.log", "COM1", "lpt9.txt"] {
+            assert!(
+                is_windows_reserved_name(name),
+                "nom réservé non détecté: {name}"
+            );
+        }
+        for name in ["console.txt", "com0", "com10", "lpt", "normal.md"] {
+            assert!(!is_windows_reserved_name(name), "faux positif: {name}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reserved_names_and_alternate_streams_are_rejected() {
+        let dir = TempDir::new().unwrap();
+        for bad in ["NUL", "con.txt", "COM1", "LPT9.log", "file.txt:stream"] {
+            assert!(
+                resolve_workspace_path(dir.path(), bad).is_err(),
+                "chemin Windows dangereux accepté: {bad}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_mixed_case_paths_stay_inside_workspace() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("MixedCase.TXT"), "ok").unwrap();
+        let resolved = resolve_workspace_path(dir.path(), "mixedcase.txt").unwrap();
+        assert!(resolved.starts_with(dir.path().canonicalize().unwrap()));
+        let read = read_file(dir.path(), "MIXEDCASE.TXT", 1024).unwrap();
+        assert_eq!(read.content, "ok");
     }
 
     #[test]
