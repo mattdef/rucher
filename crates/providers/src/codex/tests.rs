@@ -618,6 +618,135 @@ async fn real_codex_tool_command_on_machine() {
     );
 }
 
+#[tokio::test]
+async fn fixture_windows_sandbox_not_ready_fails_before_thread_start() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_request(&mut agent_lines).await;
+        assert_eq!(init["method"], "initialize");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{}}),
+        )
+        .await;
+        let readiness = read_request(&mut agent_lines).await;
+        assert_eq!(readiness["method"], "windowsSandbox/readiness");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":readiness["id"],"result":{"status":"notConfigured"}}),
+        )
+        .await;
+    });
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let result =
+        CodexSession::connect_inner(connection(client_stream), None, tx, &params(None), true).await;
+    let err = match result {
+        Ok(_) => panic!("sandbox non configuré doit échouer"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("notConfigured"), "message: {err}");
+    assert!(err.contains("FullAccess"), "message: {err}");
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_windows_sandbox_ready_allows_auto_session() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_request(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{}}),
+        )
+        .await;
+        let readiness = read_request(&mut agent_lines).await;
+        assert_eq!(readiness["method"], "windowsSandbox/readiness");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":readiness["id"],"result":{"status":"ready"}}),
+        )
+        .await;
+        let start = read_request(&mut agent_lines).await;
+        assert_eq!(start["method"], "thread/start");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":start["id"],"result":{"thread":{"id":"thread-1"}}}),
+        )
+        .await;
+    });
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session =
+        CodexSession::connect_inner(connection(client_stream), None, tx, &params(None), true)
+            .await
+            .expect("sandbox prêt");
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn rollback_thread_lists_turns_and_reverts_before_requested_turn() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_request(&mut agent_lines).await;
+        assert_eq!(init["method"], "initialize");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{}}),
+        )
+        .await;
+        let list = read_request(&mut agent_lines).await;
+        assert_eq!(list["method"], "thread/turns/list");
+        assert_eq!(list["params"]["threadId"], "thread-1");
+        assert_eq!(list["params"]["limit"], 2);
+        assert_eq!(list["params"]["sortDirection"], "desc");
+        write_json(
+            &mut agent_out,
+            &json!({
+                "jsonrpc":"2.0","id":list["id"],"result":{
+                    "data":[{"id":"turn-3"},{"id":"turn-2"},{"id":"turn-1"}],
+                    "nextCursor": null
+                }
+            }),
+        )
+        .await;
+        let revert = read_request(&mut agent_lines).await;
+        assert_eq!(revert["method"], "thread/revert");
+        assert_eq!(revert["params"]["threadId"], "thread-1");
+        assert_eq!(revert["params"]["beforeTurnId"], "turn-2");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":revert["id"],"result":{}}),
+        )
+        .await;
+    });
+    let RpcConnection { client, .. } = connection(client_stream);
+    rollback_thread(&client, "thread-1", 2).await.unwrap();
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn rollback_thread_ignores_unmaterialized_thread() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_request(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{}}),
+        )
+        .await;
+        let list = read_request(&mut agent_lines).await;
+        assert_eq!(list["method"], "thread/turns/list");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":list["id"],"error":{"code":-32600,"message":"thread x is not materialized yet"}}),
+        )
+        .await;
+    });
+    let RpcConnection { client, .. } = connection(client_stream);
+    rollback_thread(&client, "thread-x", 1).await.unwrap();
+    agent.await.unwrap();
+}
+
 #[test]
 fn codex_provider_defaults_to_app_server_and_reports_unavailable() {
     let provider = CodexProvider::new("rucher-codex-inexistant-xyz", Vec::new());

@@ -67,6 +67,7 @@ async fn fixture_streams_updates_tools_and_permission_request() {
         let init = read_json(&mut agent_lines).await;
         assert_eq!(init["method"], "initialize");
         assert_eq!(init["params"]["protocolVersion"], 1);
+        assert_eq!(init["params"]["clientCapabilities"]["subagents"], json!({}));
         write_json(
             &mut agent_out,
             &json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}),
@@ -97,6 +98,8 @@ async fn fixture_streams_updates_tools_and_permission_request() {
             json!({"sessionId":"sess-1","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Lire README","kind":"read"}}),
             json!({"sessionId":"sess-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"in_progress"}}),
             json!({"sessionId":"sess-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}}),
+            json!({"sessionId":"sess-1","update":{"sessionUpdate":"subagent_update","sessionId":"child-1","title":"Explorateur","description":"Explore le dépôt","state":{"state":"running"}}}),
+            json!({"sessionId":"sess-1","update":{"sessionUpdate":"subagent_update","sessionId":"child-1","state":{"state":"idle","stopReason":"end_turn"}}}),
         ];
         for params in updates {
             write_json(
@@ -192,6 +195,18 @@ async fn fixture_streams_updates_tools_and_permission_request() {
                 ok: true,
                 summary: "completed".to_owned(),
             },
+            ProviderEvent::SubagentUpdated {
+                id: "child-1".to_owned(),
+                name: "Explorateur".to_owned(),
+                status: rucher_protocol::SubagentStatus::Running,
+                summary: Some("Explore le dépôt".to_owned()),
+            },
+            ProviderEvent::SubagentUpdated {
+                id: "child-1".to_owned(),
+                name: "Explorateur".to_owned(),
+                status: rucher_protocol::SubagentStatus::Completed,
+                summary: Some("Explore le dépôt".to_owned()),
+            },
             ProviderEvent::PermissionRequested {
                 id: "77".to_owned(),
                 tool: "Exécuter".to_owned(),
@@ -239,6 +254,143 @@ async fn fixture_uses_session_load_when_resume_id_is_set() {
     )
     .await
     .unwrap();
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_ignores_session_load_replay_notifications() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}),
+        )
+        .await;
+
+        let load = read_json(&mut agent_lines).await;
+        assert_eq!(load["method"], "session/load");
+        // Certains agents (OpenCode) rejouent tout l'historique via session/update
+        // avant de répondre à session/load.
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-reprise","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"ancienne question"}}}}),
+        )
+        .await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-reprise","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ancienne réponse"}}}}),
+        )
+        .await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":load["id"],"result":{}}),
+        )
+        .await;
+
+        let prompt = read_json(&mut agent_lines).await;
+        assert_eq!(prompt["method"], "session/prompt");
+        assert_eq!(prompt["params"]["prompt"][0]["text"], "Nouvelle question");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-reprise","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"nouvelle réponse"}}}}),
+        )
+        .await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"end_turn"}}),
+        )
+        .await;
+
+        let cancel = read_json(&mut agent_lines).await;
+        assert_eq!(cancel["method"], "session/cancel");
+    });
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &params(Some("sess-reprise")),
+        "acp-default",
+    )
+    .await
+    .unwrap();
+    assert!(
+        rx.try_recv().is_err(),
+        "les chunks de replay de session/load ne doivent pas être émis"
+    );
+
+    session
+        .send_turn("Nouvelle question".to_owned())
+        .await
+        .unwrap();
+    let mut events = Vec::new();
+    loop {
+        let event = next_event(&mut rx).await;
+        match event {
+            ProviderEvent::TurnCompleted { .. } => {
+                events.push(event);
+                break;
+            }
+            other => events.push(other),
+        }
+    }
+    assert_eq!(
+        events,
+        vec![
+            ProviderEvent::TextDelta("nouvelle réponse".to_owned()),
+            ProviderEvent::TurnCompleted { usage: None },
+        ]
+    );
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_falls_back_to_session_new_when_load_fails() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}),
+        )
+        .await;
+        let load = read_json(&mut agent_lines).await;
+        assert_eq!(load["method"], "session/load");
+        assert_eq!(load["params"]["sessionId"], "sess-old");
+        write_json(
+            &mut agent_out,
+            &json!({
+                "jsonrpc":"2.0","id":load["id"],
+                "error":{"code":-32602,"message":"Session not found: sess-old"}
+            }),
+        )
+        .await;
+        let new = read_json(&mut agent_lines).await;
+        assert_eq!(new["method"], "session/new");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":new["id"],"result":{"sessionId":"sess-new"}}),
+        )
+        .await;
+        let cancel = read_json(&mut agent_lines).await;
+        assert_eq!(cancel["method"], "session/cancel");
+        assert_eq!(cancel["params"]["sessionId"], "sess-new");
+    });
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &params(Some("sess-old")),
+        "acp-default",
+    )
+    .await
+    .expect("repli session/new");
+    assert_eq!(session.resume_id().as_deref(), Some("sess-new"));
     session.shutdown().await.unwrap();
     agent.await.unwrap();
 }
@@ -497,6 +649,61 @@ async fn probe_vibe_acp_catalog() {
         .expect("session Vibe avec modèle + variant");
     assert!(session.resume_id().is_some());
     session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "sonde réelle vibe-acp (reprise session/load)"]
+async fn probe_vibe_acp_resume() {
+    let exe = std::env::var("RUCHER_TEST_VIBE_ACP_COMMAND").unwrap_or_else(|_| {
+        let home = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".to_owned());
+        format!("{home}\\.local\\bin\\vibe-acp.exe")
+    });
+    let provider = AcpProvider::vibe(exe, Vec::new());
+    assert!(
+        provider.info().available,
+        "vibe-acp introuvable: {:?}",
+        provider.info().detail
+    );
+    assert!(provider.info().capabilities.resume);
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut first = params(None);
+    first.cwd = dir.path().to_path_buf();
+    first.model_id = "vibe-default".to_owned();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = provider
+        .start_session(first, tx)
+        .await
+        .expect("session Vibe initiale");
+    let resume_id = session.resume_id().expect("resume_id Vibe");
+    // Vibe ne persiste la session qu'après un premier message.
+    session
+        .send_turn("Réponds uniquement par OK.".to_owned())
+        .await
+        .expect("send_turn Vibe");
+    let _ = timeout(Duration::from_secs(120), async {
+        while let Some(event) = rx.recv().await {
+            eprintln!("vibe resume probe event: {event:?}");
+            if matches!(
+                event,
+                ProviderEvent::TurnCompleted { .. } | ProviderEvent::TurnFailed { .. }
+            ) {
+                break;
+            }
+        }
+    })
+    .await;
+    session.shutdown().await.unwrap();
+
+    let mut resumed_params = params(Some(&resume_id));
+    resumed_params.cwd = dir.path().to_path_buf();
+    resumed_params.model_id = "vibe-default".to_owned();
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let resumed = provider
+        .start_session(resumed_params, tx2)
+        .await
+        .expect("session/load Vibe");
+    assert_eq!(resumed.resume_id().as_deref(), Some(resume_id.as_str()));
+    resumed.shutdown().await.unwrap();
 }
 
 #[tokio::test]

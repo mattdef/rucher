@@ -7,7 +7,7 @@
 - **Jetons** : 256 bits aléatoires (`getrandom`), jamais stockés en clair côté serveur (SHA-256 avec secret serveur), comparés en temps constant, transmis uniquement dans l'en-tête `Authorization: Bearer`.
 - **Pairing** : code 8 caractères Crockford base32, TTL 5 minutes, usage unique, haché avec le secret serveur, rate-limit des tentatives de redemption (10/minute). Le jeton obtenu porte les scopes `read` + `operate`.
 - **Scopes** : `read` (lecture), `operate` (écritures/actions), `admin` (émission de codes de pairing). `POST /admin/pairing-codes` est refusé hors loopback et exige le scope `admin`.
-- **`server.json`** contient le jeton admin local en clair (fichier `0600` sur Unix) : ne jamais le committer ni le partager. `.gitignore` et le répertoire `~/.rucher` sont hors dépôt.
+- **`server.json` et `tokens.json`** contiennent des jetons en clair : permissions restreintes au propriétaire courant via `write_private_file` — mode `0600` sur Unix, DACL Windows protégée `D:P(A;;FA;;;OW)(A;;FA;;;SY)` (propriétaire + SYSTEM uniquement, héritage du répertoire parent coupé). Le contenu n'est écrit qu'après application des permissions. Ne jamais les committer ni les partager ; `.gitignore` et le répertoire `~/.rucher` sont hors dépôt.
 - **Journalisation** : aucun jeton ni code de pairing n'est journalisé ; les erreurs tronquent les sorties stderr provider dans un anneau borné.
 - **Arrêt** : `Ctrl+C` émet `server.stopping`, annule les workers et arrête l'orchestrateur ; les process enfants sont tués avec leur arbre (Job Objects Windows / groupes de process Unix).
 

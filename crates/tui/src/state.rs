@@ -4,10 +4,10 @@ use std::time::Instant;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use rucher_protocol::{
-    ActivityEntry, CheckpointId, DiffScope, DiffSummary, FileContent, FileEntry, MessageAttachment,
-    ModelInfo, ModelVariant, PermissionRequest, Project, ProviderInfo, QueuedTurn, RunId,
-    RuntimeMode, SettingsResult, SubagentInfo, TerminalInfo, ThreadDetail, ThreadId,
-    ThreadSearchResult, ThreadSummary,
+    ActivityEntry, CheckpointId, DeltaKind, DiffScope, DiffSummary, FileContent, FileEntry,
+    MessageAttachment, ModelInfo, ModelVariant, PermissionRequest, Project, ProviderInfo,
+    QueuedTurn, RunId, RuntimeMode, SettingsResult, SubagentInfo, TerminalInfo, ThreadDetail,
+    ThreadId, ThreadSearchResult, ThreadSummary,
 };
 
 use crate::keymap::Keymap;
@@ -632,6 +632,11 @@ pub struct App {
     pub marked: HashSet<ThreadId>,
     pub streaming: HashMap<RunId, String>,
     pub thinking: HashMap<RunId, String>,
+    /// Deltas reçus entre deux ticks : bufferisés pour éviter un re-rendu par delta.
+    pub pending_streaming: HashMap<RunId, String>,
+    pub pending_thinking: HashMap<RunId, String>,
+    /// Cache de rendu Markdown du message en cours par run (longueur, lignes).
+    pub stream_render_cache: HashMap<RunId, (usize, Vec<Line<'static>>)>,
     pub pending_permission: Option<PermissionRequest>,
     pub overlay: Overlay,
     pub overlay_scroll: u16,
@@ -675,6 +680,7 @@ pub struct App {
     pub theme: Theme,
     pub zen_mode: bool,
     pub show_tool_calls: bool,
+    pub show_thinking: bool,
     pub spinner_tick: usize,
     pub render_cache: HashMap<rucher_protocol::MessageId, (usize, Vec<Line<'static>>)>,
     pub layout: LayoutState,
@@ -697,6 +703,9 @@ impl App {
             marked: HashSet::new(),
             streaming: HashMap::new(),
             thinking: HashMap::new(),
+            pending_streaming: HashMap::new(),
+            pending_thinking: HashMap::new(),
+            stream_render_cache: HashMap::new(),
             pending_permission: None,
             overlay: Overlay::None,
             overlay_scroll: 0,
@@ -742,7 +751,8 @@ impl App {
             keymap: Keymap::load_default(),
             theme: Theme::load_default(),
             zen_mode: false,
-            show_tool_calls: true,
+            show_tool_calls: false,
+            show_thinking: false,
             spinner_tick: 0,
             render_cache: HashMap::new(),
             layout: LayoutState::default(),
@@ -751,6 +761,32 @@ impl App {
 
     pub fn selected_thread(&self) -> Option<ThreadSummary> {
         self.threads.get(self.selected).cloned()
+    }
+
+    /// Bufferise un delta de streaming (appliqué au prochain tick).
+    pub fn push_delta(&mut self, run_id: RunId, kind: DeltaKind, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        let target = match kind {
+            DeltaKind::Text => &mut self.pending_streaming,
+            DeltaKind::Thinking => &mut self.pending_thinking,
+        };
+        target.entry(run_id).or_default().push_str(delta);
+    }
+
+    /// Applique les deltas bufferisés toutes les 120 ms (tick TUI).
+    pub fn flush_pending_deltas(&mut self) {
+        for (run_id, text) in self.pending_streaming.drain() {
+            if !text.is_empty() {
+                self.streaming.entry(run_id).or_default().push_str(&text);
+            }
+        }
+        for (run_id, text) in self.pending_thinking.drain() {
+            if !text.is_empty() {
+                self.thinking.entry(run_id).or_default().push_str(&text);
+            }
+        }
     }
 
     pub fn models_for_provider(&self) -> Vec<ModelInfo> {

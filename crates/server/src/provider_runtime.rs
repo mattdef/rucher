@@ -49,7 +49,7 @@ impl ProviderRuntime {
 
     /// Nombre de sessions actuellement actives (diagnostic/tests).
     pub fn active_sessions(&self) -> usize {
-        self.sessions.lock().unwrap().len()
+        crate::lock_mutex(&self.sessions).len()
     }
 
     async fn project_path(&self, project_id: ProjectId) -> Option<PathBuf> {
@@ -72,8 +72,8 @@ impl ProviderRuntime {
     }
 
     fn abort_session(&self, key: SessionKey) -> Option<Arc<ActiveSession>> {
-        let active = self.sessions.lock().unwrap().remove(&key)?;
-        if let Some(handle) = active.event_task.lock().unwrap().take() {
+        let active = crate::lock_mutex(&self.sessions).remove(&key)?;
+        if let Some(handle) = crate::lock_mutex(&active.event_task).take() {
             handle.abort();
         }
         Some(active)
@@ -267,10 +267,7 @@ impl ProviderRuntime {
             event_task: Mutex::new(None),
         });
         let key = (thread_id, run_id);
-        self.sessions
-            .lock()
-            .unwrap()
-            .insert(key, Arc::clone(&active));
+        crate::lock_mutex(&self.sessions).insert(key, Arc::clone(&active));
         let task = tokio::spawn(run_event_loop(
             self.orchestrator.clone(),
             self.store.clone(),
@@ -280,7 +277,7 @@ impl ProviderRuntime {
             Arc::clone(&active),
             event_rx,
         ));
-        *active.event_task.lock().unwrap() = Some(task);
+        *crate::lock_mutex(&active.event_task) = Some(task);
 
         if let Err(err) = session.send_turn(prompt).await {
             if let Some(active) = self.abort_session(key) {
@@ -312,16 +309,13 @@ impl ProviderRuntime {
         permission_id: PermissionId,
         decision: PermissionDecision,
     ) -> Result<(), EffectError> {
-        let active = self
-            .sessions
-            .lock()
-            .unwrap()
+        let active = crate::lock_mutex(&self.sessions)
             .get(&(thread_id, run_id))
             .cloned();
         let Some(active) = active else {
             return Ok(());
         };
-        let provider_request_id = active.permission_ids.lock().unwrap().remove(&permission_id);
+        let provider_request_id = crate::lock_mutex(&active.permission_ids).remove(&permission_id);
         let Some(provider_request_id) = provider_request_id else {
             warn!(%thread_id, %run_id, %permission_id, "permission provider introuvable");
             return Ok(());
@@ -353,6 +347,9 @@ impl EffectExecutor for ProviderRuntime {
     }
 }
 
+/// Plafond d'entrées d'activité `providerStderr` enregistrées par run.
+const MAX_STDERR_ACTIVITIES_PER_RUN: usize = 100;
+
 async fn run_event_loop(
     orchestrator: Orchestrator,
     store: Store,
@@ -364,6 +361,7 @@ async fn run_event_loop(
 ) {
     let mut accumulated = String::new();
     let mut terminal = false;
+    let mut stderr_recorded = 0usize;
 
     while let Some(event) = events.recv().await {
         match event {
@@ -432,11 +430,7 @@ async fn run_event_loop(
                                 _ => None,
                             })
                         {
-                            active
-                                .permission_ids
-                                .lock()
-                                .unwrap()
-                                .insert(permission.id, id);
+                            crate::lock_mutex(&active.permission_ids).insert(permission.id, id);
                         }
                     }
                     Err(err) => {
@@ -444,7 +438,50 @@ async fn run_event_loop(
                     }
                 }
             }
+            ProviderEvent::Stderr(line) => {
+                if stderr_recorded < MAX_STDERR_ACTIVITIES_PER_RUN {
+                    stderr_recorded += 1;
+                    record_activity(
+                        &store,
+                        &orchestrator,
+                        thread_id,
+                        run_id,
+                        ActivityKind::ProviderStderr,
+                        line,
+                    )
+                    .await;
+                    if stderr_recorded == MAX_STDERR_ACTIVITIES_PER_RUN {
+                        record_activity(
+                            &store,
+                            &orchestrator,
+                            thread_id,
+                            run_id,
+                            ActivityKind::ProviderStderr,
+                            format!(
+                                "stderr provider tronqué après {MAX_STDERR_ACTIVITIES_PER_RUN} lignes"
+                            ),
+                        )
+                        .await;
+                    }
+                }
+            }
             ProviderEvent::TurnCompleted { usage } => {
+                match store.complete_subagents(thread_id, run_id).await {
+                    Ok(subagents) => {
+                        for subagent in subagents {
+                            let payload = SubagentUpdated {
+                                thread_id,
+                                subagent,
+                            };
+                            if let Ok(notification) =
+                                Notification::new(NotificationMethod::SubagentUpdated, &payload)
+                            {
+                                orchestrator.publish(notification);
+                            }
+                        }
+                    }
+                    Err(err) => warn!(error = %err, "failed to complete subagents"),
+                }
                 let content = std::mem::take(&mut accumulated);
                 if let Err(err) = orchestrator
                     .submit_internal(
@@ -536,7 +573,7 @@ async fn run_event_loop(
 
     let key = (thread_id, run_id);
     {
-        let mut map = sessions.lock().unwrap();
+        let mut map = crate::lock_mutex(&sessions);
         if map
             .get(&key)
             .is_some_and(|existing| Arc::ptr_eq(existing, &active))
@@ -545,7 +582,29 @@ async fn run_event_loop(
         }
     }
     let _ = active.session.shutdown().await;
-    let _ = active.event_task.lock().unwrap().take();
+    let _ = crate::lock_mutex(&active.event_task).take();
+}
+
+/// Identifiant de conversation provider persisté pour un thread (meta
+/// `provider_session:<thread>`), s'il appartient bien au provider demandé.
+pub(crate) async fn stored_resume_id(
+    store: &Store,
+    thread_id: ThreadId,
+    provider_id: &str,
+) -> Option<String> {
+    let stored = store
+        .get_meta(format!("provider_session:{thread_id}"))
+        .await
+        .ok()
+        .flatten()?;
+    let value = serde_json::from_str::<serde_json::Value>(&stored).ok()?;
+    if value.get("providerId").and_then(|id| id.as_str()) != Some(provider_id) {
+        return None;
+    }
+    value
+        .get("resumeId")
+        .and_then(|id| id.as_str())
+        .map(str::to_owned)
 }
 
 /// Taille maximale (en octets) du contexte de handoff injecté au provider.

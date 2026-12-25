@@ -113,7 +113,7 @@ async fn real_codex_run_creates_file_captures_checkpoint_and_commits() {
                 model_variant: None,
                 runtime_mode: RuntimeMode::FullAccess,
                 worktree: Some(worktree.clone()),
-                conversation_rollback: false,
+                conversation_rollback: true,
             },
         )
         .await

@@ -8,6 +8,7 @@ mod error;
 mod fs_ops;
 mod http;
 mod orchestrator;
+mod private_fs;
 mod provider_runtime;
 mod server_info;
 mod terminal;
@@ -18,6 +19,7 @@ pub use auth::{AuthError, AuthState, Scopes};
 pub use error::OrchestratorError;
 pub use http::{AppState, publish_stopping, router, serve, serve_with_shutdown};
 pub use orchestrator::{Orchestrator, SubmitOutcome};
+pub use private_fs::write_private_file;
 pub use provider_runtime::ProviderRuntime;
 pub use server_info::{
     InstanceLock, ServerInfo, read_server_info, server_json_path, write_server_info,
@@ -36,6 +38,18 @@ pub enum ServerError {
 }
 
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Verrouille un mutex en récupérant l'état même si un thread l'a empoisonné :
+/// un panic dans une tâche ne doit pas faire échouer toutes les requêtes suivantes.
+pub(crate) fn lock_mutex<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            tracing::error!("mutex empoisonné : récupération de l'état interne");
+            poisoned.into_inner()
+        }
+    }
+}
 
 /// Horodatage courant en millisecondes UTC (seule lecture d'horloge du serveur).
 pub fn now_ms() -> i64 {

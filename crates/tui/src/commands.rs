@@ -44,7 +44,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("stash", "Stasher / restaurer le brouillon"),
     ("attach-file", "Attacher un fichier au message"),
     ("toggle-zen", "Basculer le mode Zen"),
-    ("toggle-tools", "Afficher / masquer les tool calls"),
+    ("toggle-tools", "Afficher / masquer les appels d'outils"),
+    ("toggle-thinking", "Afficher / masquer la réflexion"),
     ("help", "Aide et raccourcis"),
     ("quit", "Quitter"),
 ];

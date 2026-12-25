@@ -435,7 +435,8 @@ fn registry_from_config_registers_vibe_with_explicit_binary() {
     assert_eq!(infos[0].id, "vibe");
     assert_eq!(infos[0].name, "Mistral Vibe");
     assert!(infos[0].available);
-    assert!(!infos[0].capabilities.resume);
+    assert!(infos[0].capabilities.resume);
+    assert!(infos[0].capabilities.subagents);
     assert_eq!(infos[0].capabilities.models[0].id, "vibe-default");
     let provider = registry.get("vibe").unwrap();
     assert_eq!(provider.info().id, "vibe");

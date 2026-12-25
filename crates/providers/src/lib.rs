@@ -29,3 +29,14 @@ pub use supervise::{
     ChildPipes, MAX_STDERR_LINE_CHARS, MAX_STDERR_LINES, ProcessTree, StderrBuffer, SupervisedChild,
 };
 pub use traits::{Provider, ProviderEvent, ProviderFuture, ProviderSession, StartSessionParams};
+
+/// Verrouille un mutex en récupérant l'état même si un thread l'a empoisonné.
+pub(crate) fn lock_mutex<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            tracing::error!("mutex empoisonné : récupération de l'état interne");
+            poisoned.into_inner()
+        }
+    }
+}

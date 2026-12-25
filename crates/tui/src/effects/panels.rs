@@ -1,0 +1,786 @@
+use super::*;
+
+use super::composer::{execute_command, is_image_path};
+
+pub(super) async fn handle_sidebar_key(app: &mut App, key: KeyEvent, client: &Client) {
+    match key.code {
+        KeyCode::Up => {
+            if app.selected > 0 {
+                select_thread(app, client, app.selected - 1).await;
+            }
+        }
+        KeyCode::Down => {
+            if app.selected + 1 < app.threads.len() {
+                select_thread(app, client, app.selected + 1).await;
+            }
+        }
+        KeyCode::Enter | KeyCode::Tab => {
+            app.focus = Focus::Composer;
+            app.composer.focused = true;
+        }
+        KeyCode::Char(' ') => {
+            if let Some(thread) = app.selected_thread()
+                && !app.marked.insert(thread.id)
+            {
+                app.marked.remove(&thread.id);
+            }
+        }
+        KeyCode::Char(ch) => {
+            let action = match ch {
+                '!' => Some("pin"),
+                'z' => Some("settle"),
+                'x' => Some("archive"),
+                'u' => Some("unarchive"),
+                'n' => Some("snooze"),
+                'w' => Some("wake"),
+                'r' => Some("rename"),
+                'm' => Some("mark-read"),
+                _ => None,
+            };
+            if let Some(command) = action {
+                execute_command(app, command, client).await;
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) async fn handle_transcript_key(app: &mut App, key: KeyEvent, client: &Client) {
+    match key.code {
+        KeyCode::Enter | KeyCode::Tab => {
+            app.focus = Focus::Composer;
+            app.composer.focused = true;
+        }
+        KeyCode::PageUp => {
+            let max = app.transcript.max_scroll;
+            if app.transcript.follow {
+                app.transcript.follow = false;
+                app.transcript.scroll = max.saturating_sub(10);
+            } else {
+                app.transcript.scroll = app.transcript.scroll.saturating_sub(10);
+            }
+        }
+        KeyCode::PageDown => {
+            app.transcript.scroll = app.transcript.scroll.saturating_add(10);
+            if app.transcript.scroll >= app.transcript.max_scroll {
+                app.transcript.scroll = 0;
+                app.transcript.follow = true;
+            }
+        }
+        KeyCode::Home => {
+            app.transcript.follow = false;
+            app.transcript.scroll = 0;
+        }
+        KeyCode::End => {
+            app.transcript.follow = true;
+            app.transcript.scroll = 0;
+        }
+        KeyCode::Char('/') => {
+            app.transcript_search_input = app.transcript.search.clone().unwrap_or_default();
+            app.overlay = Overlay::TranscriptSearch;
+        }
+        KeyCode::Char('n') => {
+            if let Some(query) = app.transcript.search.clone() {
+                let count = app
+                    .detail
+                    .as_ref()
+                    .map(|detail| {
+                        detail
+                            .messages
+                            .iter()
+                            .filter(|message| {
+                                message
+                                    .content
+                                    .to_lowercase()
+                                    .contains(&query.to_lowercase())
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if count > 0 {
+                    app.transcript.search_index = (app.transcript.search_index + 1) % count;
+                    app.info(format!(
+                        "Résultat {}/{} pour « {query} »",
+                        app.transcript.search_index + 1,
+                        count
+                    ));
+                }
+            }
+        }
+        KeyCode::Char('N') => {
+            if let Some(query) = app.transcript.search.clone() {
+                let count = app
+                    .detail
+                    .as_ref()
+                    .map(|detail| {
+                        detail
+                            .messages
+                            .iter()
+                            .filter(|message| {
+                                message
+                                    .content
+                                    .to_lowercase()
+                                    .contains(&query.to_lowercase())
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if count > 0 {
+                    app.transcript.search_index = (app.transcript.search_index + count - 1) % count;
+                    app.info(format!(
+                        "Résultat {}/{} pour « {query} »",
+                        app.transcript.search_index + 1,
+                        count
+                    ));
+                }
+            }
+        }
+        KeyCode::Char('d') => execute_command(app, "diff", client).await,
+        KeyCode::Char('a') => execute_command(app, "activity", client).await,
+        KeyCode::Char('e') => execute_command(app, "files", client).await,
+        KeyCode::Char('t') => execute_command(app, "terminal", client).await,
+        KeyCode::Char('k') => execute_command(app, "checkpoints", client).await,
+        KeyCode::Char('s') => execute_command(app, "settings", client).await,
+        KeyCode::Char('c') => execute_command(app, "commit", client).await,
+        KeyCode::Char('p') => execute_command(app, "push", client).await,
+        KeyCode::Char('P') => execute_command(app, "pr", client).await,
+        KeyCode::Char('r') => execute_command(app, "refresh", client).await,
+        KeyCode::Char('?') => {
+            app.overlay = Overlay::Help;
+            app.overlay_scroll = 0;
+        }
+        KeyCode::Char('q') => app.quit = true,
+        _ => {}
+    }
+}
+
+pub(super) async fn handle_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
+    match app.panel {
+        Panel::None => {
+            app.focus = Focus::Composer;
+        }
+        Panel::Diff => handle_diff_panel_key(app, key, client).await,
+        Panel::Files => handle_files_panel_key(app, key, client).await,
+        Panel::Activity => handle_activity_panel_key(app, key, client).await,
+        Panel::Terminal => handle_terminal_panel_key(app, key, client).await,
+        Panel::Subagents => {
+            if key.code == KeyCode::Esc {
+                app.focus = Focus::Composer;
+            }
+        }
+        Panel::Checkpoints => handle_checkpoints_panel_key(app, key, client).await,
+        Panel::Settings => handle_settings_panel_key(app, key, client).await,
+    }
+}
+
+async fn handle_diff_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
+    match key.code {
+        KeyCode::Esc => {
+            app.focus = Focus::Composer;
+        }
+        KeyCode::Up => {
+            app.diff.selected_file = app.diff.selected_file.saturating_sub(1);
+        }
+        KeyCode::Down => {
+            let count = app
+                .diff
+                .summary
+                .as_ref()
+                .map(|diff| diff.files.len())
+                .unwrap_or(0);
+            if app.diff.selected_file + 1 < count {
+                app.diff.selected_file += 1;
+            }
+        }
+        KeyCode::PageUp => app.diff.scroll = app.diff.scroll.saturating_sub(10),
+        KeyCode::PageDown => app.diff.scroll = app.diff.scroll.saturating_add(10),
+        KeyCode::Char('s') => {
+            let next = match app.diff.scope {
+                DiffScope::Uncommitted => DiffScope::Turn,
+                DiffScope::Turn => DiffScope::Branch,
+                DiffScope::Branch => DiffScope::Commit,
+                DiffScope::Commit => DiffScope::Uncommitted,
+            };
+            if next == DiffScope::Commit {
+                load_commits_diff(app, client).await;
+            } else {
+                load_diff(app, client, next).await;
+            }
+        }
+        KeyCode::Char('f') => {
+            app.diff.find = Some(String::new());
+            app.overlay = Overlay::DiffFind;
+        }
+        KeyCode::Char('c') => {
+            if let Some(file) = app
+                .diff
+                .summary
+                .as_ref()
+                .and_then(|diff| diff.files.get(app.diff.selected_file))
+                .cloned()
+            {
+                let snippet: String = file
+                    .patch
+                    .as_deref()
+                    .unwrap_or("")
+                    .lines()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let line = first_changed_line(file.patch.as_deref().unwrap_or(""));
+                app.review_comment = Some(ReviewCommentState {
+                    field: 0,
+                    path: file.path,
+                    start_line: line,
+                    end_line: line,
+                    snippet,
+                    comment: String::new(),
+                });
+                app.overlay = Overlay::ReviewComment;
+            }
+        }
+        KeyCode::Char('r') => {
+            let scope = app.diff.scope;
+            load_diff(app, client, scope).await;
+        }
+        _ => {}
+    }
+}
+
+pub(super) async fn load_commits_diff(app: &mut App, client: &Client) {
+    let Some(thread) = app.selected_thread() else {
+        return;
+    };
+    match client
+        .call(
+            Method::ThreadCommits,
+            Some(json!({ "threadId": thread.id, "limit": 20 })),
+        )
+        .await
+    {
+        Ok(value) => {
+            let commits = value
+                .get("commits")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let Some(first) = commits.first() else {
+                app.info("Aucun commit local");
+                return;
+            };
+            let hash = first.get("hash").and_then(Value::as_str).unwrap_or("");
+            let params = ThreadDiffParams {
+                thread_id: thread.id,
+                scope: DiffScope::Commit,
+                run_id: None,
+                commit: Some(hash.to_owned()),
+                base: None,
+            };
+            match client.call(Method::ThreadDiff, params_value(&params)).await {
+                Ok(value) => {
+                    if let Ok(diff) = serde_json::from_value::<DiffSummary>(value) {
+                        app.diff.summary = Some(diff);
+                        app.diff.scope = DiffScope::Commit;
+                        app.diff.selected_file = 0;
+                        app.panel = Panel::Diff;
+                        app.focus = Focus::Panel;
+                    }
+                }
+                Err(err) => app.error(format!("Diff commit échoué: {err}")),
+            }
+        }
+        Err(err) => app.error(format!("Commits indisponibles: {err}")),
+    }
+}
+
+async fn handle_files_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
+    match key.code {
+        KeyCode::Esc => {
+            if app.files.path.is_some() {
+                app.files.path = None;
+                app.files.content = None;
+                app.files.edit = None;
+                app.files.editing = false;
+            } else {
+                app.focus = Focus::Composer;
+            }
+        }
+        KeyCode::Up => app.files.selected = app.files.selected.saturating_sub(1),
+        KeyCode::Down => {
+            if app.files.selected + 1 < app.files.entries.len() {
+                app.files.selected += 1;
+            }
+        }
+        KeyCode::Enter => {
+            if let Some(entry) = app.files.entries.get(app.files.selected).cloned() {
+                if entry.is_dir {
+                    load_files(app, client, Some(entry.path)).await;
+                } else {
+                    open_file(app, client, entry.path).await;
+                }
+            }
+        }
+        KeyCode::Char('e') => {
+            if app.files.content.is_some() {
+                app.files.editing = true;
+                app.files.dirty = false;
+            }
+        }
+        KeyCode::Char('c') => {
+            if let Some(path) = app.files.path.clone() {
+                let snippet: String = app
+                    .files
+                    .edit
+                    .as_deref()
+                    .unwrap_or("")
+                    .lines()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                app.review_comment = Some(ReviewCommentState {
+                    field: 0,
+                    path,
+                    start_line: 1,
+                    end_line: 1,
+                    snippet,
+                    comment: String::new(),
+                });
+                app.overlay = Overlay::ReviewComment;
+            }
+        }
+        KeyCode::Char('a') => {
+            if let Some(path) = app.files.path.clone() {
+                if is_image_path(&path) {
+                    app.info(
+                        "Images non prises en charge par le provider : le chemin est joint comme fichier.",
+                    );
+                }
+                app.composer
+                    .chips
+                    .push(MessageAttachment::File { path, label: None });
+                app.focus = Focus::Composer;
+                app.success("Fichier attaché au message");
+            }
+        }
+        KeyCode::Char('o') => {
+            let relative = app.files.path.clone().or_else(|| {
+                app.files
+                    .entries
+                    .get(app.files.selected)
+                    .filter(|entry| !entry.is_dir)
+                    .map(|entry| entry.path.clone())
+            });
+            if let Some(relative) = relative {
+                match open_external(app, &relative) {
+                    Ok(()) => {
+                        app.success(format!("Ouvert dans l'application externe : {relative}"))
+                    }
+                    Err(err) => app.error(format!("Ouverture externe impossible : {err}")),
+                }
+            }
+        }
+        KeyCode::Char('r') => {
+            load_files(app, client, None).await;
+        }
+        _ => {}
+    }
+}
+
+fn file_workspace_root(app: &App) -> Option<std::path::PathBuf> {
+    let detail = app.detail.as_ref()?;
+    if let Some(worktree) = &detail.summary.worktree {
+        return Some(std::path::PathBuf::from(&worktree.path));
+    }
+    app.projects
+        .iter()
+        .find(|project| project.id == detail.summary.project_id)
+        .map(|project| std::path::PathBuf::from(&project.path))
+}
+
+pub(crate) fn safe_join(
+    root: &std::path::Path,
+    relative: &str,
+) -> Result<std::path::PathBuf, String> {
+    use std::path::Component;
+    let relative_path = std::path::Path::new(relative);
+    if relative_path.is_absolute() {
+        return Err("chemin absolu refusé".to_owned());
+    }
+    let mut joined = root.to_path_buf();
+    for component in relative_path.components() {
+        match component {
+            Component::Normal(part) => joined.push(part),
+            Component::CurDir => {}
+            _ => return Err("chemin invalide".to_owned()),
+        }
+    }
+    if !joined.is_file() {
+        return Err(format!("fichier introuvable : {}", joined.display()));
+    }
+    Ok(joined)
+}
+
+/// Ouvre un fichier du workspace avec l'application système par défaut
+/// (preview externe pour images/PDF/HTML sans embarquer de navigateur).
+fn open_external(app: &App, relative: &str) -> Result<(), String> {
+    let root =
+        file_workspace_root(app).ok_or_else(|| "répertoire du thread introuvable".to_owned())?;
+    let path = safe_join(&root, relative)?;
+    let mut command = if cfg!(target_os = "windows") {
+        let mut command = std::process::Command::new("cmd");
+        command.arg("/C").arg("start").arg("").arg(&path);
+        command
+    } else if cfg!(target_os = "macos") {
+        let mut command = std::process::Command::new("open");
+        command.arg(&path);
+        command
+    } else {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(&path);
+        command
+    };
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("lancement impossible : {err}"))
+}
+
+pub(super) async fn handle_file_edit_key(app: &mut App, key: KeyEvent, client: &Client) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Esc => {
+            app.files.editing = false;
+        }
+        KeyCode::Char('s') if ctrl => {
+            save_file(app, client).await;
+        }
+        KeyCode::Char(ch) if is_text_input(key.modifiers) => {
+            if let Some(edit) = app.files.edit.as_mut() {
+                edit.push(ch);
+                app.files.dirty = true;
+            }
+        }
+        KeyCode::Enter => {
+            if let Some(edit) = app.files.edit.as_mut() {
+                edit.push('\n');
+                app.files.dirty = true;
+            }
+        }
+        KeyCode::Backspace => {
+            if let Some(edit) = app.files.edit.as_mut() {
+                edit.pop();
+                app.files.dirty = true;
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn handle_activity_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
+    match key.code {
+        KeyCode::Esc => app.focus = Focus::Composer,
+        KeyCode::Up => app.activity.selected = app.activity.selected.saturating_sub(1),
+        KeyCode::Down => {
+            if app.activity.selected + 1 < app.activity.entries.len() {
+                app.activity.selected += 1;
+            }
+        }
+        KeyCode::Char('f') => app.activity.filter = app.activity.filter.next(),
+        KeyCode::Char('z') => {
+            app.zen_mode = !app.zen_mode;
+            app.info(if app.zen_mode {
+                "Mode Zen activé"
+            } else {
+                "Mode Zen désactivé"
+            });
+        }
+        KeyCode::Char('r') => {
+            if let Some(thread) = app.selected_thread() {
+                load_activity(app, client, thread.id).await;
+            }
+        }
+        KeyCode::Enter => {
+            let tool_message = app
+                .activity
+                .entries
+                .get(app.activity.selected)
+                .filter(|entry| entry.kind == rucher_protocol::ActivityKind::Tool)
+                .map(|entry| entry.message.clone());
+            if let Some(message) = tool_message {
+                load_diff(app, client, DiffScope::Uncommitted).await;
+                if let Some(file) = extract_path_from_activity(&message) {
+                    app.diff.find = Some(file);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn first_changed_line(patch: &str) -> u32 {
+    let mut current = 1u32;
+    for line in patch.lines() {
+        if let Some(rest) = line.strip_prefix("@@") {
+            if let Some(plus) = rest.split_whitespace().find(|part| part.starts_with('+')) {
+                let digits: String = plus
+                    .trim_start_matches('+')
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                if let Ok(line) = digits.parse::<u32>() {
+                    current = line.max(1);
+                }
+            }
+        } else if (line.starts_with('+') && !line.starts_with("+++"))
+            || (line.starts_with('-') && !line.starts_with("---"))
+        {
+            return current;
+        }
+    }
+    1
+}
+
+pub(super) fn extract_path_from_activity(message: &str) -> Option<String> {
+    message
+        .split(|c: char| c.is_whitespace() || matches!(c, ':' | ',' | ';' | '(' | ')'))
+        .map(|token| token.trim_matches(|c: char| c == '\'' || c == '"'))
+        .find(|token| {
+            (token.contains('/') || token.contains('\\') || token.contains('.'))
+                && !token.starts_with("http")
+                && token.len() > 2
+        })
+        .map(str::to_owned)
+}
+
+async fn handle_terminal_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
+    match key.code {
+        KeyCode::Esc => app.focus = Focus::Composer,
+        KeyCode::Up => {
+            app.terminals.selected = app.terminals.selected.saturating_sub(1);
+            app.terminals.active = app
+                .terminals
+                .terminals
+                .get(app.terminals.selected)
+                .map(|terminal| terminal.id.clone());
+        }
+        KeyCode::Down => {
+            if app.terminals.selected + 1 < app.terminals.terminals.len() {
+                app.terminals.selected += 1;
+                app.terminals.active = app
+                    .terminals
+                    .terminals
+                    .get(app.terminals.selected)
+                    .map(|terminal| terminal.id.clone());
+            }
+        }
+        KeyCode::Char('n') => create_terminal(app, client).await,
+        KeyCode::Char('r') => load_terminals(app, client).await,
+        KeyCode::Enter => {
+            if app.terminals.active.is_some() {
+                app.terminals.input_focus = true;
+                app.info("Terminal actif — Échap pour revenir à la TUI");
+            }
+        }
+        KeyCode::Char('x') => {
+            if let Some(terminal) = app.terminals.terminals.get(app.terminals.selected).cloned()
+                && let Some(thread) = app.selected_thread()
+            {
+                app.overlay = Overlay::Confirm;
+                app.confirm = Some(ConfirmState {
+                    title: "Fermer le terminal".to_owned(),
+                    message: format!("Fermer {} ?", terminal.title),
+                    action: ConfirmAction::CloseTerminal {
+                        thread_id: thread.id,
+                        terminal_id: terminal.id,
+                    },
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) async fn handle_terminal_input(app: &mut App, key: KeyEvent, client: &Client) {
+    if key.code == KeyCode::Esc {
+        app.terminals.input_focus = false;
+        return;
+    }
+    let Some(thread) = app.selected_thread() else {
+        return;
+    };
+    let Some(terminal_id) = app.terminals.active.clone() else {
+        return;
+    };
+    let bytes = key_to_terminal_bytes(&key);
+    if bytes.is_empty() {
+        return;
+    }
+    let data = String::from_utf8_lossy(&bytes).into_owned();
+    let params = TerminalInputParams {
+        thread_id: thread.id,
+        terminal_id,
+        data,
+    };
+    if let Err(err) = client
+        .call(Method::TerminalInput, params_value(&params))
+        .await
+    {
+        app.error(format!("Terminal: {err}"));
+    }
+}
+
+async fn handle_checkpoints_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
+    match key.code {
+        KeyCode::Esc => app.focus = Focus::Composer,
+        KeyCode::Up => app.checkpoints.selected = app.checkpoints.selected.saturating_sub(1),
+        KeyCode::Down => {
+            let count = app
+                .detail
+                .as_ref()
+                .map(|detail| detail.checkpoints.len())
+                .unwrap_or(0);
+            if app.checkpoints.selected + 1 < count {
+                app.checkpoints.selected += 1;
+            }
+        }
+        KeyCode::Enter => {
+            if let Some(checkpoint) = app
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.checkpoints.get(app.checkpoints.selected))
+                .cloned()
+            {
+                app.overlay = Overlay::Confirm;
+                app.confirm = Some(ConfirmState {
+                    title: "Rollback".to_owned(),
+                    message: format!(
+                        "Restaurer les fichiers au checkpoint {} ?",
+                        &checkpoint.commit[..checkpoint.commit.len().min(8)]
+                    ),
+                    action: ConfirmAction::Rollback {
+                        thread_id: checkpoint.thread_id,
+                        checkpoint_id: checkpoint.id,
+                    },
+                });
+            }
+        }
+        KeyCode::Char('d') => {
+            if let Some(checkpoint) = app
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.checkpoints.get(app.checkpoints.selected))
+                .cloned()
+            {
+                let params = rucher_protocol::ThreadCheckpointDiffParams {
+                    thread_id: checkpoint.thread_id,
+                    checkpoint_id: checkpoint.id,
+                };
+                match client
+                    .call(Method::ThreadCheckpointDiff, params_value(&params))
+                    .await
+                {
+                    Ok(value) => {
+                        if let Ok(diff) = serde_json::from_value::<DiffSummary>(value) {
+                            app.diff.summary = Some(diff);
+                            app.diff.scope = DiffScope::Uncommitted;
+                            app.diff.selected_file = 0;
+                            app.panel = Panel::Diff;
+                            app.focus = Focus::Panel;
+                        }
+                    }
+                    Err(err) => app.error(format!("Diff checkpoint échoué: {err}")),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn handle_settings_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
+    match key.code {
+        KeyCode::Esc => app.focus = Focus::Composer,
+        KeyCode::Up => app.settings.selected = app.settings.selected.saturating_sub(1),
+        KeyCode::Down => app.settings.selected = (app.settings.selected + 1).min(4),
+        KeyCode::Left | KeyCode::Right => {
+            let delta: isize = if key.code == KeyCode::Right { 1 } else { -1 };
+            let provider_models: Vec<(String, Vec<String>)> = app
+                .providers
+                .iter()
+                .map(|provider| {
+                    (
+                        provider.id.clone(),
+                        provider
+                            .capabilities
+                            .models
+                            .iter()
+                            .map(|model| model.id.clone())
+                            .collect(),
+                    )
+                })
+                .collect();
+            if let Some(result) = app.settings.result.as_mut() {
+                match app.settings.selected {
+                    0 => {
+                        result.defaults.follow_up_mode = match result.defaults.follow_up_mode {
+                            FollowUpMode::Queue => FollowUpMode::Steer,
+                            FollowUpMode::Steer => FollowUpMode::Queue,
+                        };
+                    }
+                    1 => {
+                        result.defaults.runtime_mode =
+                            cycle_runtime_mode(result.defaults.runtime_mode, delta);
+                    }
+                    2 => result.defaults.use_worktree = !result.defaults.use_worktree,
+                    3 => {
+                        if !provider_models.is_empty() {
+                            let current = result
+                                .defaults
+                                .provider_id
+                                .as_deref()
+                                .and_then(|id| {
+                                    provider_models
+                                        .iter()
+                                        .position(|(candidate, _)| candidate == id)
+                                })
+                                .unwrap_or(0) as isize;
+                            let next = ((current + delta)
+                                .rem_euclid(provider_models.len() as isize))
+                                as usize;
+                            result.defaults.provider_id = Some(provider_models[next].0.clone());
+                            result.defaults.model_id = provider_models[next].1.first().cloned();
+                        }
+                    }
+                    _ => {
+                        let provider_id = result
+                            .defaults
+                            .provider_id
+                            .clone()
+                            .or_else(|| provider_models.first().map(|(id, _)| id.clone()));
+                        if let Some((_, models)) = provider_models
+                            .iter()
+                            .find(|(id, _)| Some(id) == provider_id.as_ref())
+                            && !models.is_empty()
+                        {
+                            let current = result
+                                .defaults
+                                .model_id
+                                .as_deref()
+                                .and_then(|id| models.iter().position(|m| m == id))
+                                .unwrap_or(0) as isize;
+                            let next =
+                                ((current + delta).rem_euclid(models.len() as isize)) as usize;
+                            result.defaults.model_id = Some(models[next].clone());
+                        }
+                    }
+                }
+                app.settings.dirty = true;
+            }
+        }
+        KeyCode::Char('s') => save_settings(app, client).await,
+        KeyCode::Char('r') => load_settings(app, client).await,
+        _ => {}
+    }
+}

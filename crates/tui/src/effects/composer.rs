@@ -1,0 +1,700 @@
+use super::*;
+
+use super::panels::load_commits_diff;
+
+pub(super) async fn handle_composer_key(app: &mut App, key: KeyEvent, client: &Client) {
+    if key.code == KeyCode::Enter
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        send_composer(app, client).await;
+        return;
+    }
+    crate::update::apply_composer_edit(app, key);
+}
+
+async fn send_composer(app: &mut App, client: &Client) {
+    let content = std::mem::take(&mut app.composer.text);
+    app.composer.cursor = 0;
+    app.composer.scroll = 0;
+    app.composer.history_index = None;
+    if content.trim().is_empty() && app.composer.chips.is_empty() {
+        return;
+    }
+    if let Some(run_id) = app.queue_edit_run.take() {
+        let Some(thread) = app.selected_thread() else {
+            app.composer.set_text(content);
+            return;
+        };
+        let params = ThreadQueueEditParams {
+            thread_id: thread.id,
+            run_id,
+            content,
+        };
+        match client
+            .call(Method::ThreadQueueEdit, params_value(&params))
+            .await
+        {
+            Ok(value) => {
+                if let Ok(result) = serde_json::from_value::<ThreadQueueResult>(value) {
+                    app.queue = result.turns;
+                }
+                app.success("Message en file modifié");
+            }
+            Err(err) => app.error(format!("Édition échouée: {err}")),
+        }
+        return;
+    }
+    if content.trim_start().starts_with('/') {
+        execute_slash_command(app, content.trim(), client).await;
+        return;
+    }
+    let Some(thread) = app.selected_thread() else {
+        app.composer.set_text(content);
+        app.error("Aucun thread sélectionné");
+        return;
+    };
+    let mut attachments = std::mem::take(&mut app.composer.chips);
+    resolve_file_mentions(app, client, &content, &mut attachments).await;
+    let mode = app
+        .settings
+        .result
+        .as_ref()
+        .map(|result| match result.defaults.follow_up_mode {
+            FollowUpMode::Queue => SendMode::Queue,
+            FollowUpMode::Steer => SendMode::Steer,
+        })
+        .unwrap_or_default();
+    let params = ThreadSendParams {
+        thread_id: thread.id,
+        content: content.clone(),
+        mode,
+        attachments,
+    };
+    match client.call(Method::ThreadSend, params_value(&params)).await {
+        Ok(value) => {
+            let queued = value["queued"].as_bool().unwrap_or(false);
+            // Recharge immédiatement le thread pour que le message envoyé apparaisse
+            // tout de suite en bas du transcript (sans attendre `run.started`).
+            load_thread(app, client, thread.id).await;
+            app.transcript.follow = true;
+            app.success(if queued {
+                "Message mis en file"
+            } else {
+                "Message envoyé"
+            });
+        }
+        Err(err) => {
+            app.composer.set_text(content);
+            app.error(format!("Envoi échoué: {err}"));
+        }
+    }
+}
+
+async fn resolve_file_mentions(
+    app: &mut App,
+    client: &Client,
+    content: &str,
+    attachments: &mut Vec<MessageAttachment>,
+) {
+    let tokens: Vec<&str> = content.split_whitespace().collect();
+    let mentions: Vec<String> = tokens
+        .iter()
+        .filter_map(|token| token.strip_prefix('@'))
+        .map(|token| {
+            token
+                .trim_matches(|c: char| c.is_ascii_punctuation())
+                .to_owned()
+        })
+        .filter(|token| !token.is_empty())
+        .collect();
+    let pr_references: Vec<String> = tokens
+        .iter()
+        .filter_map(|token| {
+            let cleaned = token.trim_matches(|c: char| c.is_ascii_punctuation());
+            if (cleaned.starts_with('#') && cleaned.len() > 1)
+                || cleaned.contains("/pull/")
+                || cleaned.contains("/merge_requests/")
+            {
+                Some(cleaned.to_owned())
+            } else {
+                None
+            }
+        })
+        .collect();
+    if mentions.is_empty() && pr_references.is_empty() {
+        return;
+    }
+    for reference in pr_references {
+        attachments.push(MessageAttachment::PullRequest { reference });
+    }
+    if mentions.is_empty() {
+        return;
+    }
+    let files = match app.selected_thread() {
+        Some(thread) => {
+            let params = FsListParams {
+                thread_id: thread.id,
+                path: None,
+            };
+            client
+                .call(Method::FsList, params_value(&params))
+                .await
+                .ok()
+                .and_then(|value| serde_json::from_value::<FsListResult>(value).ok())
+                .map(|list| list.entries)
+                .unwrap_or_default()
+        }
+        None => Vec::new(),
+    };
+    for mention in mentions {
+        let needle = mention.to_lowercase();
+        if let Some(entry) = files.iter().find(|entry| {
+            !entry.is_dir
+                && (entry.path.eq_ignore_ascii_case(&mention)
+                    || entry.name.eq_ignore_ascii_case(&mention))
+        }) {
+            if is_image_path(&entry.path) {
+                app.info(
+                    "Images non prises en charge par le provider : le chemin est joint comme fichier.",
+                );
+            }
+            attachments.push(MessageAttachment::File {
+                path: entry.path.clone(),
+                label: None,
+            });
+            continue;
+        }
+        if let Some(thread) = app
+            .threads
+            .iter()
+            .find(|thread| {
+                thread.title.to_lowercase().contains(&needle)
+                    || thread.id.to_string().to_lowercase().starts_with(&needle)
+            })
+            .cloned()
+        {
+            attachments.push(MessageAttachment::Thread {
+                thread_id: thread.id,
+                title: thread.title,
+            });
+            continue;
+        }
+        let mut resolved_model = None;
+        for provider in &app.providers {
+            for model in &provider.capabilities.models {
+                if model.id.to_lowercase().contains(&needle)
+                    || model.name.to_lowercase().contains(&needle)
+                {
+                    resolved_model = Some((provider.id.clone(), model.id.clone()));
+                    break;
+                }
+            }
+            if resolved_model.is_some() {
+                break;
+            }
+        }
+        if let Some((provider_id, model_id)) = resolved_model {
+            attachments.push(MessageAttachment::Model {
+                provider_id,
+                model_id,
+            });
+            continue;
+        }
+        if let Some(project) = app
+            .projects
+            .iter()
+            .find(|project| {
+                project.name.to_lowercase().contains(&needle)
+                    || project.id.to_string().to_lowercase().starts_with(&needle)
+            })
+            .cloned()
+        {
+            attachments.push(MessageAttachment::Project {
+                project_id: project.id,
+                name: project.name,
+                path: project.path,
+            });
+        }
+    }
+}
+
+pub(super) fn is_image_path(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]
+        .iter()
+        .any(|extension| lower.ends_with(extension))
+}
+
+async fn execute_slash_command(app: &mut App, content: &str, client: &Client) {
+    let mut parts = content.split_whitespace();
+    let command = parts.next().unwrap_or("");
+    let argument = parts.collect::<Vec<_>>().join(" ");
+    let mapped = match command {
+        "/help" => Some("help"),
+        "/new" => Some("new-thread"),
+        "/diff" => Some(match argument.as_str() {
+            "turn" => "diff-turn",
+            "branch" => "diff-branch",
+            "commits" => "diff-commits",
+            _ => "diff-uncommitted",
+        }),
+        "/files" => Some("files"),
+        "/activity" => Some("activity"),
+        "/terminal" => Some("terminal"),
+        "/settings" => Some("settings"),
+        "/model" | "/mode" => Some("thread-settings"),
+        "/stop" => Some("stop"),
+        "/queue" => Some("queue"),
+        "/fork" => Some("fork"),
+        "/rewind" => Some("rewind"),
+        "/rollback" => Some("rollback"),
+        "/search" => {
+            app.overlay = Overlay::Palette;
+            app.palette = crate::state::PaletteState {
+                mode: PaletteMode::Search,
+                query: argument,
+                selected: 0,
+            };
+            app.search_result = None;
+            return;
+        }
+        "/tools" => Some("toggle-tools"),
+        "/thinking" | "/reflexion" | "/réflexion" => Some("toggle-thinking"),
+        "/zen" => Some("toggle-zen"),
+        _ => None,
+    };
+    if let Some(command_id) = mapped {
+        execute_command(app, command_id, client).await;
+    } else {
+        app.error(format!("Commande inconnue: {command}"));
+    }
+}
+
+pub(super) async fn execute_command(app: &mut App, command: &str, client: &Client) {
+    match command {
+        "new-thread" => open_new_thread(app, client),
+        "add-project" => {
+            app.open_new_thread_after_project = false;
+            app.new_project_path.clear();
+            app.overlay = Overlay::AddProject;
+        }
+        "thread-settings" => open_thread_settings(app, client),
+        "queue" => {
+            app.overlay = Overlay::Queue;
+            app.queue_selected = 0;
+        }
+        "message-actions" => {
+            app.overlay = Overlay::MessageActions;
+            app.message_actions = MessageActionsState::default();
+        }
+        "fork" => {
+            let Some(thread) = app.selected_thread() else {
+                app.error("Aucun thread sélectionné");
+                return;
+            };
+            let params = ThreadForkParams {
+                thread_id: thread.id,
+                from_message_id: None,
+                title: None,
+                use_worktree: false,
+            };
+            match client.call(Method::ThreadFork, params_value(&params)).await {
+                Ok(value) => match serde_json::from_value::<ThreadDetail>(value) {
+                    Ok(detail) => {
+                        app.threads.push(detail.summary.clone());
+                        app.selected = app.threads.len() - 1;
+                        app.detail = Some(detail);
+                        app.success("Thread forké");
+                    }
+                    Err(err) => app.error(format!("Fork invalide: {err}")),
+                },
+                Err(err) => app.error(format!("Fork échoué: {err}")),
+            }
+        }
+        "rewind" => {
+            let Some(detail) = app.detail.as_ref() else {
+                app.error("Aucun thread sélectionné");
+                return;
+            };
+            let Some(message) = detail
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == rucher_protocol::MessageRole::User)
+                .cloned()
+            else {
+                app.error("Aucun message utilisateur à réécrire");
+                return;
+            };
+            app.overlay = Overlay::Confirm;
+            app.confirm = Some(ConfirmState {
+                title: "Rewind".to_owned(),
+                message: "Tronquer la conversation à partir du dernier message utilisateur ?"
+                    .to_owned(),
+                action: ConfirmAction::Rewind {
+                    thread_id: message.thread_id,
+                    message_id: message.id,
+                    restore_files: false,
+                },
+            });
+        }
+        "rollback" => {
+            let Some(checkpoint) = app
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.checkpoints.last())
+                .cloned()
+            else {
+                app.error("Aucun checkpoint disponible");
+                return;
+            };
+            app.overlay = Overlay::Confirm;
+            app.confirm = Some(ConfirmState {
+                title: "Rollback".to_owned(),
+                message: format!(
+                    "Restaurer les fichiers au dernier checkpoint ({}) ?",
+                    &checkpoint.commit[..checkpoint.commit.len().min(8)]
+                ),
+                action: ConfirmAction::Rollback {
+                    thread_id: checkpoint.thread_id,
+                    checkpoint_id: checkpoint.id,
+                },
+            });
+        }
+        "stop" => {
+            if let Some(thread) = app.selected_thread() {
+                match client
+                    .call(Method::ThreadStop, Some(json!({ "threadId": thread.id })))
+                    .await
+                {
+                    Ok(_) => {
+                        load_thread(app, client, thread.id).await;
+                        app.success("Run arrêté");
+                    }
+                    Err(err) => app.error(format!("Arrêt échoué: {err}")),
+                }
+            }
+        }
+        "diff" => load_diff(app, client, DiffScope::Uncommitted).await,
+        "diff-uncommitted" => load_diff(app, client, DiffScope::Uncommitted).await,
+        "diff-turn" => load_diff(app, client, DiffScope::Turn).await,
+        "diff-branch" => load_diff(app, client, DiffScope::Branch).await,
+        "diff-commits" => load_commits_diff(app, client).await,
+        "files" => load_files(app, client, None).await,
+        "activity" => {
+            if let Some(thread) = app.selected_thread() {
+                load_activity(app, client, thread.id).await;
+                app.panel = Panel::Activity;
+                app.focus = Focus::Panel;
+            }
+        }
+        "terminal" => {
+            load_terminals(app, client).await;
+            app.panel = Panel::Terminal;
+            app.focus = Focus::Panel;
+        }
+        "subagents" => {
+            app.panel = Panel::Subagents;
+            app.focus = Focus::Panel;
+        }
+        "checkpoints" => {
+            app.panel = Panel::Checkpoints;
+            app.focus = Focus::Panel;
+        }
+        "settings" => {
+            load_settings(app, client).await;
+            app.panel = Panel::Settings;
+            app.focus = Focus::Panel;
+        }
+        "restart-session" => {
+            if let Some(thread) = app.selected_thread() {
+                let params = rucher_protocol::AgentRestartSessionParams {
+                    thread_id: thread.id,
+                };
+                match client
+                    .call(Method::AgentRestartSession, params_value(&params))
+                    .await
+                {
+                    Ok(_) => app.success("Session agent redémarrée"),
+                    Err(err) => app.error(format!("Redémarrage session échoué: {err}")),
+                }
+            }
+        }
+        "commit" => {
+            if app.selected_thread().is_some() {
+                app.overlay = Overlay::Commit;
+            } else {
+                app.error("Aucun thread sélectionné");
+            }
+        }
+        "push" => {
+            if let Some(thread) = app.selected_thread() {
+                match client
+                    .call(Method::ThreadPush, Some(json!({ "threadId": thread.id })))
+                    .await
+                {
+                    Ok(value) => app.success(format!(
+                        "Poussé sur {}/{}",
+                        value["remote"].as_str().unwrap_or("origin"),
+                        value["branch"].as_str().unwrap_or("?")
+                    )),
+                    Err(err) => app.error(format!("Push échoué: {err}")),
+                }
+            }
+        }
+        "pr" => {
+            if let Some(thread) = app.selected_thread() {
+                match client
+                    .call(Method::ThreadPr, Some(json!({ "threadId": thread.id })))
+                    .await
+                {
+                    Ok(value) => app.success(format!(
+                        "PR créée : {}",
+                        value["url"].as_str().unwrap_or("?")
+                    )),
+                    Err(err) => app.error(format!("PR échouée: {err}")),
+                }
+            }
+        }
+        "refresh" => {
+            reload(app, client).await;
+            app.success("État rechargé");
+        }
+        "search" => {
+            app.overlay = Overlay::Palette;
+            app.palette = crate::state::PaletteState {
+                mode: PaletteMode::Search,
+                query: String::new(),
+                selected: 0,
+            };
+            app.search_result = None;
+        }
+        "search-transcript" => {
+            app.transcript_search_input = app.transcript.search.clone().unwrap_or_default();
+            app.overlay = Overlay::TranscriptSearch;
+        }
+        "rename" => {
+            if let Some(thread) = app.selected_thread() {
+                app.rename.input = thread.title;
+                app.overlay = Overlay::Rename;
+            }
+        }
+        "pin" => {
+            organize_current(app, client, |params, thread| {
+                params.pinned = Some(!thread.pinned);
+            })
+            .await
+        }
+        "settle" => {
+            organize_current(app, client, |params, thread| {
+                params.settled = Some(!thread.settled);
+            })
+            .await
+        }
+        "snooze" => {
+            let until = now_ms() + 3_600_000;
+            organize_current(app, client, move |params, _| {
+                params.snoozed_until = Some(until);
+            })
+            .await
+        }
+        "wake" => {
+            organize_current(app, client, |params, _| {
+                params.clear_snooze = true;
+            })
+            .await
+        }
+        "mark-read" => {
+            organize_current(app, client, |params, _| {
+                params.mark_read = true;
+            })
+            .await
+        }
+        "archive" => {
+            if !app.marked.is_empty() {
+                let thread_ids: Vec<rucher_protocol::ThreadId> =
+                    app.marked.iter().copied().collect();
+                app.overlay = Overlay::Confirm;
+                app.confirm = Some(ConfirmState {
+                    title: "Archiver les threads marqués".to_owned(),
+                    message: format!("Archiver {} thread(s) marqué(s) ?", thread_ids.len()),
+                    action: ConfirmAction::ArchiveMany { thread_ids },
+                });
+            } else if let Some(thread) = app.selected_thread() {
+                app.overlay = Overlay::Confirm;
+                app.confirm = Some(ConfirmState {
+                    title: "Archiver le thread".to_owned(),
+                    message: format!(
+                        "Archiver « {} » ? Le worktree sera supprimé s'il est propre.",
+                        thread.title
+                    ),
+                    action: ConfirmAction::Archive {
+                        thread_id: thread.id,
+                        force: false,
+                    },
+                });
+            }
+        }
+        "unarchive" => {
+            if let Some(thread) = app.selected_thread() {
+                let params = rucher_protocol::ThreadUnarchiveParams {
+                    thread_id: thread.id,
+                };
+                match client
+                    .call(Method::ThreadUnarchive, params_value(&params))
+                    .await
+                {
+                    Ok(value) => {
+                        if let Ok(summary) = serde_json::from_value::<ThreadSummary>(value) {
+                            upsert_thread(app, summary);
+                        }
+                        app.success("Thread désarchivé");
+                    }
+                    Err(err) => app.error(format!("Désarchivage échoué: {err}")),
+                }
+            }
+        }
+        "undo" => match app.undo.take() {
+            Some(UndoAction::Archive(thread_id)) => {
+                let params = rucher_protocol::ThreadUnarchiveParams { thread_id };
+                match client
+                    .call(Method::ThreadUnarchive, params_value(&params))
+                    .await
+                {
+                    Ok(value) => {
+                        if let Ok(summary) = serde_json::from_value::<ThreadSummary>(value) {
+                            upsert_thread(app, summary);
+                        }
+                        reload(app, client).await;
+                        app.success("Archivage annulé");
+                    }
+                    Err(err) => app.error(format!("Annulation échouée: {err}")),
+                }
+            }
+            Some(UndoAction::ArchiveMany(thread_ids)) => {
+                let mut restored = 0usize;
+                for thread_id in thread_ids {
+                    let params = rucher_protocol::ThreadUnarchiveParams { thread_id };
+                    if client
+                        .call(Method::ThreadUnarchive, params_value(&params))
+                        .await
+                        .is_ok()
+                    {
+                        restored += 1;
+                    }
+                }
+                reload(app, client).await;
+                app.success(format!("{restored} archivage(s) annulé(s)"));
+            }
+            Some(UndoAction::QueueRemove { thread_id, content }) => {
+                let params = ThreadSendParams {
+                    thread_id,
+                    content,
+                    mode: SendMode::Queue,
+                    attachments: Vec::new(),
+                };
+                match client.call(Method::ThreadSend, params_value(&params)).await {
+                    Ok(_) => app.success("Message remis en file"),
+                    Err(err) => app.error(format!("Annulation échouée: {err}")),
+                }
+            }
+            None => app.info("Rien à annuler"),
+        },
+        "stash" => {
+            if app.composer.text.trim().is_empty() {
+                if let Some(stashed) = app.composer.stash.pop() {
+                    app.composer.set_text(stashed);
+                    app.success("Brouillon restauré");
+                } else {
+                    app.info("Aucun brouillon en stash");
+                }
+            } else {
+                let text = std::mem::take(&mut app.composer.text);
+                app.composer.cursor = 0;
+                app.composer.scroll = 0;
+                app.composer.stash.push(text);
+                app.success("Brouillon mis en stash");
+            }
+        }
+        "attach-file" => {
+            load_files(app, client, None).await;
+            app.info("Sélectionnez un fichier puis 'a' pour l'attacher");
+        }
+        "toggle-zen" => {
+            app.zen_mode = !app.zen_mode;
+            app.info(if app.zen_mode {
+                "Mode Zen activé"
+            } else {
+                "Mode Zen désactivé"
+            });
+        }
+        "toggle-tools" => {
+            app.show_tool_calls = !app.show_tool_calls;
+            if app.show_tool_calls
+                && let Some(thread) = app.selected_thread()
+            {
+                load_activity(app, client, thread.id).await;
+            }
+            app.info(if app.show_tool_calls {
+                "Appels d'outils affichés"
+            } else {
+                "Appels d'outils masqués"
+            });
+        }
+        "toggle-thinking" => {
+            app.show_thinking = !app.show_thinking;
+            app.info(if app.show_thinking {
+                "Réflexion affichée"
+            } else {
+                "Réflexion masquée"
+            });
+        }
+        "help" => app.overlay = Overlay::Help,
+        "quit" => app.quit = true,
+        other => app.error(format!("Commande inconnue: {other}")),
+    }
+}
+
+async fn organize_current<F>(app: &mut App, client: &Client, mutate: F)
+where
+    F: Fn(&mut ThreadOrganizeParams, &ThreadSummary),
+{
+    let targets: Vec<ThreadSummary> = if app.marked.is_empty() {
+        app.selected_thread().into_iter().collect()
+    } else {
+        app.threads
+            .iter()
+            .filter(|thread| app.marked.contains(&thread.id))
+            .cloned()
+            .collect()
+    };
+    if targets.is_empty() {
+        app.error("Aucun thread sélectionné");
+        return;
+    }
+    let mut updated = 0usize;
+    for thread in &targets {
+        let mut params = ThreadOrganizeParams {
+            thread_id: thread.id,
+            ..Default::default()
+        };
+        mutate(&mut params, thread);
+        match client
+            .call(Method::ThreadOrganize, params_value(&params))
+            .await
+        {
+            Ok(value) => {
+                if let Ok(summary) = serde_json::from_value::<ThreadSummary>(value) {
+                    upsert_thread(app, summary);
+                }
+                updated += 1;
+            }
+            Err(err) => app.error(format!("Mise à jour échouée: {err}")),
+        }
+    }
+    if updated > 0 {
+        app.success(format!("{updated} thread(s) mis à jour"));
+    }
+}

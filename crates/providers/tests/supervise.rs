@@ -102,6 +102,38 @@ async fn long_stderr_lines_are_truncated() {
 }
 
 #[tokio::test]
+async fn stderr_sink_receives_lines_live() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (supervisor, _pipes) = SupervisedChild::spawn_with_stderr_sink(
+        HELPER,
+        &helper_args(&["stderr", "3"]),
+        None,
+        Some(tx),
+    )
+    .await
+    .expect("spawn helper");
+    let mut lines = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while lines.len() < 3 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "timeout stderr sink: {lines:?}");
+        let line = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timeout stderr sink")
+            .expect("canal stderr fermé");
+        lines.push(line);
+    }
+    assert!(lines[0].starts_with("ligne-longue-"));
+    assert_eq!(lines[0].chars().count(), MAX_STDERR_LINE_CHARS + 1);
+    assert_eq!(lines[1], "ligne-1");
+    assert_eq!(lines[2], "ligne-2");
+    supervisor
+        .shutdown(Duration::from_secs(1))
+        .await
+        .expect("shutdown");
+}
+
+#[tokio::test]
 async fn spawn_missing_binary_reports_unavailable() {
     let result = SupervisedChild::spawn("rucher-binaire-inexistant-xyz", &[], None).await;
     assert!(result.is_err());

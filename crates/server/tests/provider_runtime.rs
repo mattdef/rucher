@@ -533,6 +533,116 @@ async fn stop_cancels_streaming_then_new_message_uses_fallback_response() {
 }
 
 #[tokio::test]
+async fn fake_provider_stderr_is_recorded_in_activity() {
+    let scenario = FakeScenario {
+        turns: vec![FakeTurn {
+            steps: vec![
+                FakeStep::Stderr {
+                    text: "avertissement provider".to_owned(),
+                    delay_ms: 0,
+                },
+                FakeStep::Stderr {
+                    text: "deuxième ligne stderr".to_owned(),
+                    delay_ms: 0,
+                },
+                FakeStep::Complete {
+                    usage: None,
+                    delay_ms: 0,
+                },
+            ],
+        }],
+    };
+    let test = TestRuntime::start(scenario).await;
+    let mut rx = test.orchestrator.subscribe();
+    let project_id = test.store.load_projections().await.unwrap().projects[0].id;
+    let thread_id = test.create_thread(project_id, "fake").await;
+    test.orchestrator
+        .send_message(thread_id, "Salut")
+        .await
+        .unwrap();
+    let mut stderr_activities = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let notification = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timeout notifications stderr")
+            .unwrap();
+        match notification.method {
+            NotificationMethod::ActivityAppended => {
+                let entry = notification
+                    .params_as::<rucher_protocol::ActivityEntry>()
+                    .unwrap();
+                if entry.kind == ActivityKind::ProviderStderr {
+                    stderr_activities.push(entry.message);
+                }
+            }
+            NotificationMethod::RunCompleted => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        stderr_activities,
+        vec![
+            "avertissement provider".to_owned(),
+            "deuxième ligne stderr".to_owned(),
+        ]
+    );
+    let stored = test
+        .store
+        .list_activity(Some(thread_id), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored
+            .iter()
+            .filter(|entry| entry.kind == ActivityKind::ProviderStderr)
+            .count(),
+        2
+    );
+    test.stop_all().await;
+}
+
+#[tokio::test]
+async fn running_subagents_are_completed_when_turn_completes() {
+    use rucher_protocol::SubagentStatus;
+
+    let scenario = FakeScenario {
+        turns: vec![FakeTurn {
+            steps: vec![
+                FakeStep::Subagent {
+                    id: "sub-1".to_owned(),
+                    name: "explorer".to_owned(),
+                    status: SubagentStatus::Running,
+                    summary: Some("en cours".to_owned()),
+                    delay_ms: 0,
+                },
+                FakeStep::Complete {
+                    usage: None,
+                    delay_ms: 0,
+                },
+            ],
+        }],
+    };
+    let test = TestRuntime::start(scenario).await;
+    let project_id = test.store.load_projections().await.unwrap().projects[0].id;
+    let thread_id = test.create_thread(project_id, "fake").await;
+    test.orchestrator
+        .send_message(thread_id, "Salut")
+        .await
+        .unwrap();
+    let detail = wait_detail(&test.store, thread_id, |detail| {
+        detail.summary.status == ThreadStatus::Idle
+            && detail.runs.iter().all(|run| run.status.is_terminal())
+    })
+    .await;
+    assert_eq!(detail.subagents.len(), 1);
+    assert_eq!(detail.subagents[0].status, SubagentStatus::Completed);
+    assert_eq!(detail.subagents[0].name, "explorer");
+    test.stop_all().await;
+}
+
+#[tokio::test]
 async fn unknown_or_unavailable_provider_fails_run_cleanly() {
     let test = TestRuntime::start(FakeScenario::default()).await;
     let mut rx = test.orchestrator.subscribe();

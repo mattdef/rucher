@@ -21,7 +21,7 @@ use crate::binary::{ResolvedCommand, resolve_codex_command};
 use crate::error::ProviderError;
 use crate::jsonrpc_stdio::{Incoming, JsonRpcError, RpcClient, RpcConnection, spawn_jsonrpc};
 use crate::registry::ProviderConfig;
-use crate::supervise::SupervisedChild;
+use crate::supervise::{ChildPipes, SupervisedChild};
 use crate::traits::{Provider, ProviderEvent, ProviderFuture, ProviderSession, StartSessionParams};
 
 const AUTO_REFRESH_TTL: Duration = Duration::from_secs(5);
@@ -55,17 +55,35 @@ fn codex_info(available: bool, detail: Option<String>) -> ProviderInfo {
                 RuntimeMode::FullAccess,
             ],
             steering: false,
-            conversation_rollback: false,
-            subagents: false,
+            conversation_rollback: true,
+            subagents: true,
         },
     }
+}
+
+async fn spawn_codex_process(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    events: &mpsc::UnboundedSender<ProviderEvent>,
+) -> Result<(SupervisedChild, ChildPipes), ProviderError> {
+    let (stderr_tx, mut stderr_rx) = mpsc::unbounded_channel::<String>();
+    let (supervisor, pipes) =
+        SupervisedChild::spawn_with_stderr_sink(program, args, Some(cwd), Some(stderr_tx)).await?;
+    let stderr_events = events.clone();
+    tokio::spawn(async move {
+        while let Some(line) = stderr_rx.recv().await {
+            let _ = stderr_events.send(ProviderEvent::Stderr(line));
+        }
+    });
+    Ok((supervisor, pipes))
 }
 
 fn update_cache(
     cache: &Mutex<CodexCache>,
     result: Result<ResolvedCommand, String>,
 ) -> Result<ResolvedCommand, String> {
-    let mut guard = cache.lock().unwrap();
+    let mut guard = crate::lock_mutex(cache);
     guard.last_attempt = Instant::now();
     match &result {
         Ok(resolved) => {
@@ -149,9 +167,7 @@ impl CodexProvider {
     /// `windows-store`, `macos-app`).
     pub fn resolution_source(&self) -> Option<&'static str> {
         self.refresh_if_needed();
-        self.cache
-            .lock()
-            .unwrap()
+        crate::lock_mutex(&self.cache)
             .resolved
             .as_ref()
             .map(|resolved| resolved.source)
@@ -159,7 +175,7 @@ impl CodexProvider {
 
     fn refresh_if_needed(&self) {
         let needs = {
-            let guard = self.cache.lock().unwrap();
+            let guard = crate::lock_mutex(&self.cache);
             match &guard.resolved {
                 Some(resolved) => !Path::new(&resolved.program).is_file(),
                 None => guard.last_attempt.elapsed() >= AUTO_REFRESH_TTL,
@@ -171,12 +187,54 @@ impl CodexProvider {
         let result = resolve_codex_command(self.configured.as_deref());
         let _ = update_cache(&self.cache, result);
     }
+
+    /// Interroge `windowsSandbox/readiness` (Windows uniquement ; `None` ailleurs).
+    ///
+    /// Utilisé par `rucher doctor` pour signaler un sandbox Codex non configuré
+    /// avant qu'un thread en mode `Auto` n'échoue.
+    pub async fn probe_windows_sandbox_readiness(&self) -> Result<Option<String>, ProviderError> {
+        #[cfg(not(windows))]
+        {
+            let _ = self;
+            Ok(None)
+        }
+        #[cfg(windows)]
+        {
+            let resolved = update_cache(
+                &self.cache,
+                resolve_codex_command(self.configured.as_deref()),
+            )
+            .map_err(ProviderError::Unavailable)?;
+            let (supervisor, pipes) =
+                SupervisedChild::spawn(&resolved.program, &self.args, None).await?;
+            let RpcConnection {
+                client,
+                incoming: _incoming,
+            } = spawn_jsonrpc(pipes.stdout, pipes.stdin);
+            let result = async {
+                client
+                    .request(wire::INITIALIZE, wire::initialize_params())
+                    .await
+                    .map_err(|err| rpc_error("initialize", err))?;
+                let _ = client.notify(wire::INITIALIZED, json!({}));
+                let readiness = client
+                    .request(wire::WINDOWS_SANDBOX_READINESS, json!({}))
+                    .await
+                    .map_err(|err| rpc_error("windowsSandbox/readiness", err))?;
+                Ok(wire::windows_sandbox_readiness(&readiness).map(str::to_owned))
+            }
+            .await;
+            drop(client);
+            let _ = supervisor.shutdown(Duration::from_millis(300)).await;
+            result
+        }
+    }
 }
 
 impl Provider for CodexProvider {
     fn info(&self) -> ProviderInfo {
         self.refresh_if_needed();
-        let guard = self.cache.lock().unwrap();
+        let guard = crate::lock_mutex(&self.cache);
         codex_info(guard.resolved.is_some(), Some(guard.detail.clone()))
     }
 
@@ -194,7 +252,7 @@ impl Provider for CodexProvider {
                 .map_err(ProviderError::Unavailable)?;
             let cwd = params.cwd.clone();
             let spawn_result =
-                SupervisedChild::spawn(&resolved.program, &args, Some(cwd.as_path())).await;
+                spawn_codex_process(&resolved.program, &args, cwd.as_path(), &events).await;
             let (supervisor, pipes) = match spawn_result {
                 Ok(pair) => pair,
                 Err(first_error) => {
@@ -203,7 +261,7 @@ impl Provider for CodexProvider {
                     match retry {
                         Ok(again) if again.program != resolved.program => {
                             resolved = again;
-                            SupervisedChild::spawn(&resolved.program, &args, Some(cwd.as_path()))
+                            spawn_codex_process(&resolved.program, &args, cwd.as_path(), &events)
                                 .await?
                         }
                         _ => return Err(first_error),
@@ -211,7 +269,8 @@ impl Provider for CodexProvider {
                 }
             };
             let conn = spawn_jsonrpc(pipes.stdout, pipes.stdin);
-            let session = CodexSession::connect(conn, Some(supervisor), events, &params).await?;
+            let session =
+                CodexSession::connect_checked(conn, Some(supervisor), events, &params).await?;
             Ok(Box::new(session) as Box<dyn ProviderSession>)
         })
     }
@@ -264,7 +323,82 @@ impl Provider for CodexProvider {
             Ok(models)
         })
     }
+
+    fn rollback_conversation(
+        &self,
+        _thread_id: rucher_protocol::ThreadId,
+        resume_id: Option<String>,
+        turns: usize,
+    ) -> ProviderFuture<'_, Result<(), ProviderError>> {
+        let configured = self.configured.clone();
+        let args = self.args.clone();
+        let cache = Arc::clone(&self.cache);
+        Box::pin(async move {
+            if turns == 0 {
+                return Ok(());
+            }
+            let Some(thread_id) = resume_id.filter(|id| !id.trim().is_empty()) else {
+                return Ok(());
+            };
+            let resolved = update_cache(&cache, resolve_codex_command(configured.as_deref()))
+                .map_err(ProviderError::Unavailable)?;
+            let (supervisor, pipes) =
+                SupervisedChild::spawn(&resolved.program, &args, None).await?;
+            let RpcConnection {
+                client,
+                incoming: _incoming,
+            } = spawn_jsonrpc(pipes.stdout, pipes.stdin);
+            let result = rollback_thread(&client, &thread_id, turns).await;
+            drop(client);
+            let _ = supervisor.shutdown(Duration::from_millis(300)).await;
+            result
+        })
+    }
 }
+
+async fn rollback_thread(
+    client: &RpcClient,
+    thread_id: &str,
+    turns: usize,
+) -> Result<(), ProviderError> {
+    client
+        .request(wire::INITIALIZE, wire::initialize_params())
+        .await
+        .map_err(|err| rpc_error("initialize", err))?;
+    let _ = client.notify(wire::INITIALIZED, json!({}));
+    let limit = u32::try_from(turns).unwrap_or(u32::MAX).clamp(1, 100);
+    let listed = client
+        .request(
+            wire::THREAD_TURNS_LIST,
+            wire::thread_turns_list_params(thread_id, limit),
+        )
+        .await;
+    let response = match listed {
+        Ok(response) => response,
+        Err(err) => {
+            let message = err.to_string();
+            if message.contains("not materialized") || message.contains("no rollout found") {
+                return Ok(());
+            }
+            return Err(rpc_error("thread/turns/list", err));
+        }
+    };
+    let turn_ids = wire::parse_turn_ids(&response);
+    if turn_ids.is_empty() {
+        return Ok(());
+    }
+    let index = turns.saturating_sub(1).min(turn_ids.len() - 1);
+    let before_turn_id = &turn_ids[index];
+    client
+        .request(
+            wire::THREAD_REVERT,
+            wire::thread_revert_params(thread_id, before_turn_id),
+        )
+        .await
+        .map_err(|err| rpc_error("thread/revert", err))?;
+    Ok(())
+}
+
 struct CodexState {
     thread_id: String,
     turn_id: Option<String>,
@@ -284,11 +418,31 @@ pub struct CodexSession {
 }
 
 impl CodexSession {
+    #[cfg(test)]
     async fn connect(
         conn: RpcConnection,
         supervisor: Option<SupervisedChild>,
         events: mpsc::UnboundedSender<ProviderEvent>,
         params: &StartSessionParams,
+    ) -> Result<Self, ProviderError> {
+        Self::connect_inner(conn, supervisor, events, params, false).await
+    }
+
+    async fn connect_checked(
+        conn: RpcConnection,
+        supervisor: Option<SupervisedChild>,
+        events: mpsc::UnboundedSender<ProviderEvent>,
+        params: &StartSessionParams,
+    ) -> Result<Self, ProviderError> {
+        Self::connect_inner(conn, supervisor, events, params, cfg!(windows)).await
+    }
+
+    async fn connect_inner(
+        conn: RpcConnection,
+        supervisor: Option<SupervisedChild>,
+        events: mpsc::UnboundedSender<ProviderEvent>,
+        params: &StartSessionParams,
+        check_windows_sandbox: bool,
     ) -> Result<Self, ProviderError> {
         let RpcConnection { client, incoming } = conn;
         let cwd = params.cwd.to_string_lossy().into_owned();
@@ -298,6 +452,24 @@ impl CodexSession {
             .await
             .map_err(|err| rpc_error("initialize", err))?;
         let _ = client.notify(wire::INITIALIZED, serde_json::json!({}));
+
+        if check_windows_sandbox
+            && matches!(
+                params.runtime_mode,
+                RuntimeMode::Auto | RuntimeMode::AutoAcceptEdits
+            )
+        {
+            let readiness = client
+                .request(wire::WINDOWS_SANDBOX_READINESS, json!({}))
+                .await
+                .map_err(|err| rpc_error("windowsSandbox/readiness", err))?;
+            let status = wire::windows_sandbox_readiness(&readiness).unwrap_or("unknown");
+            if status != "ready" {
+                return Err(ProviderError::Unavailable(
+                    wire::windows_sandbox_unavailable_message(status),
+                ));
+            }
+        }
 
         let thread_id = if let Some(resume_id) = params.resume_id.clone() {
             let result = client
@@ -368,7 +540,7 @@ impl ProviderSession for CodexSession {
         let state = Arc::clone(&self.state);
         Box::pin(async move {
             let thread_id = {
-                let mut guard = state.lock().unwrap();
+                let mut guard = crate::lock_mutex(&state);
                 if guard.cancelled {
                     return Err(ProviderError::SessionClosed);
                 }
@@ -390,7 +562,7 @@ impl ProviderSession for CodexSession {
                 match result {
                     Ok(value) => {
                         if let Some(turn_id) = wire::extract_turn_id(&value) {
-                            let mut guard = task_state.lock().unwrap();
+                            let mut guard = crate::lock_mutex(&task_state);
                             if guard.turn_id.is_none() {
                                 guard.turn_id = Some(turn_id);
                             }
@@ -398,7 +570,7 @@ impl ProviderSession for CodexSession {
                     }
                     Err(err) => {
                         let cancelled = {
-                            let mut guard = task_state.lock().unwrap();
+                            let mut guard = crate::lock_mutex(&task_state);
                             guard.turn_active = false;
                             guard.cancelled
                         };
@@ -423,9 +595,7 @@ impl ProviderSession for CodexSession {
         let state = Arc::clone(&self.state);
         let request_id = request_id.to_owned();
         Box::pin(async move {
-            let rpc_id = state
-                .lock()
-                .unwrap()
+            let rpc_id = crate::lock_mutex(&state)
                 .pending_permissions
                 .remove(&request_id)
                 .ok_or_else(|| ProviderError::UnknownPermission(request_id.clone()))?;
@@ -440,7 +610,7 @@ impl ProviderSession for CodexSession {
         let state = Arc::clone(&self.state);
         Box::pin(async move {
             let (thread_id, turn_id) = {
-                let mut guard = state.lock().unwrap();
+                let mut guard = crate::lock_mutex(&state);
                 if guard.cancelled {
                     return Ok(());
                 }
@@ -459,7 +629,7 @@ impl ProviderSession for CodexSession {
     fn shutdown(&self) -> ProviderFuture<'_, Result<(), ProviderError>> {
         Box::pin(async move {
             {
-                let mut guard = self.state.lock().unwrap();
+                let mut guard = crate::lock_mutex(&self.state);
                 guard.cancelled = true;
                 guard.pending_permissions.clear();
             }
@@ -538,7 +708,7 @@ async fn codex_event_loop(
     while let Some(message) = incoming.recv().await {
         match message {
             Incoming::Notification { method, params } => {
-                let cancelled = state.lock().unwrap().cancelled;
+                let cancelled = crate::lock_mutex(&state).cancelled;
                 if cancelled {
                     continue;
                 }
@@ -548,7 +718,7 @@ async fn codex_event_loop(
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                 {
-                    let mut guard = state.lock().unwrap();
+                    let mut guard = crate::lock_mutex(&state);
                     if guard.turn_id.is_none() {
                         guard.turn_id = Some(turn_id);
                     }
@@ -558,14 +728,14 @@ async fn codex_event_loop(
                     let _ = events.send(event);
                 }
                 if terminal {
-                    let mut guard = state.lock().unwrap();
+                    let mut guard = crate::lock_mutex(&state);
                     guard.turn_active = false;
                     drop(guard);
                     break;
                 }
             }
             Incoming::Request { id, method, params } => {
-                let cancelled = state.lock().unwrap().cancelled;
+                let cancelled = crate::lock_mutex(&state).cancelled;
                 if wire::is_approval_request(&method) {
                     if cancelled {
                         let _ =
@@ -574,9 +744,7 @@ async fn codex_event_loop(
                     }
                     let key = id_key(&id);
                     let (tool, detail) = wire::approval_tool_and_detail(&method, &params);
-                    state
-                        .lock()
-                        .unwrap()
+                    crate::lock_mutex(&state)
                         .pending_permissions
                         .insert(key.clone(), id);
                     let _ = events.send(ProviderEvent::PermissionRequested {
@@ -593,7 +761,7 @@ async fn codex_event_loop(
     }
 
     let still_active = {
-        let mut guard = state.lock().unwrap();
+        let mut guard = crate::lock_mutex(&state);
         let active = guard.turn_active && !guard.cancelled;
         guard.turn_active = false;
         active

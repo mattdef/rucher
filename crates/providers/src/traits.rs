@@ -69,6 +69,8 @@ pub enum ProviderEvent {
         status: SubagentStatus,
         summary: Option<String>,
     },
+    /// Ligne de stderr émise par le process provider (diagnostic).
+    Stderr(String),
     /// Le process/sous-processus provider s'est arrêté.
     Exited { code: Option<i32> },
 }
@@ -96,9 +98,13 @@ pub trait Provider: Send + Sync {
     ) -> ProviderFuture<'_, Result<Box<dyn ProviderSession>, ProviderError>>;
 
     /// Rollback conversationnel côté provider (capacité `conversation_rollback`).
+    ///
+    /// `resume_id` est l'identifiant de conversation provider persisté pour le thread
+    /// (`meta` `provider_session:<thread>`), `turns` le nombre de tours à retirer.
     fn rollback_conversation(
         &self,
         _thread_id: ThreadId,
+        _resume_id: Option<String>,
         _turns: usize,
     ) -> ProviderFuture<'_, Result<(), ProviderError>> {
         Box::pin(async { Ok(()) })

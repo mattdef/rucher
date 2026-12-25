@@ -18,19 +18,11 @@ pub fn server_json_path(data_dir: &Path) -> PathBuf {
     data_dir.join("server.json")
 }
 
-/// Écrit `server.json` en restreignant les permissions (0600 sur Unix).
+/// Écrit `server.json` en restreignant les permissions (0600 Unix, DACL
+/// propriétaire + SYSTEM sur Windows).
 pub fn write_server_info(path: &Path, info: &ServerInfo) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let text = serde_json::to_string_pretty(info).map_err(io::Error::other)?;
-    fs::write(path, text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    crate::write_private_file(path, text.as_bytes())
 }
 
 pub fn read_server_info(path: &Path) -> io::Result<ServerInfo> {

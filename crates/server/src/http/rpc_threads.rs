@@ -1,0 +1,585 @@
+use super::*;
+
+pub(super) fn handles(method: &Method) -> bool {
+    matches!(
+        method,
+        Method::Initialize
+            | Method::ProviderList
+            | Method::ProviderModels
+            | Method::ProjectList
+            | Method::ProjectAdd
+            | Method::ThreadCreate
+            | Method::ThreadList
+            | Method::ThreadGet
+            | Method::ThreadSend
+            | Method::ThreadStop
+            | Method::ThreadRollback
+            | Method::ThreadArchive
+            | Method::ThreadUpdate
+            | Method::ThreadUnarchive
+            | Method::ThreadOrganize
+            | Method::ThreadQueueList
+            | Method::ThreadQueueEdit
+            | Method::ThreadQueueRemove
+            | Method::ThreadQueuePromote
+    )
+}
+
+pub(super) async fn dispatch(
+    state: &Arc<AppState>,
+    scopes: Scopes,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    match &request.method {
+        Method::Initialize => {
+            let params: InitializeParams = parse_params(request)?;
+            params.validate()?;
+            to_value(&InitializeResult {
+                protocol_version: PROTOCOL_VERSION,
+                server_name: "rucher".to_owned(),
+                server_version: env!("CARGO_PKG_VERSION").to_owned(),
+            })
+        }
+        Method::ProviderList => {
+            check_scopes(scopes, Scopes::READ)?;
+            to_value(&ProviderListResult {
+                providers: state.registry.list(),
+            })
+        }
+        Method::ProviderModels => {
+            check_scopes(scopes, Scopes::READ)?;
+            let params: ProviderModelsParams = parse_params(request)?;
+            let projections = state.store.load_projections().await.map_err(store_error)?;
+            let project = projections
+                .projects
+                .into_iter()
+                .find(|project| project.id == params.project_id)
+                .ok_or_else(|| {
+                    protocol_error(
+                        ErrorCode::NotFound,
+                        format!("projet {} introuvable", params.project_id),
+                    )
+                })?;
+            ensure_project_directory(&project)?;
+            let provider = state.registry.get(&params.provider_id).ok_or_else(|| {
+                protocol_error(
+                    ErrorCode::NotFound,
+                    format!("provider inconnu: {}", params.provider_id),
+                )
+            })?;
+            let info = provider.info();
+            if !info.available {
+                return Err(protocol_error(
+                    ErrorCode::ProviderUnavailable,
+                    format!("provider indisponible: {}", params.provider_id),
+                ));
+            }
+            let models = provider
+                .list_models(Path::new(&project.path))
+                .await
+                .map_err(|err| match err {
+                    rucher_providers::ProviderError::Unavailable(_) => {
+                        protocol_error(ErrorCode::ProviderUnavailable, err.to_string())
+                    }
+                    other => protocol_error(ErrorCode::ProviderError, other.to_string()),
+                })?;
+            to_value(&ProviderModelsResult { models })
+        }
+        Method::ProjectList => {
+            check_scopes(scopes, Scopes::READ)?;
+            let projections = state.store.load_projections().await.map_err(store_error)?;
+            to_value(&ProjectListResult {
+                projects: projections.projects,
+            })
+        }
+        Method::ProjectAdd => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: ProjectAddParams = parse_params(request)?;
+            let resolved = state
+                .vcs
+                .resolve_project(Path::new(&params.path))
+                .await
+                .map_err(vcs_error)?;
+            let root = resolved.path;
+            let root_path = root.to_string_lossy().into_owned();
+            if let Some(existing) = state
+                .store
+                .find_project_by_path(root_path.clone())
+                .await
+                .map_err(store_error)?
+            {
+                return to_value(&existing);
+            }
+            let project = Project {
+                id: ProjectId::new(),
+                name: root
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("project")
+                    .to_owned(),
+                path: root_path,
+                created_at: now_ms(),
+                is_git: resolved.is_git,
+            };
+            match state.store.insert_project(project.clone()).await {
+                Ok(()) => to_value(&project),
+                Err(StoreError::ProjectAlreadyExists(_)) => {
+                    let existing = state
+                        .store
+                        .find_project_by_path(project.path.clone())
+                        .await
+                        .map_err(store_error)?
+                        .ok_or_else(|| {
+                            store_error(StoreError::ProjectAlreadyExists(project.path))
+                        })?;
+                    to_value(&existing)
+                }
+                Err(err) => Err(store_error(err)),
+            }
+        }
+        Method::ThreadCreate => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: ThreadCreateParams = parse_params(request)?;
+            let projections = state.store.load_projections().await.map_err(store_error)?;
+            let project = projections
+                .projects
+                .into_iter()
+                .find(|project| project.id == params.project_id)
+                .ok_or_else(|| {
+                    protocol_error(
+                        ErrorCode::NotFound,
+                        format!("projet {} introuvable", params.project_id),
+                    )
+                })?;
+            ensure_project_directory(&project)?;
+            let provider = state.registry.get(&params.provider_id).ok_or_else(|| {
+                protocol_error(
+                    ErrorCode::NotFound,
+                    format!("provider inconnu: {}", params.provider_id),
+                )
+            })?;
+            let info = provider.info();
+            if !info.available {
+                return Err(protocol_error(
+                    ErrorCode::ProviderUnavailable,
+                    format!("provider indisponible: {}", params.provider_id),
+                ));
+            }
+            if !info.capabilities.permission_modes.is_empty()
+                && !info
+                    .capabilities
+                    .permission_modes
+                    .contains(&params.runtime_mode)
+            {
+                return Err(protocol_error(
+                    ErrorCode::InvalidParams,
+                    format!(
+                        "mode {:?} non supporté par le provider {}",
+                        params.runtime_mode, params.provider_id
+                    ),
+                ));
+            }
+            let model_variant = match params.model_variant.clone() {
+                Some(variant) if variant.trim().is_empty() => {
+                    return Err(protocol_error(
+                        ErrorCode::InvalidParams,
+                        "variant de modèle vide",
+                    ));
+                }
+                Some(variant) if variant.trim().eq_ignore_ascii_case("default") => None,
+                Some(variant) => Some(variant.trim().to_owned()),
+                None => None,
+            };
+            let catalog = match provider.list_models(Path::new(&project.path)).await {
+                Ok(models) if !models.is_empty() => Some(models),
+                Ok(_) => None,
+                Err(err) => {
+                    tracing::warn!(
+                        provider = %params.provider_id,
+                        error = %err,
+                        "catalogue modèles indisponible pour thread.create"
+                    );
+                    None
+                }
+            };
+            if let Some(models) = catalog {
+                let model = models
+                    .iter()
+                    .find(|model| model.id == params.model_id)
+                    .ok_or_else(|| {
+                        protocol_error(
+                            ErrorCode::InvalidParams,
+                            format!("modèle inconnu: {}", params.model_id),
+                        )
+                    })?;
+                if let Some(variant) = model_variant.as_deref()
+                    && !model
+                        .variants
+                        .iter()
+                        .any(|candidate| candidate.id == variant)
+                {
+                    return Err(protocol_error(
+                        ErrorCode::InvalidParams,
+                        format!("variant inconnu pour {}: {variant}", params.model_id),
+                    ));
+                }
+            } else if !info.capabilities.models.is_empty()
+                && !info
+                    .capabilities
+                    .models
+                    .iter()
+                    .any(|model| model.id == params.model_id)
+            {
+                return Err(protocol_error(
+                    ErrorCode::InvalidParams,
+                    format!("modèle inconnu: {}", params.model_id),
+                ));
+            }
+            let thread_id = ThreadId::new();
+            let worktree = if let Some(reuse_path) = params
+                .reuse_worktree_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+            {
+                if !project.is_git {
+                    return Err(protocol_error(
+                        ErrorCode::InvalidParams,
+                        "worktree indisponible pour un projet local sans Git",
+                    ));
+                }
+                let path = PathBuf::from(reuse_path);
+                if !path.is_dir() {
+                    return Err(protocol_error(
+                        ErrorCode::InvalidParams,
+                        format!("worktree introuvable: {reuse_path}"),
+                    ));
+                }
+                let branch = state.vcs.current_branch(&path).await.map_err(vcs_error)?;
+                Some(rucher_protocol::WorktreeInfo {
+                    path: path.to_string_lossy().into_owned(),
+                    branch,
+                })
+            } else if params.use_worktree {
+                if !project.is_git {
+                    return Err(protocol_error(
+                        ErrorCode::InvalidParams,
+                        "worktree indisponible pour un projet local sans Git (useWorktree=false)",
+                    ));
+                }
+                Some(
+                    state
+                        .vcs
+                        .create_worktree(&project, thread_id)
+                        .await
+                        .map_err(vcs_error)?,
+                )
+            } else {
+                None
+            };
+            let config = rucher_core::ThreadConfig {
+                project_id: params.project_id,
+                title: params
+                    .title
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or_else(|| "Nouveau thread".to_owned()),
+                provider_id: params.provider_id,
+                model_id: params.model_id,
+                model_variant,
+                runtime_mode: params.runtime_mode,
+                worktree,
+                conversation_rollback: info.capabilities.conversation_rollback,
+            };
+            if let Err(err) = state
+                .orchestrator
+                .create_thread_with_id(thread_id, config)
+                .await
+            {
+                let _ = state.vcs.remove_worktree(&project, thread_id, true).await;
+                return Err(orchestrator_error(err));
+            }
+            let detail = thread_detail(state, thread_id).await?;
+            to_value(&detail)
+        }
+        Method::ThreadList => {
+            check_scopes(scopes, Scopes::READ)?;
+            let params =
+                optional_params::<ThreadListParams>(request)?.unwrap_or(ThreadListParams {
+                    project_id: None,
+                    include_archived: false,
+                });
+            let mut threads: Vec<ThreadSummary> = state
+                .store
+                .list_threads(params.include_archived)
+                .await
+                .map_err(store_error)?
+                .into_iter()
+                .filter(|summary| {
+                    params
+                        .project_id
+                        .is_none_or(|project_id| summary.project_id == project_id)
+                })
+                .collect();
+            threads.sort_by_key(|summary| std::cmp::Reverse(summary.updated_at));
+            to_value(&ThreadListResult { threads })
+        }
+        Method::ThreadGet => {
+            check_scopes(scopes, Scopes::READ)?;
+            let params: ThreadGetParams = parse_params(request)?;
+            let detail = thread_detail(state, params.thread_id).await?;
+            to_value(&detail)
+        }
+        Method::ThreadSend => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: ThreadSendParams = parse_params(request)?;
+            let detail = thread_detail(state, params.thread_id).await?;
+            let project = project_for_thread(state, &detail).await?;
+            ensure_project_directory(&project)?;
+            let outcome = state
+                .orchestrator
+                .send_message_with(
+                    params.thread_id,
+                    params.content,
+                    params.attachments,
+                    params.mode,
+                )
+                .await
+                .map_err(orchestrator_error)?;
+            to_value(&ThreadSendResult {
+                thread_id: params.thread_id,
+                queued: outcome.queued,
+            })
+        }
+        Method::ThreadStop => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: ThreadStopParams = parse_params(request)?;
+            state
+                .orchestrator
+                .stop(params.thread_id)
+                .await
+                .map_err(orchestrator_error)?;
+            let detail = thread_detail(state, params.thread_id).await?;
+            to_value(&detail.summary)
+        }
+        Method::ThreadRollback => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: ThreadRollbackParams = parse_params(request)?;
+            state
+                .orchestrator
+                .rollback(params.thread_id, params.checkpoint_id)
+                .await
+                .map_err(orchestrator_error)?;
+            let detail = thread_detail(state, params.thread_id).await?;
+            to_value(&detail.summary)
+        }
+        Method::ThreadArchive => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: rucher_protocol::ThreadArchiveParams = parse_params(request)?;
+            let detail = thread_detail(state, params.thread_id).await?;
+            if detail.summary.active_run.is_some() {
+                return Err(protocol_error(
+                    ErrorCode::InvalidState,
+                    "thread occupé par un run actif",
+                ));
+            }
+            if let Some(worktree) = &detail.summary.worktree {
+                let projections = state.store.load_projections().await.map_err(store_error)?;
+                let project = projections
+                    .projects
+                    .into_iter()
+                    .find(|project| project.id == detail.summary.project_id)
+                    .ok_or_else(|| {
+                        protocol_error(ErrorCode::NotFound, "projet du thread introuvable")
+                    })?;
+                state
+                    .vcs
+                    .remove_worktree(&project, params.thread_id, params.force)
+                    .await
+                    .map_err(vcs_error)?;
+                let _ = worktree;
+            }
+            state
+                .orchestrator
+                .archive_thread(params.thread_id)
+                .await
+                .map_err(orchestrator_error)?;
+            state.terminals.close_thread(params.thread_id);
+            let detail = thread_detail(state, params.thread_id).await?;
+            to_value(&detail.summary)
+        }
+        Method::ThreadUpdate => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: ThreadUpdateParams = parse_params(request)?;
+            let detail = thread_detail(state, params.thread_id).await?;
+            let project = project_for_thread(state, &detail).await?;
+            ensure_project_directory(&project)?;
+            if let Some(provider_id) = params.provider_id.as_deref() {
+                let provider = state.registry.get(provider_id).ok_or_else(|| {
+                    protocol_error(
+                        ErrorCode::NotFound,
+                        format!("provider inconnu: {provider_id}"),
+                    )
+                })?;
+                if !provider.info().available {
+                    return Err(protocol_error(
+                        ErrorCode::ProviderUnavailable,
+                        format!("provider indisponible: {provider_id}"),
+                    ));
+                }
+            }
+            if let Some(mode) = params.runtime_mode {
+                let provider_id = params
+                    .provider_id
+                    .clone()
+                    .unwrap_or_else(|| detail.summary.provider_id.clone());
+                if let Some(provider) = state.registry.get(&provider_id) {
+                    let info = provider.info();
+                    if !info.capabilities.permission_modes.is_empty()
+                        && !info.capabilities.permission_modes.contains(&mode)
+                    {
+                        return Err(protocol_error(
+                            ErrorCode::InvalidParams,
+                            format!("mode {mode:?} non supporté par le provider {provider_id}"),
+                        ));
+                    }
+                }
+            }
+            if params.provider_id.is_some() || params.model_id.is_some() {
+                let provider_id = params
+                    .provider_id
+                    .clone()
+                    .unwrap_or_else(|| detail.summary.provider_id.clone());
+                let model_id = params
+                    .model_id
+                    .clone()
+                    .unwrap_or_else(|| detail.summary.model_id.clone());
+                if let Some(provider) = state.registry.get(&provider_id)
+                    && let Ok(models) = provider.list_models(Path::new(&project.path)).await
+                    && !models.is_empty()
+                {
+                    let model = models
+                        .iter()
+                        .find(|model| model.id == model_id)
+                        .ok_or_else(|| {
+                            protocol_error(
+                                ErrorCode::InvalidParams,
+                                format!("modèle inconnu: {model_id}"),
+                            )
+                        })?;
+                    if let Some(variant) = params.model_variant.as_deref()
+                        && !variant.trim().is_empty()
+                        && !variant.trim().eq_ignore_ascii_case("default")
+                        && !model
+                            .variants
+                            .iter()
+                            .any(|candidate| candidate.id == variant.trim())
+                    {
+                        return Err(protocol_error(
+                            ErrorCode::InvalidParams,
+                            format!("variant inconnu pour {model_id}: {variant}"),
+                        ));
+                    }
+                }
+            }
+            let model_variant = match params.model_variant {
+                Some(variant) => {
+                    let trimmed = variant.trim();
+                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+                        Some(None)
+                    } else {
+                        Some(Some(trimmed.to_owned()))
+                    }
+                }
+                None if params.model_id.is_some() => Some(None),
+                None => None,
+            };
+            state
+                .orchestrator
+                .update_thread(
+                    params.thread_id,
+                    params.title,
+                    params.provider_id,
+                    params.model_id,
+                    model_variant,
+                    params.runtime_mode,
+                )
+                .await
+                .map_err(orchestrator_error)?;
+            let detail = thread_detail(state, params.thread_id).await?;
+            to_value(&detail)
+        }
+        Method::ThreadUnarchive => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: ThreadUnarchiveParams = parse_params(request)?;
+            state
+                .orchestrator
+                .unarchive_thread(params.thread_id)
+                .await
+                .map_err(orchestrator_error)?;
+            let detail = thread_detail(state, params.thread_id).await?;
+            to_value(&detail.summary)
+        }
+        Method::ThreadOrganize => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: ThreadOrganizeParams = parse_params(request)?;
+            let snoozed_until = if params.clear_snooze {
+                Some(None)
+            } else {
+                params.snoozed_until.map(Some)
+            };
+            state
+                .orchestrator
+                .organize_thread(
+                    params.thread_id,
+                    params.title,
+                    params.pinned,
+                    params.settled,
+                    snoozed_until,
+                    params.mark_read,
+                )
+                .await
+                .map_err(orchestrator_error)?;
+            let detail = thread_detail(state, params.thread_id).await?;
+            to_value(&detail.summary)
+        }
+        Method::ThreadQueueList => {
+            check_scopes(scopes, Scopes::READ)?;
+            let params: ThreadQueueParams = parse_params(request)?;
+            to_value(&queue_result(state, params.thread_id).await?)
+        }
+        Method::ThreadQueueEdit => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: ThreadQueueEditParams = parse_params(request)?;
+            state
+                .orchestrator
+                .edit_queued_turn(params.thread_id, params.run_id, params.content)
+                .await
+                .map_err(orchestrator_error)?;
+            to_value(&queue_result(state, params.thread_id).await?)
+        }
+        Method::ThreadQueueRemove => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: ThreadQueueRunParams = parse_params(request)?;
+            state
+                .orchestrator
+                .remove_queued_turn(params.thread_id, params.run_id)
+                .await
+                .map_err(orchestrator_error)?;
+            to_value(&queue_result(state, params.thread_id).await?)
+        }
+        Method::ThreadQueuePromote => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: ThreadQueueRunParams = parse_params(request)?;
+            state
+                .orchestrator
+                .promote_queued_turn(params.thread_id, params.run_id)
+                .await
+                .map_err(orchestrator_error)?;
+            to_value(&queue_result(state, params.thread_id).await?)
+        }
+        _ => Err(protocol_error(
+            ErrorCode::InvalidRequest,
+            "méthode non routée",
+        )),
+    }
+}

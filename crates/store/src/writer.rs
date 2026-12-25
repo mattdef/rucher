@@ -64,6 +64,11 @@ enum Request {
         run_id: RunId,
         reply: Reply<Vec<SubagentInfo>>,
     },
+    CompleteSubagents {
+        thread_id: ThreadId,
+        run_id: RunId,
+        reply: Reply<Vec<SubagentInfo>>,
+    },
     UpsertSubagent {
         thread_id: ThreadId,
         subagent: SubagentInfo,
@@ -244,6 +249,20 @@ impl Store {
         run_id: RunId,
     ) -> Result<Vec<SubagentInfo>, StoreError> {
         self.request(|reply| Request::CancelSubagents {
+            thread_id,
+            run_id,
+            reply,
+        })
+        .await
+    }
+
+    /// Passe en `completed` les sous-agents encore actifs d'un run terminé.
+    pub async fn complete_subagents(
+        &self,
+        thread_id: ThreadId,
+        run_id: RunId,
+    ) -> Result<Vec<SubagentInfo>, StoreError> {
+        self.request(|reply| Request::CompleteSubagents {
             thread_id,
             run_id,
             reply,
@@ -445,6 +464,13 @@ fn handle_request(
             reply,
         } => {
             let _ = reply.send(projections::cancel_subagents(conn, thread_id, run_id));
+        }
+        Request::CompleteSubagents {
+            thread_id,
+            run_id,
+            reply,
+        } => {
+            let _ = reply.send(projections::complete_subagents(conn, thread_id, run_id));
         }
         Request::UpsertSubagent {
             thread_id,

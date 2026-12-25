@@ -41,6 +41,7 @@ pub fn reduce(app: &mut App, action: Action) -> Vec<Effect> {
         Action::Tick => {
             app.spinner_tick = app.spinner_tick.wrapping_add(1);
             app.expire_toasts();
+            app.flush_pending_deltas();
             vec![Effect::Tick]
         }
     }

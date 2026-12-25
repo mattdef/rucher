@@ -4,9 +4,9 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use rucher_protocol::{Project, ProjectId};
-use rucher_providers::{ProviderRegistry, ProvidersConfig};
+use rucher_providers::{CodexProvider, ProviderRegistry, ProvidersConfig};
 use rucher_server::{
     AppState, AuthState, EffectWorker, InstanceLock, Orchestrator, ProviderRuntime, ServerInfo,
     VcsExecutor, WorkerConfig, now_ms, publish_stopping, read_server_info, serve_with_shutdown,
@@ -35,8 +35,13 @@ enum Commands {
     Attach(AttachArgs),
     /// Génère un code de pairing à usage unique sur le serveur local.
     Pair(PairArgs),
-    /// Diagnostique l'installation (outils, config, providers).
+    /// Diagnostique l'installation (outils, config, auth, providers, suggestions).
     Doctor,
+    /// Génère un script de complétion shell pour rucher.
+    Completions {
+        /// Shell cible (bash, zsh, fish, powershell, elvish).
+        shell: clap_complete::Shell,
+    },
     /// Gère les projets (dépôts Git) enregistrés.
     Project(ProjectArgs),
 }
@@ -101,10 +106,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some(Commands::Serve(args)) => cmd_serve(args).await,
         Some(Commands::Attach(args)) => cmd_attach(args).await,
         Some(Commands::Pair(args)) => cmd_pair(args).await,
-        Some(Commands::Doctor) => cmd_doctor(),
+        Some(Commands::Doctor) => cmd_doctor().await,
+        Some(Commands::Completions { shell }) => cmd_completions(shell),
         Some(Commands::Project(args)) => cmd_project(args).await,
         None => cmd_default().await,
     }
+}
+
+fn cmd_completions(shell: clap_complete::Shell) -> Result<(), Box<dyn Error>> {
+    let mut command = Cli::command();
+    let name = command.get_name().to_owned();
+    clap_complete::generate(shell, &mut command, name, &mut std::io::stdout());
+    Ok(())
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -192,7 +205,7 @@ async fn start_local_server(
         provider_worker.spawn_for(&[rucher_store::Lane::Provider], shutdown.clone());
     let vcs_handles = vcs_worker.spawn_for(&[rucher_store::Lane::Vcs], shutdown.clone());
 
-    let (auth, admin_token) = AuthState::new();
+    let (auth, admin_token) = AuthState::new()?;
     let state = Arc::new(AppState::new(
         orchestrator.clone(),
         store,
@@ -476,12 +489,8 @@ fn save_stored_token(addr: &str, token: &str) -> Result<(), Box<dyn Error>> {
         std::collections::BTreeMap::new()
     };
     map.insert(addr.to_owned(), token.to_owned());
-    std::fs::write(&path, serde_json::to_string_pretty(&map)?)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    }
+    let text = serde_json::to_string_pretty(&map)?;
+    rucher_server::write_private_file(&path, text.as_bytes())?;
     Ok(())
 }
 
@@ -572,65 +581,288 @@ async fn cmd_project(args: ProjectArgs) -> Result<(), Box<dyn Error>> {
     }
 }
 
-fn cmd_doctor() -> Result<(), Box<dyn Error>> {
+async fn cmd_doctor() -> Result<(), Box<dyn Error>> {
+    let mut suggestions: Vec<String> = Vec::new();
     println!("rucher {}", env!("CARGO_PKG_VERSION"));
+
+    println!("\nOutils :");
     for tool in ["git", "gh"] {
         match Command::new(tool).arg("--version").output() {
             Ok(output) if output.status.success() => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
-                println!("{tool}: {}", stdout.lines().next().unwrap_or("").trim());
+                println!("  {tool}: {}", stdout.lines().next().unwrap_or("").trim());
             }
-            _ => println!("{tool}: introuvable"),
+            _ => {
+                println!("  {tool}: introuvable");
+                if tool == "git" {
+                    suggestions.push(
+                        "Installer git (requis pour les worktrees, diffs et commits).".to_owned(),
+                    );
+                } else {
+                    suggestions.push(
+                        "Installer GitHub CLI (`gh`) pour créer des PR ; le reste fonctionne sans."
+                            .to_owned(),
+                    );
+                }
+            }
         }
     }
+
+    println!("\nConfiguration :");
     let config_path = resolve_config_path()?;
+    let config_exists = config_path.exists();
     println!(
-        "config: {} ({})",
+        "  config: {} ({})",
         config_path.display(),
-        if config_path.exists() {
+        if config_exists {
             "présente"
         } else {
             "absente"
         }
     );
-    if config_path.exists() {
+    let mut providers_config = ProvidersConfig::default();
+    let mut registry_loaded = false;
+    if config_exists {
         match std::fs::read_to_string(&config_path) {
             Ok(text) => match ProvidersConfig::from_toml_str(&text) {
-                Ok(config) => match ProviderRegistry::from_config(&config) {
-                    Ok(registry) => {
-                        for info in registry.list() {
-                            println!(
-                                "provider {} : {} {}",
-                                info.id,
-                                if info.available {
-                                    "disponible"
-                                } else {
-                                    "indisponible"
-                                },
-                                info.detail.unwrap_or_default()
-                            );
+                Ok(config) => {
+                    providers_config = config;
+                    match ProviderRegistry::from_config(&providers_config) {
+                        Ok(registry) => {
+                            registry_loaded = true;
+                            if registry.list().is_empty() {
+                                println!("  providers: aucun provider actif dans la config");
+                            }
+                            for info in registry.list() {
+                                println!(
+                                    "  provider {} : {} {}",
+                                    info.id,
+                                    if info.available {
+                                        "disponible"
+                                    } else {
+                                        "indisponible"
+                                    },
+                                    info.detail.clone().unwrap_or_default()
+                                );
+                                if !info.available {
+                                    suggestions.push(unavailable_provider_suggestion(
+                                        &info.id,
+                                        info.detail.as_deref(),
+                                    ));
+                                }
+                                diagnose_provider_auth(&info.id, &mut suggestions);
+                                if cfg!(windows) && info.id == "codex" && info.available {
+                                    let codex = match providers_config.providers.get("codex") {
+                                        Some(cfg) => CodexProvider::from_config(cfg),
+                                        None => CodexProvider::auto(),
+                                    };
+                                    match codex.probe_windows_sandbox_readiness().await {
+                                        Ok(Some(status)) => {
+                                            println!("    sandbox Windows: {status}");
+                                            if status != "ready" {
+                                                suggestions.push(
+                                                    "Sandbox Windows Codex non prêt : configurer le sandbox (windowsSandbox/setupStart) ou utiliser FullAccess pour les threads Codex (mode Auto indisponible).".to_owned(),
+                                                );
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            println!(
+                                                "    sandbox Windows: sonde impossible ({err})"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            println!("  providers invalides: {err}");
+                            suggestions
+                                .push("Corriger la section [providers] de config.toml.".to_owned());
                         }
                     }
-                    Err(err) => println!("providers invalides: {err}"),
-                },
-                Err(err) => println!("config invalide: {err}"),
+                }
+                Err(err) => {
+                    println!("  config invalide: {err}");
+                    suggestions.push("Corriger la syntaxe TOML de config.toml.".to_owned());
+                }
             },
-            Err(err) => println!("config illisible: {err}"),
+            Err(err) => {
+                println!("  config illisible: {err}");
+                suggestions.push("Vérifier les droits de lecture de config.toml.".to_owned());
+            }
         }
+    } else {
+        suggestions.push(format!(
+            "Créer {} avec au moins un provider, par exemple :\n       [providers.codex]\n       enabled = true\n       [providers.opencode]\n       enabled = true\n       [providers.vibe]\n       enabled = true",
+            config_path.display()
+        ));
     }
+
+    // Providers détectés automatiquement mais absents de la config (onboarding).
+    let mut detected_any = registry_loaded;
+    if !providers_config.providers.contains_key("codex")
+        && let Ok(resolved) = rucher_providers::resolve_codex_command(None)
+    {
+        detected_any = true;
+        println!("  codex détecté ({}) mais non configuré", resolved.source);
+        suggestions
+            .push("[providers.codex] enabled = true pour utiliser le Codex détecté.".to_owned());
+    }
+    if !providers_config.providers.contains_key("opencode")
+        && let Ok(resolved) = rucher_providers::resolve_opencode_command(None)
+    {
+        detected_any = true;
+        println!(
+            "  opencode détecté ({}) mais non configuré",
+            resolved.source
+        );
+        suggestions
+            .push("[providers.opencode] enabled = true pour utiliser OpenCode détecté.".to_owned());
+    }
+    if !providers_config.providers.contains_key("vibe")
+        && let Ok(resolved) = rucher_providers::resolve_vibe_acp_command(None)
+    {
+        detected_any = true;
+        println!("  vibe détecté ({}) mais non configuré", resolved.source);
+        suggestions
+            .push("[providers.vibe] enabled = true pour utiliser Mistral Vibe détecté.".to_owned());
+    }
+    if !detected_any {
+        suggestions.push(
+            "Installer un agent (Codex CLI, OpenCode, Mistral Vibe) ou activer le provider fake avec RUCHER_FAKE_PROVIDER=1 pour essayer la TUI.".to_owned(),
+        );
+    }
+
     let data_dir = resolve_data_dir()?;
     println!(
-        "données: {} ({})",
+        "\nDonnées : {} ({})",
         data_dir.display(),
         if data_dir.exists() {
             "présent"
         } else {
-            "absent"
+            "sera créé au premier démarrage"
         }
     );
+
+    if suggestions.is_empty() {
+        println!("\nAucune action requise.");
+    } else {
+        println!("\nSuggestions :");
+        for suggestion in &suggestions {
+            println!("  - {suggestion}");
+        }
+    }
     Ok(())
 }
 
+fn unavailable_provider_suggestion(id: &str, detail: Option<&str>) -> String {
+    let suffix = detail.map(|d| format!(" ({d})")).unwrap_or_default();
+    match id {
+        "codex" => format!(
+            "Codex introuvable{suffix} : installer Codex CLI ou renseigner [providers.codex] command."
+        ),
+        "opencode" => format!(
+            "OpenCode introuvable{suffix} : installer avec `npm install -g @opencode/cli` ou renseigner [providers.opencode] command."
+        ),
+        "vibe" => format!(
+            "Mistral Vibe introuvable{suffix} : installer avec `uv tool install mistral-vibe` ou renseigner [providers.vibe] command."
+        ),
+        "fake" => format!(
+            "Provider fake indisponible{suffix} : vérifier [providers.fake] / RUCHER_FAKE_PROVIDER."
+        ),
+        other => {
+            format!("Provider {other} indisponible{suffix} : vérifier la commande configurée.")
+        }
+    }
+}
+
+fn diagnose_provider_auth(id: &str, suggestions: &mut Vec<String>) {
+    match id {
+        "vibe" => {
+            if vibe_api_key_available() {
+                println!("    auth: MISTRAL_API_KEY détectée");
+            } else {
+                println!("    auth: MISTRAL_API_KEY absente");
+                suggestions.push(
+                    "Mistral Vibe : définir MISTRAL_API_KEY dans ~/.vibe/.env (ou lancer `vibe-acp --setup`)."
+                        .to_owned(),
+                );
+            }
+        }
+        "codex" => {
+            let auth = codex_auth_path();
+            if auth.is_file() {
+                println!("    auth: {} présent", auth.display());
+            } else {
+                println!("    auth: {} absent", auth.display());
+                suggestions.push(
+                    "Codex : se connecter avec `codex login` (ou définir OPENAI_API_KEY)."
+                        .to_owned(),
+                );
+            }
+        }
+        "opencode" => match opencode_auth_status() {
+            Some(true) => println!("    auth: identifiants OpenCode détectés"),
+            Some(false) => {
+                println!("    auth: aucun identifiant OpenCode détecté");
+                suggestions.push(
+                    "OpenCode : lancer `opencode auth login` pour configurer un fournisseur."
+                        .to_owned(),
+                );
+            }
+            None => println!("    auth: non vérifiée (commande `opencode` introuvable)"),
+        },
+        _ => {}
+    }
+}
+
+/// Vrai si un fichier `.env` contient `KEY=valeur` non vide (guillemets/export tolérés).
+fn dotenv_has_non_empty_key(content: &str, key: &str) -> bool {
+    content.lines().any(|line| {
+        let line = line.trim();
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        line.split_once('=').is_some_and(|(name, value)| {
+            name.trim() == key && !value.trim().trim_matches(['"', '\'']).is_empty()
+        })
+    })
+}
+
+fn vibe_api_key_available() -> bool {
+    if std::env::var("MISTRAL_API_KEY").is_ok_and(|value| !value.trim().is_empty()) {
+        return true;
+    }
+    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
+        return false;
+    };
+    std::fs::read_to_string(PathBuf::from(home).join(".vibe").join(".env"))
+        .is_ok_and(|content| dotenv_has_non_empty_key(&content, "MISTRAL_API_KEY"))
+}
+
+fn codex_auth_path() -> PathBuf {
+    if let Some(home) = std::env::var_os("CODEX_HOME") {
+        return PathBuf::from(home).join("auth.json");
+    }
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|home| PathBuf::from(home).join(".codex").join("auth.json"))
+        .unwrap_or_else(|| PathBuf::from(".codex/auth.json"))
+}
+
+fn opencode_auth_status() -> Option<bool> {
+    let program = rucher_providers::resolve_opencode_command(None)
+        .map(|resolved| resolved.program)
+        .unwrap_or_else(|_| "opencode".to_owned());
+    let output = Command::new(program).args(["auth", "list"]).output().ok()?;
+    if !output.status.success() {
+        return Some(false);
+    }
+    Some(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| !line.trim().is_empty()),
+    )
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -644,6 +876,47 @@ mod tests {
             std::process::id(),
             NEXT_TEMP.fetch_add(1, Ordering::SeqCst)
         ))
+    }
+
+    #[test]
+    fn dotenv_key_detection_handles_quotes_export_and_empty_values() {
+        assert!(dotenv_has_non_empty_key(
+            "MISTRAL_API_KEY=abc123",
+            "MISTRAL_API_KEY"
+        ));
+        assert!(dotenv_has_non_empty_key(
+            "export MISTRAL_API_KEY=\"abc\"",
+            "MISTRAL_API_KEY"
+        ));
+        assert!(dotenv_has_non_empty_key(
+            "# commentaire\nOTHER=1\nMISTRAL_API_KEY='x'\n",
+            "MISTRAL_API_KEY"
+        ));
+        assert!(!dotenv_has_non_empty_key(
+            "MISTRAL_API_KEY=\n",
+            "MISTRAL_API_KEY"
+        ));
+        assert!(!dotenv_has_non_empty_key(
+            "MISTRAL_API_KEY=\"\"",
+            "MISTRAL_API_KEY"
+        ));
+        assert!(!dotenv_has_non_empty_key(
+            "OTHER_KEY=abc",
+            "MISTRAL_API_KEY"
+        ));
+    }
+
+    #[test]
+    fn cli_parses_completions_and_doctor_subcommands() {
+        let cli = Cli::try_parse_from(["rucher", "completions", "bash"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Completions {
+                shell: clap_complete::Shell::Bash
+            })
+        ));
+        let doctor = Cli::try_parse_from(["rucher", "doctor"]).unwrap();
+        assert!(matches!(doctor.command, Some(Commands::Doctor)));
     }
 
     #[test]

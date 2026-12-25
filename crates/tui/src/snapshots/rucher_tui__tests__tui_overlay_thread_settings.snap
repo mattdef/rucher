@@ -14,7 +14,7 @@ expression: render_snapshot(&mut app)
 │                            │ │   │ assert!(true);                                                                    │
 │                            │ │   ╰───────────────────────────────                                                    │
 │                            │ │                                                                                       │
-│                            │ │   ⚙ outil edit_file (call-1) démarré : src/lib.rs                                     │
+│                            │ │                                                                                       │
 │                            │ │                                                                                       │
 │                            │ │                                                                                       │
 │                        ╭ Modifier le thread ────────────────────────────────────────────────╮                        │

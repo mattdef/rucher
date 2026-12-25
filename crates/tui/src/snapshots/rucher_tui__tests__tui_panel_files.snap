@@ -14,8 +14,6 @@ expression: render_snapshot(&mut app)
 │                            │ │   │ assert!(true);                         │ │                                        │
 │                            │ │   ╰───────────────────────────────         │ │                                        │
 │                            │ │                                            │ │                                        │
-│                            │ │   ⚙ outil edit_file (call-1) démarré :     │ │                                        │
-│                            │ │   src/lib.rs                               │ │                                        │
 │                            │ │                                            │ │                                        │
 │                            │ │                                            │ │                                        │
 │                            │ │                                            │ │                                        │
@@ -28,7 +26,9 @@ expression: render_snapshot(&mut app)
 │                            │ │                                            │ │                                        │
 │                            │ │                                            │ │                                        │
 │                            │ │                                            │ │                                        │
-╰ F4 threads · F6 composer ──╯ ╰ F5 focus  / rechercher ────────────────────╯ ╰ Entrée ouvrir  e éditer  a joindre  Éch╯
+│                            │ │                                            │ │                                        │
+│                            │ │                                            │ │                                        │
+╰ F4 threads · F6 composer ──╯ ╰ F5 focus  / rechercher ────────────────────╯ ╰ ↵ ouvrir  e éditer  a joindre  o extern╯
 ╭ File d'attente 1 ────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ ▎ 1. Question en file                                                                                                │
 ╰ Ctrl+Q gérer la file ────────────────────────────────────────────────────────────────────────────────────────────────╯

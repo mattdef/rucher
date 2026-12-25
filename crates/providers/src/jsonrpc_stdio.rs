@@ -89,7 +89,7 @@ impl RpcClient {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(JsonRpcError::closed()),
             Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
+                crate::lock_mutex(&self.pending).remove(&id);
                 Err(JsonRpcError::timeout(method, timeout))
             }
         }
@@ -112,7 +112,7 @@ impl RpcClient {
     ) -> Result<(u64, oneshot::Receiver<Result<Value, JsonRpcError>>), JsonRpcError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        crate::lock_mutex(&self.pending).insert(id, tx);
         let message = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -120,7 +120,7 @@ impl RpcClient {
             "params": params,
         });
         if self.outgoing.send(message).is_err() {
-            self.pending.lock().unwrap().remove(&id);
+            crate::lock_mutex(&self.pending).remove(&id);
             return Err(JsonRpcError::closed());
         }
         Ok((id, rx))
@@ -227,7 +227,7 @@ where
 }
 
 fn fail_pending(pending: &Pending) {
-    let drained: Vec<_> = pending.lock().unwrap().drain().collect();
+    let drained: Vec<_> = crate::lock_mutex(pending).drain().collect();
     for (_, tx) in drained {
         let _ = tx.send(Err(JsonRpcError::closed()));
     }
@@ -255,7 +255,7 @@ fn route_message(message: Value, pending: &Pending, incoming: &mpsc::UnboundedSe
     let Some(id) = message.get("id").and_then(Value::as_u64) else {
         return;
     };
-    let Some(tx) = pending.lock().unwrap().remove(&id) else {
+    let Some(tx) = crate::lock_mutex(pending).remove(&id) else {
         return;
     };
     let result = if let Some(error) = message.get("error") {
@@ -346,5 +346,55 @@ mod tests {
             .unwrap();
         assert_eq!(result["ok"], true);
         responder.await.unwrap();
+    }
+
+    #[test]
+    fn route_message_handles_arbitrary_json_without_panic() {
+        let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        crate::lock_mutex(&pending).insert(1, reply_tx);
+
+        let samples = [
+            json!(null),
+            json!(1),
+            json!("texte"),
+            json!([]),
+            json!({}),
+            json!({"method": 42}),
+            json!({"id": "pas-un-u64"}),
+            json!({"id": 1, "error": []}),
+            json!({"id": 1, "error": {"code": "bad"}}),
+            json!({"id": 1, "error": {"code": 5, "message": 7}}),
+            json!({"method": "notification", "params": [1, 2]}),
+            json!({"method": "requete", "id": {"nested": true}}),
+        ];
+        for sample in samples {
+            route_message(sample, &pending, &incoming_tx);
+        }
+
+        // La première réponse d'erreur pour id=1 résout la requête pendante proprement.
+        match reply_rx.try_recv() {
+            Ok(Err(err)) => {
+                assert_eq!(err.code, -32603);
+                assert_eq!(err.message, "unknown error");
+            }
+            other => panic!("réponse pendante inattendue: {other:?}"),
+        }
+        assert!(crate::lock_mutex(&pending).is_empty());
+
+        let mut received = Vec::new();
+        while let Ok(message) = incoming_rx.try_recv() {
+            received.push(message);
+        }
+        assert_eq!(received.len(), 2);
+        assert!(matches!(
+            &received[0],
+            Incoming::Notification { method, .. } if method == "notification"
+        ));
+        assert!(matches!(
+            &received[1],
+            Incoming::Request { method, .. } if method == "requete"
+        ));
     }
 }

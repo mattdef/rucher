@@ -121,6 +121,12 @@ pub enum FakeStep {
         #[serde(default)]
         delay_ms: u64,
     },
+    /// Émet une ligne stderr provider.
+    Stderr {
+        text: String,
+        #[serde(default)]
+        delay_ms: u64,
+    },
     /// Termine le tour avec succès.
     Complete {
         #[serde(default)]
@@ -141,6 +147,7 @@ impl FakeStep {
             | Self::Error { delay_ms, .. }
             | Self::Exit { delay_ms, .. }
             | Self::Subagent { delay_ms, .. }
+            | Self::Stderr { delay_ms, .. }
             | Self::Complete { delay_ms, .. } => *delay_ms,
         }
     }
@@ -215,7 +222,7 @@ impl FakeProvider {
 
     /// Nombre de tours scriptés restants (le tour par défaut n'est pas compté).
     pub fn remaining_scripted_turns(&self) -> usize {
-        let script = self.script.lock().unwrap();
+        let script = crate::lock_mutex(&self.script);
         script.turns.len().saturating_sub(script.next)
     }
 }
@@ -282,7 +289,7 @@ struct FakeSession {
 
 impl FakeSession {
     fn next_turn(&self, prompt: &str) -> FakeTurn {
-        let mut script = self.script.lock().unwrap();
+        let mut script = crate::lock_mutex(&self.script);
         if script.next < script.turns.len() {
             let turn = script.turns[script.next].clone();
             script.next += 1;
@@ -304,7 +311,7 @@ impl FakeSession {
     }
 
     fn abort_tasks(&self) {
-        let mut tasks = self.turn_tasks.lock().unwrap();
+        let mut tasks = crate::lock_mutex(&self.turn_tasks);
         for handle in tasks.drain(..) {
             handle.abort();
         }
@@ -326,7 +333,7 @@ impl ProviderSession for FakeSession {
             let handle = tokio::spawn(async move {
                 run_fake_turn(shared, turn).await;
             });
-            self.turn_tasks.lock().unwrap().push(handle);
+            crate::lock_mutex(&self.turn_tasks).push(handle);
             Ok(())
         })
     }
@@ -456,6 +463,9 @@ async fn run_fake_turn(shared: Arc<FakeShared>, turn: FakeTurn) {
                     status,
                     summary,
                 });
+            }
+            FakeStep::Stderr { text, .. } => {
+                shared.send(ProviderEvent::Stderr(text));
             }
             FakeStep::Complete { usage, .. } => {
                 shared.send(ProviderEvent::TurnCompleted { usage });

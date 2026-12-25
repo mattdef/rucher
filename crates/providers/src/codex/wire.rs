@@ -3,7 +3,9 @@
 //! Le schéma upstream évolue : tout est confiné ici, les notifications inconnues
 //! sont ignorées et les formats courants (`thread.id`/`threadId`) tolérés.
 
-use rucher_protocol::{ModelInfo, ModelVariant, PermissionDecision, RuntimeMode, Usage};
+use rucher_protocol::{
+    ModelInfo, ModelVariant, PermissionDecision, RuntimeMode, SubagentStatus, Usage,
+};
 use serde_json::{Value, json};
 
 use crate::traits::ProviderEvent;
@@ -13,6 +15,9 @@ pub const INITIALIZED: &str = "initialized";
 pub const MODEL_LIST: &str = "model/list";
 pub const THREAD_START: &str = "thread/start";
 pub const THREAD_RESUME: &str = "thread/resume";
+pub const THREAD_REVERT: &str = "thread/revert";
+pub const THREAD_TURNS_LIST: &str = "thread/turns/list";
+pub const WINDOWS_SANDBOX_READINESS: &str = "windowsSandbox/readiness";
 pub const TURN_START: &str = "turn/start";
 pub const TURN_INTERRUPT: &str = "turn/interrupt";
 pub const TURN_STARTED: &str = "turn/started";
@@ -194,6 +199,56 @@ pub fn turn_interrupt_params(thread_id: &str, turn_id: Option<&str>) -> Value {
     }
 }
 
+/// Paramètres de `thread/turns/list` : tours les plus récents d'abord.
+pub fn thread_turns_list_params(thread_id: &str, limit: u32) -> Value {
+    json!({
+        "threadId": thread_id,
+        "limit": limit,
+        "sortDirection": "desc"
+    })
+}
+
+pub fn thread_revert_params(thread_id: &str, before_turn_id: &str) -> Value {
+    json!({
+        "threadId": thread_id,
+        "beforeTurnId": before_turn_id
+    })
+}
+
+/// Extrait les identifiants de tours d'une réponse `thread/turns/list`.
+pub fn parse_turn_ids(result: &Value) -> Vec<String> {
+    result
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Statut renvoyé par `windowsSandbox/readiness`.
+pub fn windows_sandbox_readiness(result: &Value) -> Option<&str> {
+    result.get("status").and_then(Value::as_str)
+}
+
+/// Message actionnable quand le sandbox Windows Codex n'est pas prêt.
+pub fn windows_sandbox_unavailable_message(status: &str) -> String {
+    match status {
+        "updateRequired" => "sandbox Windows Codex à mettre à jour (windowsSandbox/readiness=updateRequired) : \
+            configurez le sandbox Windows de Codex (windowsSandbox/setupStart) ou utilisez le mode FullAccess"
+            .to_owned(),
+        "notConfigured" => "sandbox Windows Codex non configuré (windowsSandbox/readiness=notConfigured) : \
+            configurez le sandbox Windows de Codex (windowsSandbox/setupStart) ou utilisez le mode FullAccess"
+            .to_owned(),
+        other => format!(
+            "sandbox Windows Codex indisponible (windowsSandbox/readiness={other}) : utilisez le mode FullAccess"
+        ),
+    }
+}
+
 pub fn extract_thread_id(result: &Value) -> Option<String> {
     result
         .pointer("/thread/id")
@@ -332,11 +387,25 @@ fn item_event(params: &Value, finished: bool) -> Vec<ProviderEvent> {
     let Some(kind) = item.get("type").and_then(Value::as_str) else {
         return Vec::new();
     };
+    let mut events = Vec::new();
+    if kind == "collabAgentToolCall" {
+        events.extend(collab_subagent_events(item, finished));
+    } else if kind == "subAgentActivity" {
+        if let Some(event) = subagent_activity_event(item) {
+            events.push(event);
+        }
+        return events;
+    }
     if !matches!(
         kind,
-        "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch" | "collabToolCall"
+        "commandExecution"
+            | "fileChange"
+            | "mcpToolCall"
+            | "webSearch"
+            | "collabToolCall"
+            | "collabAgentToolCall"
     ) {
-        return Vec::new();
+        return events;
     }
     let id = item
         .get("id")
@@ -346,14 +415,125 @@ fn item_event(params: &Value, finished: bool) -> Vec<ProviderEvent> {
     let summary = item_summary(item, kind);
     if finished {
         let ok = item.get("status").and_then(Value::as_str) != Some("failed");
-        vec![ProviderEvent::ToolCallFinished { id, ok, summary }]
+        events.push(ProviderEvent::ToolCallFinished { id, ok, summary });
     } else {
-        vec![ProviderEvent::ToolCallStarted {
+        events.push(ProviderEvent::ToolCallStarted {
             id,
             name: kind.to_owned(),
             summary,
-        }]
+        });
     }
+    events
+}
+
+fn collab_status(status: &str) -> SubagentStatus {
+    match status {
+        "completed" => SubagentStatus::Completed,
+        "errored" | "notFound" => SubagentStatus::Failed,
+        "interrupted" | "shutdown" => SubagentStatus::Cancelled,
+        _ => SubagentStatus::Running,
+    }
+}
+
+fn truncate_prompt(prompt: &str, max_chars: usize) -> String {
+    let trimmed = prompt.trim();
+    let mut snippet: String = trimmed.chars().take(max_chars).collect();
+    if trimmed.chars().count() > max_chars {
+        snippet.push('…');
+    }
+    snippet
+}
+
+fn collab_subagent_events(item: &Value, finished: bool) -> Vec<ProviderEvent> {
+    let tool_status = item.get("status").and_then(Value::as_str);
+    let fallback_status = match tool_status {
+        Some("completed") => SubagentStatus::Completed,
+        Some("failed") => SubagentStatus::Failed,
+        Some("interrupted") => SubagentStatus::Cancelled,
+        _ if finished => SubagentStatus::Completed,
+        _ => SubagentStatus::Running,
+    };
+    let prompt = item
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|prompt| !prompt.is_empty())
+        .map(|prompt| truncate_prompt(prompt, 80))
+        .unwrap_or_default();
+    let mut ids: Vec<String> = item
+        .get("receiverThreadIds")
+        .and_then(Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let states = item.get("agentsStates").and_then(Value::as_object);
+    if let Some(states) = states {
+        for key in states.keys() {
+            if !ids.contains(key) {
+                ids.push(key.clone());
+            }
+        }
+    }
+    let mut events = Vec::new();
+    for id in ids {
+        let state = states.and_then(|states| states.get(&id));
+        let status = state
+            .and_then(|state| state.get("status"))
+            .and_then(Value::as_str)
+            .map(collab_status)
+            .unwrap_or(fallback_status);
+        let summary = state
+            .and_then(|state| state.get("message"))
+            .and_then(Value::as_str)
+            .filter(|message| !message.trim().is_empty())
+            .map(str::to_owned);
+        events.push(ProviderEvent::SubagentUpdated {
+            id,
+            name: prompt.clone(),
+            status,
+            summary,
+        });
+    }
+    events
+}
+
+fn subagent_activity_event(item: &Value) -> Option<ProviderEvent> {
+    let id = item
+        .get("agentThreadId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| item.get("id").and_then(Value::as_str))?;
+    let kind = item
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("started");
+    let status = match kind {
+        "completed" => SubagentStatus::Completed,
+        "interrupted" => SubagentStatus::Cancelled,
+        _ => SubagentStatus::Running,
+    };
+    let name = item
+        .get("agentPath")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_default();
+    let mut summary = vec![kind.to_owned()];
+    if let Some(model) = item.get("model").and_then(Value::as_str) {
+        summary.push(model.to_owned());
+    }
+    if let Some(effort) = item.get("reasoningEffort").and_then(Value::as_str) {
+        summary.push(effort.to_owned());
+    }
+    Some(ProviderEvent::SubagentUpdated {
+        id: id.to_owned(),
+        name,
+        status,
+        summary: Some(summary.join(" · ")),
+    })
 }
 
 fn item_summary(item: &Value, kind: &str) -> String {
@@ -570,5 +750,131 @@ mod tests {
             approval_response(PermissionDecision::Deny),
             json!({"decision": "decline"})
         );
+    }
+
+    #[test]
+    fn maps_collab_agent_tool_call_and_subagent_activity() {
+        let events = map_notification(
+            ITEM_STARTED,
+            &json!({
+                "item": {
+                    "type": "collabAgentToolCall",
+                    "id": "collab-1",
+                    "tool": "spawnAgent",
+                    "senderThreadId": "root",
+                    "receiverThreadIds": ["agent-1", "agent-2"],
+                    "prompt": "Explore le dépôt et résume les modules",
+                    "status": "inProgress",
+                    "agentsStates": {
+                        "agent-1": {"status": "running", "message": "lit les fichiers"},
+                        "agent-2": {"status": "pendingInit"}
+                    }
+                }
+            }),
+        );
+        assert_eq!(
+            events,
+            vec![
+                ProviderEvent::SubagentUpdated {
+                    id: "agent-1".to_owned(),
+                    name: "Explore le dépôt et résume les modules".to_owned(),
+                    status: SubagentStatus::Running,
+                    summary: Some("lit les fichiers".to_owned()),
+                },
+                ProviderEvent::SubagentUpdated {
+                    id: "agent-2".to_owned(),
+                    name: "Explore le dépôt et résume les modules".to_owned(),
+                    status: SubagentStatus::Running,
+                    summary: None,
+                },
+                ProviderEvent::ToolCallStarted {
+                    id: "collab-1".to_owned(),
+                    name: "collabAgentToolCall".to_owned(),
+                    summary: "collabAgentToolCall".to_owned(),
+                },
+            ]
+        );
+
+        let completed = map_notification(
+            ITEM_COMPLETED,
+            &json!({
+                "item": {
+                    "type": "collabAgentToolCall",
+                    "id": "collab-1",
+                    "tool": "wait",
+                    "senderThreadId": "root",
+                    "receiverThreadIds": ["agent-1"],
+                    "status": "completed",
+                    "agentsStates": {
+                        "agent-1": {"status": "completed", "message": "rapport prêt"}
+                    }
+                }
+            }),
+        );
+        assert_eq!(
+            completed[0],
+            ProviderEvent::SubagentUpdated {
+                id: "agent-1".to_owned(),
+                name: String::new(),
+                status: SubagentStatus::Completed,
+                summary: Some("rapport prêt".to_owned()),
+            }
+        );
+
+        let activity = map_notification(
+            ITEM_COMPLETED,
+            &json!({
+                "item": {
+                    "type": "subAgentActivity",
+                    "id": "act-1",
+                    "agentThreadId": "agent-1",
+                    "agentPath": "root/explorer",
+                    "kind": "completed",
+                    "model": "gpt-6-luna",
+                    "reasoningEffort": "high"
+                }
+            }),
+        );
+        assert_eq!(
+            activity,
+            vec![ProviderEvent::SubagentUpdated {
+                id: "agent-1".to_owned(),
+                name: "root/explorer".to_owned(),
+                status: SubagentStatus::Completed,
+                summary: Some("completed · gpt-6-luna · high".to_owned()),
+            }]
+        );
+    }
+
+    #[test]
+    fn builds_rollback_params_and_parses_turn_ids() {
+        assert_eq!(
+            thread_turns_list_params("thread-1", 2),
+            json!({"threadId": "thread-1", "limit": 2, "sortDirection": "desc"})
+        );
+        assert_eq!(
+            thread_revert_params("thread-1", "turn-a"),
+            json!({"threadId": "thread-1", "beforeTurnId": "turn-a"})
+        );
+        assert_eq!(
+            parse_turn_ids(&json!({"data": [{"id": "turn-2"}, {"id": "turn-1"}]})),
+            vec!["turn-2".to_owned(), "turn-1".to_owned()]
+        );
+        assert!(parse_turn_ids(&json!({"data": []})).is_empty());
+    }
+
+    #[test]
+    fn reads_windows_sandbox_readiness() {
+        assert_eq!(
+            windows_sandbox_readiness(&json!({"status": "ready"})),
+            Some("ready")
+        );
+        assert_eq!(
+            windows_sandbox_readiness(&json!({"status": "notConfigured"})),
+            Some("notConfigured")
+        );
+        assert!(windows_sandbox_unavailable_message("notConfigured").contains("FullAccess"));
+        assert!(windows_sandbox_unavailable_message("updateRequired").contains("setupStart"));
+        assert!(windows_sandbox_unavailable_message("ready").contains("FullAccess"));
     }
 }

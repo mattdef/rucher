@@ -183,7 +183,7 @@ async fn start_server_with_registry(registry: ProviderRegistry) -> TestServer {
     std::mem::forget(_workers);
     std::mem::forget(_vcs_workers);
 
-    let (auth_inner, admin_token) = AuthState::new();
+    let (auth_inner, admin_token) = AuthState::new().unwrap();
     let auth = Arc::new(auth_inner);
     let state = Arc::new(AppState::new(
         orchestrator,
@@ -315,6 +315,64 @@ async fn connect_ws(
         next_id: 0,
         pending: Vec::new(),
     })
+}
+
+#[tokio::test]
+async fn malformed_jsonrpc_messages_keep_server_responsive() {
+    let server = start_server().await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": 2}))
+        .await
+        .unwrap();
+
+    let malformed = [
+        "{",
+        "null",
+        "[]",
+        "{}",
+        r#"{"jsonrpc":"1.0","id":1,"method":"initialize"}"#,
+        r#"{"jsonrpc":"2.0","id":10,"method":"methode.inconnue"}"#,
+        r#"{"jsonrpc":"2.0","id":11,"method":"project.add","params":{"path":123}}"#,
+        r#"{"jsonrpc":"2.0","id":12,"method":"thread.send","params":null}"#,
+        r#"{"jsonrpc":"2.0","id":13,"method":"provider.models","params":{"providerId":"fake","projectId":"pas-un-uuid"}}"#,
+        r#"{"jsonrpc":"2.0","id":14,"method":"thread.get","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":15,"method":"thread.list","params":{"includeArchived":"oui"}}"#,
+        r#"{"jsonrpc":"2.0","id":16,"method":"thread.rollback","params":{"threadId":123,"checkpointId":[]}}"#,
+    ];
+    for (index, raw) in malformed.iter().enumerate() {
+        ws.stream
+            .send(Message::Text((*raw).to_string().into()))
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), ws.next_message())
+            .await
+            .unwrap_or_else(|_| panic!("timeout réponse erreur pour le cas {index}: {raw}"));
+        assert!(
+            response.get("error").is_some(),
+            "cas {index} ({raw}) doit renvoyer une erreur JSON-RPC, reçu: {response}"
+        );
+    }
+
+    // Générateur déterministe de chaînes invalides (fuzz léger du parseur WS).
+    let mut seed = 0x1234_5678_9ABC_DEF0_u64;
+    for index in 0..40 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let garbage = format!("pas-du-json-{index}-é😀-{seed:016x}");
+        ws.stream.send(Message::Text(garbage.into())).await.unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), ws.next_message())
+            .await
+            .expect("timeout parse error");
+        assert!(
+            response.get("error").is_some(),
+            "JSON invalide doit renvoyer une erreur: {response}"
+        );
+    }
+
+    // Le serveur et la connexion restent opérationnels après les entrées malformées.
+    let projects = ws.call("project.list", json!({})).await.unwrap();
+    assert!(projects.get("projects").is_some());
 }
 
 #[tokio::test]
@@ -517,7 +575,7 @@ async fn pairing_flow_ws_auth_and_fake_run_over_rpc() {
     assert!(list_after_archive["threads"].as_array().unwrap().is_empty());
 
     // Jeton lecture seule : les méthodes d'écriture sont refusées.
-    let read_only = server.auth.issue_token(Scopes::READ);
+    let read_only = server.auth.issue_token(Scopes::READ).unwrap();
     let mut read_ws = connect_ws(server.addr, &read_only).await.unwrap();
     read_ws
         .call("initialize", json!({"protocolVersion": 2}))

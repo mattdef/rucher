@@ -133,9 +133,20 @@ impl VcsExecutor {
         // 1) Rollback conversationnel provider AVANT tout accès filesystem.
         if let Some(registry) = &self.registry {
             let provider_id = detail.summary.provider_id.clone();
-            if let Some(provider) = registry.get(&provider_id) {
+            let turns = detail
+                .runs
+                .iter()
+                .filter(|run| run.created_at > checkpoint.created_at && run.started_at.is_some())
+                .count();
+            if let Some(provider) = registry.get(&provider_id)
+                && provider.info().capabilities.conversation_rollback
+                && turns > 0
+            {
+                let resume_id =
+                    crate::provider_runtime::stored_resume_id(&self.store, thread_id, &provider_id)
+                        .await;
                 provider
-                    .rollback_conversation(thread_id, 1)
+                    .rollback_conversation(thread_id, resume_id, turns)
                     .await
                     .map_err(|err| {
                         EffectError::new(format!("rollback conversationnel provider échoué: {err}"))

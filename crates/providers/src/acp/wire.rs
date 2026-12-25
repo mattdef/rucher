@@ -1,6 +1,6 @@
 //! Noms de méthodes et mapping ACP → `ProviderEvent`, isolés du reste du code.
 
-use rucher_protocol::{ModelInfo, ModelVariant, PermissionDecision, RuntimeMode};
+use rucher_protocol::{ModelInfo, ModelVariant, PermissionDecision, RuntimeMode, SubagentStatus};
 use serde_json::{Value, json};
 
 use crate::traits::ProviderEvent;
@@ -20,7 +20,8 @@ pub fn initialize_params() -> Value {
         "protocolVersion": 1,
         "clientCapabilities": {
             "fs": { "readTextFile": false, "writeTextFile": false },
-            "terminal": false
+            "terminal": false,
+            "subagents": {}
         },
         "clientInfo": { "name": "rucher", "version": env!("CARGO_PKG_VERSION") }
     })
@@ -85,8 +86,22 @@ pub fn parse_models(result: &Value) -> Vec<ModelInfo> {
     };
     let current = option.get("currentValue").and_then(Value::as_str);
     let current_variants = parse_variants(result);
-    let Some(values) = option.get("options").and_then(Value::as_array) else {
-        return Vec::new();
+    let Some(values) = option
+        .get("options")
+        .and_then(Value::as_array)
+        .filter(|values| !values.is_empty())
+    else {
+        // Certains agents (ex. Vibe avec des modèles verrouillés par l'offre)
+        // n'exposent aucune option mais annoncent un modèle courant.
+        let Some(current) = current.filter(|id| !id.trim().is_empty()) else {
+            return Vec::new();
+        };
+        return vec![ModelInfo {
+            id: current.to_owned(),
+            name: current.to_owned(),
+            description: None,
+            variants: current_variants,
+        }];
     };
     let mut models = Vec::new();
     for entry in values {
@@ -198,9 +213,16 @@ pub fn select_mode_value(result: &Value, runtime_mode: RuntimeMode) -> Option<St
         .collect();
     let preferred: &[&str] = match runtime_mode {
         RuntimeMode::ReadOnly => &["plan", "read-only", "ask"],
-        RuntimeMode::Auto | RuntimeMode::AutoAcceptEdits | RuntimeMode::FullAccess => {
-            &["build", "code", "default", "auto"]
-        }
+        RuntimeMode::AutoAcceptEdits => &["accept-edits", "build", "code", "default", "auto"],
+        RuntimeMode::Auto => &[
+            "smart-approve",
+            "build",
+            "code",
+            "default",
+            "auto",
+            "accept-edits",
+        ],
+        RuntimeMode::FullAccess => &["auto-approve", "build", "code", "default", "auto"],
     };
     preferred
         .iter()
@@ -227,6 +249,20 @@ pub fn map_session_update(update: &Value) -> Vec<ProviderEvent> {
     let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
         return Vec::new();
     };
+    let child_session = opencode_child_session(update);
+    // Les chunks texte d'une sous-session OpenCode ne doivent pas être
+    // mélangés au message assistant parent.
+    if child_session.is_some()
+        && matches!(
+            kind,
+            "agent_message_chunk"
+                | "agentMessageChunk"
+                | "agent_thought_chunk"
+                | "agentThoughtChunk"
+        )
+    {
+        return Vec::new();
+    }
     match kind {
         "agent_message_chunk" | "agentMessageChunk" => content_text(update.get("content"))
             .map(ProviderEvent::TextDelta)
@@ -244,7 +280,17 @@ pub fn map_session_update(update: &Value) -> Vec<ProviderEvent> {
                 .or_else(|| string_at(update, &["title"]))
                 .unwrap_or_else(|| "tool".to_owned());
             let summary = string_at(update, &["title"]).unwrap_or_else(|| id.clone());
-            vec![ProviderEvent::ToolCallStarted { id, name, summary }]
+            let mut events = Vec::new();
+            if let Some((child_id, child_name)) = child_session {
+                events.push(ProviderEvent::SubagentUpdated {
+                    id: child_id,
+                    name: child_name,
+                    status: SubagentStatus::Running,
+                    summary: string_at(update, &["title"]),
+                });
+            }
+            events.push(ProviderEvent::ToolCallStarted { id, name, summary });
+            events
         }
         "tool_call_update" | "toolCallUpdate" => {
             let status = update.get("status").and_then(Value::as_str);
@@ -265,8 +311,78 @@ pub fn map_session_update(update: &Value) -> Vec<ProviderEvent> {
                 _ => Vec::new(),
             }
         }
+        // "subagent_update" est traité avec état par la boucle d'événements ;
         // "plan", "available_commands_update", "current_mode_update", etc. : ignorés.
         _ => Vec::new(),
+    }
+}
+
+/// Session enfant OpenCode signalée dans `_meta["opencode/child-session"]`.
+pub fn opencode_child_session(update: &Value) -> Option<(String, String)> {
+    let meta = update
+        .get("_meta")?
+        .get("opencode/child-session")?
+        .as_object()?;
+    let id = meta
+        .get("id")?
+        .as_str()
+        .filter(|id| !id.trim().is_empty())?;
+    let name = meta
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or(id);
+    Some((id.to_owned(), name.to_owned()))
+}
+
+/// Champs utiles d'une mise à jour ACP `subagent_update` (patch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentUpdateFields {
+    pub id: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub state: Option<String>,
+    pub stop_reason: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Extrait les champs d'une `sessionUpdate: subagent_update`.
+pub fn parse_subagent_update(update: &Value) -> Option<SubagentUpdateFields> {
+    let id = string_at(update, &["sessionId"]).filter(|id| !id.trim().is_empty())?;
+    let title = string_at(update, &["title"]).filter(|title| !title.trim().is_empty());
+    let description =
+        string_at(update, &["description"]).filter(|description| !description.trim().is_empty());
+    let state = string_at(update, &["state", "state"]);
+    let stop_reason = string_at(update, &["state", "stopReason"]);
+    let error = string_at(update, &["state", "error", "message"]);
+    Some(SubagentUpdateFields {
+        id,
+        title,
+        description,
+        state,
+        stop_reason,
+        error,
+    })
+}
+
+/// Traduit l'état ACP d'un sous-agent en `SubagentStatus` Rucher.
+///
+/// Sert à la fois les `subagent_update` ACP et les sessions enfants OpenCode ;
+/// `previous` est conservé si la mise à jour ne rapporte pas d'état.
+pub fn subagent_status_for(
+    state: Option<&str>,
+    stop_reason: Option<&str>,
+    previous: SubagentStatus,
+) -> SubagentStatus {
+    match state {
+        Some("running" | "requires_action") => SubagentStatus::Running,
+        Some("idle") => match stop_reason {
+            Some("error") => SubagentStatus::Failed,
+            Some("cancelled") => SubagentStatus::Cancelled,
+            _ => SubagentStatus::Completed,
+        },
+        Some("unknown") => SubagentStatus::Running,
+        _ => previous,
     }
 }
 
@@ -452,6 +568,38 @@ mod tests {
         );
         assert_eq!(select_mode_value(&result, RuntimeMode::ReadOnly), None);
         assert!(select_mode_value(&json!({"sessionId": "s1"}), RuntimeMode::Auto).is_none());
+
+        let vibe = json!({
+            "sessionId": "s2",
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "currentValue": "accept-edits",
+                "options": [
+                    {"value": "ask"},
+                    {"value": "accept-edits"},
+                    {"value": "smart-approve"},
+                    {"value": "auto-approve"}
+                ]
+            }]
+        });
+        assert_eq!(
+            select_mode_value(&vibe, RuntimeMode::ReadOnly),
+            Some("ask".to_owned())
+        );
+        assert_eq!(
+            select_mode_value(&vibe, RuntimeMode::Auto),
+            Some("smart-approve".to_owned())
+        );
+        assert_eq!(
+            select_mode_value(&vibe, RuntimeMode::FullAccess),
+            Some("auto-approve".to_owned())
+        );
+        assert_eq!(
+            select_mode_value(&vibe, RuntimeMode::AutoAcceptEdits),
+            None,
+            "accept-edits est déjà le mode courant"
+        );
     }
 
     #[test]
@@ -476,6 +624,131 @@ mod tests {
         assert_eq!(
             permission_response(&[], PermissionDecision::AllowOnce)["outcome"]["outcome"],
             "cancelled"
+        );
+    }
+
+    #[test]
+    fn parses_current_model_when_options_are_empty() {
+        let result = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "mistral-5-0-nano",
+                    "options": []
+                },
+                {
+                    "id": "thinking",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [
+                        {"value": "low", "name": "Low"},
+                        {"value": "high", "name": "High"}
+                    ]
+                }
+            ]
+        });
+        let models = parse_models(&result);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "mistral-5-0-nano");
+        assert_eq!(
+            models[0]
+                .variants
+                .iter()
+                .map(|variant| variant.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["low", "high"]
+        );
+    }
+
+    #[test]
+    fn parses_subagent_update_and_maps_status() {
+        let fields = parse_subagent_update(&json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child-1",
+            "title": "Explorateur",
+            "description": "Explore le dépôt",
+            "state": {"state": "running"}
+        }))
+        .expect("champs subagent");
+        assert_eq!(fields.id, "child-1");
+        assert_eq!(fields.title.as_deref(), Some("Explorateur"));
+        assert_eq!(fields.description.as_deref(), Some("Explore le dépôt"));
+        assert_eq!(
+            subagent_status_for(fields.state.as_deref(), None, SubagentStatus::Running),
+            SubagentStatus::Running
+        );
+        assert_eq!(
+            subagent_status_for(Some("idle"), Some("error"), SubagentStatus::Running),
+            SubagentStatus::Failed
+        );
+        assert_eq!(
+            subagent_status_for(Some("idle"), Some("cancelled"), SubagentStatus::Running),
+            SubagentStatus::Cancelled
+        );
+        assert_eq!(
+            subagent_status_for(Some("idle"), None, SubagentStatus::Running),
+            SubagentStatus::Completed
+        );
+        let patch = parse_subagent_update(&json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child-1"
+        }))
+        .expect("patch sans titre");
+        assert!(patch.title.is_none());
+        assert_eq!(
+            subagent_status_for(patch.state.as_deref(), None, SubagentStatus::Completed),
+            SubagentStatus::Completed
+        );
+    }
+
+    #[test]
+    fn maps_opencode_child_session_meta_to_subagent_and_tool() {
+        let update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "ses_child:call_1",
+            "title": "Explore the codebase: src/app.ts",
+            "kind": "read",
+            "_meta": {
+                "opencode/child-session": {
+                    "id": "ses_child",
+                    "parentID": "ses_parent",
+                    "depth": 1,
+                    "title": "Explore the codebase"
+                }
+            }
+        });
+        assert_eq!(
+            opencode_child_session(&update),
+            Some(("ses_child".to_owned(), "Explore the codebase".to_owned()))
+        );
+        let events = map_session_update(&update);
+        assert_eq!(
+            events,
+            vec![
+                ProviderEvent::SubagentUpdated {
+                    id: "ses_child".to_owned(),
+                    name: "Explore the codebase".to_owned(),
+                    status: SubagentStatus::Running,
+                    summary: Some("Explore the codebase: src/app.ts".to_owned()),
+                },
+                ProviderEvent::ToolCallStarted {
+                    id: "ses_child:call_1".to_owned(),
+                    name: "read".to_owned(),
+                    summary: "Explore the codebase: src/app.ts".to_owned(),
+                },
+            ]
+        );
+        assert!(
+            map_session_update(&json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "texte enfant"},
+                "_meta": {
+                    "opencode/child-session": {"id": "ses_child", "parentID": "ses_parent"}
+                }
+            }))
+            .is_empty(),
+            "le texte d'une sous-session ne doit pas polluer le parent"
         );
     }
 }

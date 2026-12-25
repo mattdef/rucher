@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::mpsc;
 
 use crate::error::ProviderError;
 
@@ -32,7 +33,7 @@ pub struct StderrBuffer {
 
 impl StderrBuffer {
     fn push(&self, line: String) {
-        let mut lines = self.lines.lock().unwrap();
+        let mut lines = crate::lock_mutex(&self.lines);
         if lines.len() >= MAX_STDERR_LINES {
             lines.pop_front();
         }
@@ -41,7 +42,7 @@ impl StderrBuffer {
 
     /// Lignes conservées, dans l'ordre chronologique.
     pub fn lines(&self) -> Vec<String> {
-        self.lines.lock().unwrap().iter().cloned().collect()
+        crate::lock_mutex(&self.lines).iter().cloned().collect()
     }
 
     /// Contenu texte joint par des sauts de ligne.
@@ -50,7 +51,7 @@ impl StderrBuffer {
     }
 
     pub fn len(&self) -> usize {
-        self.lines.lock().unwrap().len()
+        crate::lock_mutex(&self.lines).len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -126,6 +127,17 @@ impl SupervisedChild {
         args: &[String],
         cwd: Option<&Path>,
     ) -> Result<(Self, ChildPipes), ProviderError> {
+        Self::spawn_with_stderr_sink(program, args, cwd, None).await
+    }
+
+    /// Comme [`Self::spawn`], en transmettant aussi chaque ligne stderr au canal
+    /// `stderr_sink` (diagnostic temps réel, ex. activité provider).
+    pub async fn spawn_with_stderr_sink(
+        program: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+        stderr_sink: Option<mpsc::UnboundedSender<String>>,
+    ) -> Result<(Self, ChildPipes), ProviderError> {
         let mut command = Command::new(program);
         command
             .args(args)
@@ -191,7 +203,10 @@ impl SupervisedChild {
                         if line.chars().count() > MAX_STDERR_LINE_CHARS {
                             text.push('…');
                         }
-                        buffer.push(text);
+                        buffer.push(text.clone());
+                        if let Some(sink) = &stderr_sink {
+                            let _ = sink.send(text);
+                        }
                     }
                 }
             }

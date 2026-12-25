@@ -788,4 +788,232 @@ mod tests {
         );
         assert!(app.transcript.max_scroll > 100);
     }
+
+    #[test]
+    fn streaming_deltas_are_batched_until_tick_and_cached() {
+        use rucher_protocol::{DeltaKind, Run, RunId, RunStatus};
+
+        let mut app = sample_app();
+        let thread_id = app.threads[0].id;
+        let run_id = RunId::new();
+        app.detail.as_mut().unwrap().runs.push(Run {
+            id: run_id,
+            thread_id,
+            status: RunStatus::Running,
+            error: None,
+            usage: None,
+            diff_stats: None,
+            created_at: 0,
+            started_at: None,
+            finished_at: None,
+        });
+
+        app.push_delta(run_id, DeltaKind::Text, "Bon");
+        app.push_delta(run_id, DeltaKind::Text, "jour");
+        assert!(
+            !app.streaming.contains_key(&run_id),
+            "les deltas doivent rester bufferisés jusqu'au tick"
+        );
+        assert_eq!(
+            app.pending_streaming.get(&run_id).map(String::as_str),
+            Some("Bonjour")
+        );
+        let _ = crate::update::reduce(&mut app, crate::update::Action::Tick);
+        assert_eq!(
+            app.streaming.get(&run_id).map(String::as_str),
+            Some("Bonjour")
+        );
+        assert!(app.pending_streaming.is_empty());
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        terminal
+            .draw(|frame| render::draw(frame, &mut app))
+            .unwrap();
+        assert_eq!(
+            app.stream_render_cache.get(&run_id).map(|(len, _)| *len),
+            Some("Bonjour".len())
+        );
+        terminal
+            .draw(|frame| render::draw(frame, &mut app))
+            .unwrap();
+        assert!(rendered_text(&terminal).contains("Bonjour"));
+
+        app.push_delta(run_id, DeltaKind::Text, " !");
+        assert_eq!(
+            app.streaming.get(&run_id).map(String::as_str),
+            Some("Bonjour"),
+            "pas de mise à jour visible avant le tick suivant"
+        );
+        let _ = crate::update::reduce(&mut app, crate::update::Action::Tick);
+        terminal
+            .draw(|frame| render::draw(frame, &mut app))
+            .unwrap();
+        assert_eq!(
+            app.stream_render_cache.get(&run_id).map(|(len, _)| *len),
+            Some("Bonjour !".len())
+        );
+        assert!(rendered_text(&terminal).contains("Bonjour !"));
+    }
+
+    #[test]
+    fn transcript_hides_tool_calls_by_default_and_can_show_them() {
+        let mut app = rich_app();
+        assert!(!app.show_tool_calls);
+        let snapshot = render_snapshot(&mut app);
+        assert!(
+            !snapshot.contains("outil edit_file"),
+            "snapshot:\n{snapshot}"
+        );
+
+        app.show_tool_calls = true;
+        let snapshot = render_snapshot(&mut app);
+        assert!(
+            snapshot.contains("outil edit_file"),
+            "snapshot:\n{snapshot}"
+        );
+    }
+
+    #[test]
+    fn transcript_hides_thinking_by_default_and_can_show_it() {
+        use rucher_protocol::{DeltaKind, Run, RunId, RunStatus};
+
+        let mut app = sample_app();
+        let thread_id = app.threads[0].id;
+        let run_id = RunId::new();
+        app.detail.as_mut().unwrap().runs.push(Run {
+            id: run_id,
+            thread_id,
+            status: RunStatus::Running,
+            error: None,
+            usage: None,
+            diff_stats: None,
+            created_at: 0,
+            started_at: None,
+            finished_at: None,
+        });
+        app.push_delta(run_id, DeltaKind::Thinking, "RAISON_SECRETE");
+        app.push_delta(run_id, DeltaKind::Text, "REPONSE_VISIBLE");
+        let _ = crate::update::reduce(&mut app, crate::update::Action::Tick);
+
+        assert!(!app.show_thinking);
+        let snapshot = render_snapshot(&mut app);
+        assert!(
+            snapshot.contains("REPONSE_VISIBLE"),
+            "snapshot:\n{snapshot}"
+        );
+        assert!(
+            !snapshot.contains("RAISON_SECRETE"),
+            "snapshot:\n{snapshot}"
+        );
+
+        app.show_thinking = true;
+        let snapshot = render_snapshot(&mut app);
+        assert!(snapshot.contains("RAISON_SECRETE"), "snapshot:\n{snapshot}");
+    }
+
+    #[test]
+    fn transcript_orders_run_content_and_tool_calls_chronologically() {
+        use rucher_protocol::{
+            ActivityEntry, ActivityKind, DeltaKind, Message, MessageId, MessageRole, Run, RunId,
+            RunStatus,
+        };
+
+        let mut app = sample_app();
+        let thread_id = app.threads[0].id;
+        let run1 = RunId::new();
+        let run2 = RunId::new();
+        let message = |run_id: RunId, role: MessageRole, content: &str, at: i64| Message {
+            id: MessageId::new(),
+            thread_id,
+            run_id: Some(run_id),
+            role,
+            content: content.to_owned(),
+            usage: None,
+            attachments: Vec::new(),
+            created_at: at,
+        };
+        let run = |id: RunId, status: RunStatus, at: i64| Run {
+            id,
+            thread_id,
+            status,
+            error: None,
+            usage: None,
+            diff_stats: None,
+            created_at: at,
+            started_at: None,
+            finished_at: None,
+        };
+        let detail = app.detail.as_mut().unwrap();
+        detail.messages = vec![
+            message(run1, MessageRole::User, "PROMPT_UN", 100),
+            message(run1, MessageRole::Assistant, "REPONSE_UN", 200),
+            message(run2, MessageRole::User, "PROMPT_DEUX", 300),
+            message(run2, MessageRole::Assistant, "REPONSE_DEUX", 400),
+        ];
+        detail.runs = vec![
+            run(run1, RunStatus::Completed, 100),
+            run(run2, RunStatus::Completed, 300),
+        ];
+        app.activity.entries = vec![
+            ActivityEntry {
+                id: 1,
+                thread_id: Some(thread_id),
+                run_id: Some(run1),
+                kind: ActivityKind::Tool,
+                message: "OUTIL_RUN1".to_owned(),
+                created_at: 110,
+            },
+            ActivityEntry {
+                id: 2,
+                thread_id: Some(thread_id),
+                run_id: Some(run2),
+                kind: ActivityKind::Tool,
+                message: "OUTIL_RUN2".to_owned(),
+                created_at: 310,
+            },
+        ];
+        app.show_tool_calls = true;
+        let snapshot = render_snapshot(&mut app);
+        let position = |needle: &str| {
+            snapshot
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} absent:\n{snapshot}"))
+        };
+        assert!(position("PROMPT_UN") < position("OUTIL_RUN1"));
+        assert!(position("OUTIL_RUN1") < position("REPONSE_UN"));
+        assert!(position("REPONSE_UN") < position("PROMPT_DEUX"));
+        assert!(position("PROMPT_DEUX") < position("OUTIL_RUN2"));
+        assert!(position("OUTIL_RUN2") < position("REPONSE_DEUX"));
+
+        // Un message en file pendant qu'un run streamé reste sous le streaming actif.
+        let run3 = RunId::new();
+        let run4 = RunId::new();
+        let detail = app.detail.as_mut().unwrap();
+        detail
+            .messages
+            .push(message(run3, MessageRole::User, "PROMPT_TROIS", 500));
+        detail
+            .messages
+            .push(message(run4, MessageRole::User, "PROMPT_QUATRE", 600));
+        detail.runs.push(run(run3, RunStatus::Running, 500));
+        detail.runs.push(run(run4, RunStatus::Queued, 600));
+        app.push_delta(run3, DeltaKind::Text, "STREAM_TROIS");
+        let _ = crate::update::reduce(&mut app, crate::update::Action::Tick);
+        let snapshot = render_snapshot(&mut app);
+        let position = |needle: &str| {
+            snapshot
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} absent:\n{snapshot}"))
+        };
+        assert!(position("PROMPT_TROIS") < position("STREAM_TROIS"));
+        assert!(position("STREAM_TROIS") < position("PROMPT_QUATRE"));
+    }
+
+    #[test]
+    fn external_open_rejects_traversal_and_absolute_paths() {
+        let root = std::path::Path::new("D:\\demo");
+        assert!(effects::panels::safe_join(root, "../secret.txt").is_err());
+        assert!(effects::panels::safe_join(root, "/etc/passwd").is_err());
+        assert!(effects::panels::safe_join(root, "..\\secret.txt").is_err());
+    }
 }

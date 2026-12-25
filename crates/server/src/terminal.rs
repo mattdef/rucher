@@ -40,7 +40,7 @@ impl TerminalManager {
     }
 
     pub fn list(&self, thread_id: ThreadId) -> Vec<TerminalInfo> {
-        let sessions = self.sessions.lock().unwrap();
+        let sessions = crate::lock_mutex(&self.sessions);
         let mut list: Vec<TerminalInfo> = sessions
             .values()
             .filter(|session| session.info.thread_id == thread_id)
@@ -127,10 +127,7 @@ impl TerminalManager {
             child: Mutex::new(child),
             tree: Mutex::new(tree),
         });
-        self.sessions
-            .lock()
-            .unwrap()
-            .insert(id.clone(), Arc::clone(&session));
+        crate::lock_mutex(&self.sessions).insert(id.clone(), Arc::clone(&session));
         let manager = self.clone();
         let reader_session = Arc::clone(&session);
         let thread_id_copy = thread_id;
@@ -145,7 +142,7 @@ impl TerminalManager {
                         Ok(count) => {
                             let data = String::from_utf8_lossy(&buffer[..count]).into_owned();
                             if data.contains("\u{1b}[6n") {
-                                let mut writer = reader_session.writer.lock().unwrap();
+                                let mut writer = crate::lock_mutex(&reader_session.writer);
                                 let _ = writer.write_all(b"\x1b[1;1R");
                                 let _ = writer.flush();
                             }
@@ -153,7 +150,7 @@ impl TerminalManager {
                         }
                     }
                 }
-                manager.sessions.lock().unwrap().remove(&id_copy);
+                crate::lock_mutex(&manager.sessions).remove(&id_copy);
                 let payload = TerminalExited {
                     thread_id: thread_id_copy,
                     terminal_id: id_copy,
@@ -171,7 +168,7 @@ impl TerminalManager {
 
     pub fn input(&self, thread_id: ThreadId, terminal_id: &str, data: &str) -> Result<(), String> {
         let session = self.session(thread_id, terminal_id)?;
-        let mut writer = session.writer.lock().unwrap();
+        let mut writer = crate::lock_mutex(&session.writer);
         writer
             .write_all(data.as_bytes())
             .map_err(|err| err.to_string())?;
@@ -186,10 +183,7 @@ impl TerminalManager {
         rows: u16,
     ) -> Result<(), String> {
         let session = self.session(thread_id, terminal_id)?;
-        session
-            .master
-            .lock()
-            .unwrap()
+        crate::lock_mutex(&session.master)
             .resize(PtySize {
                 rows: rows.max(1),
                 cols: cols.max(2),
@@ -201,19 +195,21 @@ impl TerminalManager {
 
     pub fn close(&self, thread_id: ThreadId, terminal_id: &str) -> Result<(), String> {
         let session = {
-            let mut sessions = self.sessions.lock().unwrap();
+            let mut sessions = crate::lock_mutex(&self.sessions);
             let Some(session) = sessions.get(terminal_id) else {
                 return Ok(());
             };
             if session.info.thread_id != thread_id {
                 return Err("terminal introuvable".to_owned());
             }
-            sessions.remove(terminal_id).unwrap()
+            sessions
+                .remove(terminal_id)
+                .ok_or_else(|| "terminal introuvable".to_owned())?
         };
-        if let Some(tree) = session.tree.lock().unwrap().as_ref() {
+        if let Some(tree) = crate::lock_mutex(&session.tree).as_ref() {
             tree.terminate();
         }
-        let _ = session.child.lock().unwrap().kill();
+        let _ = crate::lock_mutex(&session.child).kill();
         Ok(())
     }
 
@@ -233,7 +229,7 @@ impl TerminalManager {
         thread_id: ThreadId,
         terminal_id: &str,
     ) -> Result<Arc<TerminalSession>, String> {
-        let sessions = self.sessions.lock().unwrap();
+        let sessions = crate::lock_mutex(&self.sessions);
         match sessions.get(terminal_id) {
             Some(session) if session.info.thread_id == thread_id => Ok(Arc::clone(session)),
             _ => Err("terminal introuvable".to_owned()),

@@ -4,21 +4,46 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   lint-test:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        # macOS retiré de la matrice : les jobs étaient annulés par
+        # l'infrastructure GitHub et ne fournissaient aucune couverture réelle.
+        os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      # Lit rust-toolchain.toml (canal 1.99.1 + composants clippy/rustfmt) :
+      # la CI reste alignée sur la toolchain épinglée du dépôt.
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo build --release -p rucher
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit
+
+  # Smoke tests réels (catalogues/handshakes, sans tour LLM par défaut) :
+  # uniquement sur dispatch manuel et si le dépôt expose un runner self-hosted
+  # avec les agents installés/authentifiés (variable RUCHER_REAL_PROVIDERS=1).
+  real-provider-smoke:
+    if: github.event_name == 'workflow_dispatch' && vars.RUCHER_REAL_PROVIDERS == '1'
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: Smoke providers réels
+        shell: bash
+        run: bash scripts/real-provider-smoke.sh

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -7,8 +9,8 @@ use ratatui::widgets::{
     Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
 };
 use rucher_protocol::{
-    ActivityKind, DiffScope, FileDiff, FileStatus, MessageAttachment, MessageRole, RuntimeMode,
-    ThreadStatus,
+    ActivityEntry, ActivityKind, DiffScope, FileDiff, FileStatus, Message, MessageAttachment,
+    MessageId, MessageRole, Run, RunId, RuntimeMode, ThreadDetail, ThreadStatus,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -19,6 +21,12 @@ use crate::state::{
     ActivityFilter, App, Focus, LayoutState, Overlay, PaletteMode, Panel, ToastKind,
 };
 use crate::update::runtime_mode_label;
+
+mod overlays;
+mod panels;
+
+use overlays::{draw_overlay, draw_toasts};
+use panels::draw_panel;
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -477,228 +485,17 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
 
 fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::Transcript;
-    let mut transcript: Vec<Line<'static>> = Vec::new();
-    let search = app
-        .transcript
-        .search
-        .clone()
-        .map(|query| query.to_lowercase());
     let mut cache = std::mem::take(&mut app.render_cache);
-
-    if let Some(detail) = &app.detail {
-        for message in &detail.messages {
-            if !transcript.is_empty() {
-                transcript.push(Line::default());
-            }
-            let (label, color, icon) = match message.role {
-                MessageRole::User => ("Vous", app.theme.user, "●"),
-                MessageRole::Assistant => ("Assistant", app.theme.assistant, "✦"),
-                MessageRole::System => ("Système", app.theme.muted, "•"),
-            };
-            let matched = search
-                .as_ref()
-                .is_some_and(|query| message.content.to_lowercase().contains(query));
-            let label_style = if matched {
-                Style::default()
-                    .fg(app.theme.warning)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-            } else {
-                Style::default().fg(color).add_modifier(Modifier::BOLD)
-            };
-            let mut header_spans = vec![
-                Span::styled(icon, Style::default().fg(color)),
-                Span::styled(format!(" {label}"), label_style),
-            ];
-            if let Some(usage) = message.usage {
-                header_spans.push(Span::styled(
-                    format!(
-                        "   {}↓ {}↑",
-                        format_tokens(usage.input_tokens),
-                        format_tokens(usage.output_tokens)
-                    ),
-                    app.theme.muted_style(),
-                ));
-            }
-            transcript.push(Line::from(header_spans));
-
-            if !app.zen_mode || message.role == MessageRole::User {
-                let lines = match cache.get(&message.id) {
-                    Some((len, lines)) if *len == message.content.len() => lines.clone(),
-                    _ => {
-                        let lines = markdown::render_markdown(&message.content, &app.theme);
-                        cache.insert(message.id, (message.content.len(), lines.clone()));
-                        lines
-                    }
-                };
-                append_role_lines(&mut transcript, lines, message.role, &app.theme);
-            }
-            for attachment in &message.attachments {
-                transcript.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled("↳ ", Style::default().fg(app.theme.accent)),
-                    Span::styled(attachment_label(attachment), app.theme.muted_style()),
-                ]));
-            }
-        }
-
-        if app.show_tool_calls && !app.zen_mode {
-            let tools: Vec<_> = app
-                .activity
-                .entries
-                .iter()
-                .filter(|entry| entry.kind == ActivityKind::Tool)
-                .collect();
-            if !tools.is_empty() {
-                transcript.push(Line::default());
-                if tools.len() > 30 {
-                    transcript.push(Line::from(Span::styled(
-                        format!(
-                            "  … {} appels d'outil plus tôt (panneau Activité : {})",
-                            tools.len() - 30,
-                            "a"
-                        ),
-                        app.theme.muted_style(),
-                    )));
-                }
-                for entry in tools.iter().rev().take(30).rev() {
-                    transcript.push(Line::from(vec![
-                        Span::raw("  "),
-                        Span::styled("⚙ ", Style::default().fg(app.theme.accent)),
-                        Span::styled(entry.message.clone(), app.theme.muted_style()),
-                    ]));
-                }
-            }
-        }
-
-        let streaming_active: Vec<_> = detail
-            .runs
-            .iter()
-            .filter(|run| {
-                app.streaming
-                    .get(&run.id)
-                    .is_some_and(|text| !text.is_empty())
-                    || app.thinking.get(&run.id).is_some_and(|t| !t.is_empty())
-            })
-            .collect();
-        for run in detail.runs.iter() {
-            let stream_text = app.streaming.get(&run.id).filter(|t| !t.is_empty());
-            let thought = app.thinking.get(&run.id).filter(|t| !t.is_empty());
-            if !streaming_active.iter().any(|r| r.id == run.id) && run.error.is_none() {
-                continue;
-            }
-            if !transcript.is_empty() {
-                transcript.push(Line::default());
-            }
-            if stream_text.is_some() || run.error.is_some() || thought.is_some() {
-                let active_label = if stream_text.is_some() {
-                    " répond…"
-                } else {
-                    " réfléchit…"
-                };
-                transcript.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled("✦", Style::default().fg(app.theme.assistant)),
-                    Span::styled(
-                        " Assistant",
-                        Style::default()
-                            .fg(app.theme.assistant)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!(" {}{active_label}", spinner(app)),
-                        Style::default()
-                            .fg(app.theme.accent)
-                            .add_modifier(Modifier::ITALIC),
-                    ),
-                ]));
-            }
-            if let Some(thought) = thought {
-                let summary = thought.split_whitespace().collect::<Vec<_>>().join(" ");
-                let summary = truncate_width(&summary, 160);
-                transcript.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled("◇ ", app.theme.muted_style()),
-                    Span::styled(
-                        summary,
-                        app.theme.muted_style().add_modifier(Modifier::ITALIC),
-                    ),
-                ]));
-            }
-            if let Some(text) = stream_text {
-                let lines = markdown::render_markdown(text, &app.theme);
-                append_role_lines(&mut transcript, lines, MessageRole::Assistant, &app.theme);
-            }
-            if let Some(error) = &run.error {
-                transcript.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled("✕ ", Style::default().fg(app.theme.error)),
-                    Span::styled(
-                        format!("Run échoué : {error}"),
-                        Style::default().fg(app.theme.error),
-                    ),
-                ]));
-            }
-        }
-
-        if transcript.is_empty() {
-            transcript.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(
-                    "Nouvelle conversation",
-                    Style::default()
-                        .fg(app.theme.text)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]));
-            transcript.push(Line::from(""));
-            transcript.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(
-                    "Écrivez un message ci-dessous pour démarrer.",
-                    app.theme.muted_style(),
-                ),
-            ]));
-            transcript.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled("Ctrl+M", Style::default().fg(app.theme.accent)),
-                Span::styled(" modèle/mode   ", app.theme.muted_style()),
-                Span::styled("/", Style::default().fg(app.theme.accent)),
-                Span::styled(" commandes dans le message", app.theme.muted_style()),
-            ]));
-        }
-    } else {
-        transcript.push(Line::from(""));
-        transcript.push(Line::from(vec![
-            Span::raw("  "),
-            Span::styled(
-                "Aucun thread sélectionné",
-                Style::default()
-                    .fg(app.theme.text)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        transcript.push(Line::from(""));
-        transcript.push(Line::from(vec![
-            Span::raw("  "),
-            Span::styled("Ctrl+N", Style::default().fg(app.theme.accent)),
-            Span::styled(" créer un thread    ", app.theme.muted_style()),
-            Span::styled("Ctrl+K", Style::default().fg(app.theme.accent)),
-            Span::styled(" palette de commandes", app.theme.muted_style()),
-        ]));
-        transcript.push(Line::from(vec![
-            Span::raw("  "),
-            Span::styled("Ctrl+P", Style::default().fg(app.theme.accent)),
-            Span::styled(
-                " ajouter un projet ou un dépôt Git",
-                app.theme.muted_style(),
-            ),
-        ]));
-    }
-
+    let mut stream_cache = std::mem::take(&mut app.stream_render_cache);
+    let transcript = build_transcript_lines(app, &mut cache, &mut stream_cache);
     if cache.len() > 500 {
         cache.clear();
     }
+    if stream_cache.len() > 64 {
+        stream_cache.clear();
+    }
     app.render_cache = cache;
+    app.stream_render_cache = stream_cache;
 
     let title_text = app
         .detail
@@ -804,6 +601,355 @@ fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
             },
             &mut state,
         );
+    }
+}
+
+fn no_thread_lines(app: &App) -> Vec<Line<'static>> {
+    vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                "Aucun thread sélectionné",
+                Style::default()
+                    .fg(app.theme.text)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled("Ctrl+N", Style::default().fg(app.theme.accent)),
+            Span::styled(" créer un thread    ", app.theme.muted_style()),
+            Span::styled("Ctrl+K", Style::default().fg(app.theme.accent)),
+            Span::styled(" palette de commandes", app.theme.muted_style()),
+        ]),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled("Ctrl+P", Style::default().fg(app.theme.accent)),
+            Span::styled(
+                " ajouter un projet ou un dépôt Git",
+                app.theme.muted_style(),
+            ),
+        ]),
+    ]
+}
+
+fn new_conversation_lines(app: &App) -> Vec<Line<'static>> {
+    vec![
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                "Nouvelle conversation",
+                Style::default()
+                    .fg(app.theme.text)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                "Écrivez un message ci-dessous pour démarrer.",
+                app.theme.muted_style(),
+            ),
+        ]),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled("Ctrl+M", Style::default().fg(app.theme.accent)),
+            Span::styled(" modèle/mode   ", app.theme.muted_style()),
+            Span::styled("/", Style::default().fg(app.theme.accent)),
+            Span::styled(" commandes dans le message", app.theme.muted_style()),
+        ]),
+    ]
+}
+
+fn build_transcript_lines(
+    app: &App,
+    cache: &mut HashMap<MessageId, (usize, Vec<Line<'static>>)>,
+    stream_cache: &mut HashMap<RunId, (usize, Vec<Line<'static>>)>,
+) -> Vec<Line<'static>> {
+    let Some(detail) = &app.detail else {
+        return no_thread_lines(app);
+    };
+    let search = app
+        .transcript
+        .search
+        .as_ref()
+        .map(|query| query.to_lowercase());
+    let builder = TranscriptBuilder {
+        app,
+        detail,
+        search: search.as_deref(),
+        cache,
+        stream_cache,
+        lines: Vec::new(),
+    };
+    let mut lines = builder.build();
+    if lines.is_empty() {
+        lines.extend(new_conversation_lines(app));
+    }
+    lines
+}
+
+struct TranscriptBuilder<'a> {
+    app: &'a App,
+    detail: &'a ThreadDetail,
+    search: Option<&'a str>,
+    cache: &'a mut HashMap<MessageId, (usize, Vec<Line<'static>>)>,
+    stream_cache: &'a mut HashMap<RunId, (usize, Vec<Line<'static>>)>,
+    lines: Vec<Line<'static>>,
+}
+
+impl<'a> TranscriptBuilder<'a> {
+    fn build(mut self) -> Vec<Line<'static>> {
+        let app = self.app;
+        let detail = self.detail;
+        let known_runs: HashMap<RunId, ()> = detail.runs.iter().map(|run| (run.id, ())).collect();
+
+        // Regroupe les messages et les appels d'outils par run pour restituer
+        // l'ordre conversationnel (et placer le streaming actif au bon endroit).
+        let mut messages_by_run: HashMap<RunId, Vec<&'a Message>> = HashMap::new();
+        let mut standalone_messages: Vec<&'a Message> = Vec::new();
+        for message in &detail.messages {
+            if let Some(run_id) = message.run_id
+                && known_runs.contains_key(&run_id)
+            {
+                messages_by_run.entry(run_id).or_default().push(message);
+            } else {
+                standalone_messages.push(message);
+            }
+        }
+
+        let mut tools_by_run: HashMap<RunId, Vec<&'a ActivityEntry>> = HashMap::new();
+        let mut orphan_tools: Vec<&'a ActivityEntry> = Vec::new();
+        for entry in &app.activity.entries {
+            if entry.kind != ActivityKind::Tool {
+                continue;
+            }
+            if entry.thread_id.is_some_and(|id| id != detail.summary.id) {
+                continue;
+            }
+            match entry.run_id {
+                Some(run_id) if known_runs.contains_key(&run_id) => {
+                    tools_by_run.entry(run_id).or_default().push(entry);
+                }
+                _ => orphan_tools.push(entry),
+            }
+        }
+
+        enum Block<'a> {
+            Run(&'a Run),
+            Message(&'a Message),
+        }
+        let mut blocks: Vec<(i64, u8, usize, Block<'a>)> = Vec::new();
+        for (index, message) in standalone_messages.iter().enumerate() {
+            blocks.push((message.created_at, 0, index, Block::Message(message)));
+        }
+        for (index, run) in detail.runs.iter().enumerate() {
+            blocks.push((run.created_at, 1, index, Block::Run(run)));
+        }
+        blocks.sort_by_key(|(created_at, kind, index, _)| (*created_at, *kind, *index));
+
+        for (_, _, _, block) in blocks {
+            match block {
+                Block::Message(message) => self.push_message(message),
+                Block::Run(run) => {
+                    let messages = messages_by_run
+                        .get(&run.id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let tools = if app.show_tool_calls && !app.zen_mode {
+                        tools_by_run.get(&run.id).map(Vec::as_slice).unwrap_or(&[])
+                    } else {
+                        &[]
+                    };
+                    let mut tools_pending = !tools.is_empty();
+                    for message in messages {
+                        if tools_pending && message.role != MessageRole::User {
+                            self.push_tools(tools);
+                            tools_pending = false;
+                        }
+                        self.push_message(message);
+                    }
+                    if tools_pending {
+                        self.push_tools(tools);
+                    }
+                    self.push_run_activity(run);
+                }
+            }
+        }
+
+        if app.show_tool_calls && !app.zen_mode && !orphan_tools.is_empty() {
+            self.push_tools(&orphan_tools);
+        }
+        self.lines
+    }
+
+    fn push_blank(&mut self) {
+        if !self.lines.is_empty() {
+            self.lines.push(Line::default());
+        }
+    }
+
+    fn push_message(&mut self, message: &Message) {
+        let app = self.app;
+        let theme = &app.theme;
+        self.push_blank();
+        let (label, color, icon) = match message.role {
+            MessageRole::User => ("Vous", theme.user, "●"),
+            MessageRole::Assistant => ("Assistant", theme.assistant, "✦"),
+            MessageRole::System => ("Système", theme.muted, "•"),
+        };
+        let matched = self
+            .search
+            .is_some_and(|query| message.content.to_lowercase().contains(query));
+        let label_style = if matched {
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            Style::default().fg(color).add_modifier(Modifier::BOLD)
+        };
+        let mut header_spans = vec![
+            Span::styled(icon, Style::default().fg(color)),
+            Span::styled(format!(" {label}"), label_style),
+        ];
+        if let Some(usage) = message.usage {
+            header_spans.push(Span::styled(
+                format!(
+                    "   {}↓ {}↑",
+                    format_tokens(usage.input_tokens),
+                    format_tokens(usage.output_tokens)
+                ),
+                theme.muted_style(),
+            ));
+        }
+        self.lines.push(Line::from(header_spans));
+
+        if !app.zen_mode || message.role == MessageRole::User {
+            let lines = {
+                let cache = &mut *self.cache;
+                match cache.get(&message.id) {
+                    Some((len, lines)) if *len == message.content.len() => lines.clone(),
+                    _ => {
+                        let lines = markdown::render_markdown(&message.content, theme);
+                        cache.insert(message.id, (message.content.len(), lines.clone()));
+                        lines
+                    }
+                }
+            };
+            append_role_lines(&mut self.lines, lines, message.role, theme);
+        }
+        for attachment in &message.attachments {
+            self.lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled("↳ ", Style::default().fg(theme.accent)),
+                Span::styled(attachment_label(attachment), theme.muted_style()),
+            ]));
+        }
+    }
+
+    fn push_tools(&mut self, entries: &[&ActivityEntry]) {
+        let app = self.app;
+        let theme = &app.theme;
+        if entries.is_empty() {
+            return;
+        }
+        self.push_blank();
+        const MAX_TOOL_ENTRIES: usize = 30;
+        if entries.len() > MAX_TOOL_ENTRIES {
+            self.lines.push(Line::from(Span::styled(
+                format!(
+                    "  … {} appels d'outil plus tôt (panneau Activité : a)",
+                    entries.len() - MAX_TOOL_ENTRIES
+                ),
+                theme.muted_style(),
+            )));
+        }
+        for entry in entries
+            .iter()
+            .skip(entries.len().saturating_sub(MAX_TOOL_ENTRIES))
+        {
+            self.lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled("⚙ ", Style::default().fg(theme.accent)),
+                Span::styled(entry.message.clone(), theme.muted_style()),
+            ]));
+        }
+    }
+
+    fn push_run_activity(&mut self, run: &Run) {
+        let app = self.app;
+        let theme = &app.theme;
+        let stream_text = app.streaming.get(&run.id).filter(|text| !text.is_empty());
+        let raw_thought = app.thinking.get(&run.id).filter(|text| !text.is_empty());
+        let thought = if app.show_thinking && !app.zen_mode {
+            raw_thought
+        } else {
+            None
+        };
+        let error = run.error.as_deref();
+        if stream_text.is_none() && raw_thought.is_none() && error.is_none() {
+            return;
+        }
+        self.push_blank();
+        if stream_text.is_some() || raw_thought.is_some() {
+            let active_label = if stream_text.is_some() {
+                " répond…"
+            } else {
+                " réfléchit…"
+            };
+            self.lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled("✦", Style::default().fg(theme.assistant)),
+                Span::styled(
+                    " Assistant",
+                    Style::default()
+                        .fg(theme.assistant)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" {}{active_label}", spinner(app)),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::ITALIC),
+                ),
+            ]));
+        }
+        if let Some(thought) = thought {
+            let summary = thought.split_whitespace().collect::<Vec<_>>().join(" ");
+            let summary = truncate_width(&summary, 160);
+            self.lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled("◇ ", theme.muted_style()),
+                Span::styled(summary, theme.muted_style().add_modifier(Modifier::ITALIC)),
+            ]));
+        }
+        if let Some(text) = stream_text {
+            let lines = {
+                let stream_cache = &mut *self.stream_cache;
+                match stream_cache.get(&run.id) {
+                    Some((len, lines)) if *len == text.len() => lines.clone(),
+                    _ => {
+                        let lines = markdown::render_markdown(text, theme);
+                        stream_cache.insert(run.id, (text.len(), lines.clone()));
+                        lines
+                    }
+                }
+            };
+            append_role_lines(&mut self.lines, lines, MessageRole::Assistant, theme);
+        }
+        if let Some(error) = error {
+            self.lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled("✕ ", Style::default().fg(theme.error)),
+                Span::styled(
+                    format!("Run échoué : {error}"),
+                    Style::default().fg(theme.error),
+                ),
+            ]));
+        }
     }
 }
 
@@ -1123,1523 +1269,5 @@ fn draw_composer(frame: &mut Frame, app: &mut App, area: Rect) {
             .saturating_add((cursor_row.saturating_sub(scroll)) as u16)
             .min(inner.bottom().saturating_sub(1));
         frame.set_cursor_position((cx, cy));
-    }
-}
-
-fn draw_panel(frame: &mut Frame, app: &mut App, area: Rect) {
-    if app.panel == Panel::Terminal {
-        app.terminal_desired = (
-            area.width.saturating_sub(2).max(20),
-            area.height.saturating_sub(4).max(5),
-        );
-    }
-    let focused = app.focus == Focus::Panel;
-    let block = pane_block(app, focused)
-        .title_top(Line::from(Span::styled(
-            format!(" {} ", app.panel.title()),
-            Style::default()
-                .fg(if focused {
-                    app.theme.accent
-                } else {
-                    app.theme.text
-                })
-                .add_modifier(Modifier::BOLD),
-        )))
-        .title_bottom(Line::from(panel_hints(app)));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
-
-    let lines = match app.panel {
-        Panel::None => Vec::new(),
-        Panel::Diff => diff_lines(app, inner.width as usize),
-        Panel::Files => file_lines(app, inner.width as usize),
-        Panel::Activity => activity_lines(app, inner.width as usize),
-        Panel::Terminal => terminal_lines(app),
-        Panel::Subagents => subagent_lines(app),
-        Panel::Checkpoints => checkpoint_lines(app, inner.width as usize),
-        Panel::Settings => settings_lines(app, inner.width as usize),
-    };
-    let scroll = match app.panel {
-        Panel::Diff => app.diff.scroll,
-        _ => 0,
-    };
-    let mut paragraph = Paragraph::new(lines).scroll((scroll, 0));
-    if app.panel != Panel::Terminal {
-        paragraph = paragraph.wrap(Wrap { trim: false });
-    }
-    frame.render_widget(paragraph, inner);
-}
-
-fn panel_hints(app: &App) -> Vec<Span<'static>> {
-    match app.panel {
-        Panel::None => Vec::new(),
-        Panel::Diff => key_hints_spans(
-            app,
-            &[
-                ("↑↓", "fichier"),
-                ("s", "scope"),
-                ("f", "filtre"),
-                ("Échap", ""),
-            ],
-        ),
-        Panel::Files => key_hints_spans(
-            app,
-            &[
-                ("Entrée", "ouvrir"),
-                ("e", "éditer"),
-                ("a", "joindre"),
-                ("Échap", ""),
-            ],
-        ),
-        Panel::Activity => key_hints_spans(
-            app,
-            &[
-                ("f", "filtre"),
-                ("Entrée", "diff"),
-                ("r", "recharger"),
-                ("Échap", ""),
-            ],
-        ),
-        Panel::Terminal => key_hints_spans(
-            app,
-            &[
-                ("Entrée", "activer"),
-                ("n", "nouveau"),
-                ("x", "fermer"),
-                ("Échap", ""),
-            ],
-        ),
-        Panel::Subagents => key_hints_spans(app, &[("Échap", "fermer le panneau")]),
-        Panel::Checkpoints => {
-            key_hints_spans(app, &[("Entrée", "rollback"), ("d", "diff"), ("Échap", "")])
-        }
-        Panel::Settings => key_hints_spans(
-            app,
-            &[("←→", "modifier"), ("s", "enregistrer"), ("Échap", "")],
-        ),
-    }
-}
-
-fn diff_lines(app: &App, inner_width: usize) -> Vec<Line<'static>> {
-    let Some(diff) = &app.diff.summary else {
-        return vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                "  Aucun diff chargé",
-                Style::default()
-                    .fg(app.theme.text)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                "  Ouvrez un thread Git puis appuyez sur d ou r.",
-                app.theme.muted_style(),
-            )),
-        ];
-    };
-    let scope = match app.diff.scope {
-        DiffScope::Uncommitted => "non commité",
-        DiffScope::Turn => "dernier tour",
-        DiffScope::Branch => "branche vs base",
-        DiffScope::Commit => "commit",
-    };
-    let mut lines = vec![Line::from(vec![
-        Span::raw(" "),
-        Span::styled(scope, Style::default().fg(app.theme.accent)),
-        Span::styled(
-            format!("  ·  {} fichier(s)  ", diff.files.len()),
-            app.theme.muted_style(),
-        ),
-        Span::styled(
-            format!("+{}", diff.total_additions),
-            Style::default().fg(app.theme.success),
-        ),
-        Span::raw(" "),
-        Span::styled(
-            format!("-{}", diff.total_deletions),
-            Style::default().fg(app.theme.error),
-        ),
-    ])];
-    if let Some(find) = &app.diff.find
-        && !find.is_empty()
-    {
-        lines.push(Line::from(vec![
-            Span::raw(" "),
-            Span::styled(
-                format!("filtre: {find}"),
-                Style::default().fg(app.theme.warning),
-            ),
-        ]));
-    }
-    lines.push(Line::from(""));
-
-    let filter = app.diff.find.clone().unwrap_or_default().to_lowercase();
-    let files: Vec<(usize, &FileDiff)> = diff
-        .files
-        .iter()
-        .enumerate()
-        .filter(|(_, file)| {
-            filter.is_empty()
-                || file.path.to_lowercase().contains(&filter)
-                || file
-                    .patch
-                    .as_deref()
-                    .is_some_and(|patch| patch.to_lowercase().contains(&filter))
-        })
-        .collect();
-    for (index, file) in &files {
-        let selected = *index == app.diff.selected_file;
-        let (status_label, status_color) = match file.status {
-            FileStatus::Added | FileStatus::Untracked => ("A", app.theme.success),
-            FileStatus::Modified => ("M", app.theme.warning),
-            FileStatus::Deleted => ("D", app.theme.error),
-            FileStatus::Renamed => ("R", app.theme.accent),
-            FileStatus::Copied => ("C", app.theme.accent),
-            FileStatus::Conflicted => ("!", app.theme.error),
-            FileStatus::Typechange | FileStatus::Other => ("·", app.theme.muted),
-        };
-        let spans = vec![
-            Span::styled(
-                format!("{status_label} "),
-                Style::default()
-                    .fg(status_color)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(file.path.clone(), Style::default().fg(app.theme.text)),
-            Span::styled(
-                format!(
-                    "  +{} -{}{}",
-                    file.additions,
-                    file.deletions,
-                    if file.truncated { " (tronqué)" } else { "" }
-                ),
-                app.theme.muted_style(),
-            ),
-        ];
-        lines.push(styled_selection_line(app, spans, inner_width, selected));
-    }
-    if let Some(file) = diff.files.get(app.diff.selected_file) {
-        lines.push(Line::from(""));
-        if file.binary {
-            lines.push(Line::from(Span::styled(
-                " (fichier binaire)",
-                app.theme.muted_style(),
-            )));
-        } else if let Some(patch) = &file.patch {
-            for line in patch.lines().take(400) {
-                let style = if line.starts_with('+') {
-                    Style::default().fg(app.theme.success)
-                } else if line.starts_with('-') {
-                    Style::default().fg(app.theme.error)
-                } else if line.starts_with("@@") {
-                    Style::default()
-                        .fg(app.theme.purple)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    app.theme.muted_style()
-                };
-                lines.push(Line::from(Span::styled(line.to_owned(), style)));
-            }
-        }
-    }
-    lines
-}
-
-fn file_lines(app: &App, inner_width: usize) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    if let Some(content) = &app.files.content {
-        let path = app.files.path.clone().unwrap_or_default();
-        let mut header = vec![Span::styled(
-            path,
-            Style::default()
-                .fg(app.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        )];
-        if app.files.dirty {
-            header.push(Span::styled(
-                "  ● modifié",
-                Style::default().fg(app.theme.warning),
-            ));
-        }
-        if app.files.editing {
-            header.push(Span::styled(
-                "  ÉDITION",
-                app.theme.badge_style(app.theme.warning),
-            ));
-        }
-        lines.push(Line::from(header));
-        lines.push(Line::from(""));
-        if content.binary {
-            lines.push(Line::from(Span::styled(
-                "(fichier binaire)",
-                app.theme.muted_style(),
-            )));
-        } else if let Some(edit) = &app.files.edit {
-            for (index, line) in edit.lines().take(500).enumerate() {
-                lines.push(Line::from(vec![
-                    Span::styled(format!("{:>4} │ ", index + 1), app.theme.muted_style()),
-                    Span::raw(line.to_owned()),
-                ]));
-            }
-        }
-        if app.files.editing {
-            lines.push(Line::from(Span::styled(
-                "Ctrl+S enregistrer · Échap quitter l'édition",
-                Style::default().fg(app.theme.warning),
-            )));
-        } else {
-            let _ = inner_width;
-        }
-        return lines;
-    }
-    for (index, entry) in app.files.entries.iter().enumerate() {
-        let selected = index == app.files.selected;
-        let suffix = if entry.is_dir { "/" } else { "" };
-        let style = if entry.is_dir {
-            Style::default()
-                .fg(app.theme.accent)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        let spans = vec![Span::styled(format!("{}{suffix}", entry.path), style)];
-        lines.push(styled_selection_line(app, spans, inner_width, selected));
-    }
-    if app.files.entries.is_empty() {
-        lines.push(Line::from(Span::styled(
-            " Aucun fichier (r recharger)",
-            app.theme.muted_style(),
-        )));
-    }
-    lines
-}
-
-fn activity_lines(app: &App, inner_width: usize) -> Vec<Line<'static>> {
-    let tab = |filter: ActivityFilter, label: &str| {
-        if app.activity.filter == filter {
-            Span::styled(
-                format!(" {label} "),
-                Style::default()
-                    .fg(app.theme.accent)
-                    .bg(app.theme.inline_code_bg)
-                    .add_modifier(Modifier::BOLD),
-            )
-        } else {
-            Span::styled(format!(" {label} "), app.theme.muted_style())
-        }
-    };
-    let mut lines = vec![
-        Line::from(vec![
-            tab(ActivityFilter::All, "Tout"),
-            Span::raw(" "),
-            tab(ActivityFilter::Tools, "Outils"),
-            Span::raw(" "),
-            tab(ActivityFilter::Errors, "Erreurs"),
-            Span::styled(
-                format!("  {}", app.activity.entries.len()),
-                app.theme.muted_style(),
-            ),
-        ]),
-        Line::from(""),
-    ];
-    for (index, entry) in app.activity.entries.iter().enumerate() {
-        if app.activity.filter == ActivityFilter::Tools && entry.kind != ActivityKind::Tool {
-            continue;
-        }
-        if app.activity.filter == ActivityFilter::Errors
-            && !matches!(entry.kind, ActivityKind::Error)
-        {
-            continue;
-        }
-        let (label, color) = match entry.kind {
-            ActivityKind::Error => ("Erreur", app.theme.error),
-            ActivityKind::Tool => ("Outil", app.theme.accent),
-            ActivityKind::Checkpoint => ("Checkpoint", app.theme.success),
-            ActivityKind::Git => ("Git", app.theme.success),
-            ActivityKind::Permission => ("Permission", app.theme.warning),
-            ActivityKind::ProviderStderr => ("stderr", app.theme.warning),
-            ActivityKind::Effect => ("Effet", app.theme.purple),
-            ActivityKind::Info => ("Info", app.theme.muted),
-        };
-        let spans = vec![
-            Span::styled(format!("{label:<11}  "), Style::default().fg(color)),
-            Span::raw(entry.message.clone()),
-        ];
-        lines.push(styled_selection_line(
-            app,
-            spans,
-            inner_width,
-            index == app.activity.selected,
-        ));
-    }
-    if lines.len() <= 2 {
-        lines.push(Line::from(Span::styled(
-            " Aucune entrée pour ce filtre",
-            app.theme.muted_style(),
-        )));
-    }
-    lines
-}
-
-fn terminal_lines(app: &App) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    if app.terminals.terminals.is_empty() {
-        lines.push(Line::from(Span::styled(
-            " Aucun terminal — 'n' pour en créer un",
-            app.theme.muted_style(),
-        )));
-        return lines;
-    }
-    let mut tabs: Vec<Span<'static>> = Vec::new();
-    for (index, terminal) in app.terminals.terminals.iter().enumerate() {
-        let active = app.terminals.active.as_deref() == Some(terminal.id.as_str());
-        let selected = index == app.terminals.selected;
-        let label = format!(
-            " {} {} ",
-            terminal.title,
-            if !terminal.alive {
-                "✕"
-            } else if active {
-                "●"
-            } else {
-                "○"
-            }
-        );
-        let style = if active {
-            Style::default()
-                .fg(app.theme.accent)
-                .bg(app.theme.inline_code_bg)
-                .add_modifier(Modifier::BOLD)
-        } else if selected {
-            Style::default()
-                .fg(app.theme.text)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            app.theme.muted_style()
-        };
-        tabs.push(Span::styled(label, style));
-        tabs.push(Span::raw(" "));
-    }
-    lines.push(Line::from(tabs));
-    lines.push(Line::from(""));
-
-    if let Some(active) = &app.terminals.active
-        && let Some(parser) = app.terminals.parsers.get(active)
-    {
-        let screen = parser.screen();
-        let (rows, cols) = screen.size();
-        for row in 0..rows.get() {
-            let mut text = String::new();
-            for col in 0..cols.get() {
-                if let Some(cell) = screen.cell(row, col) {
-                    text.push_str(cell.contents());
-                }
-            }
-            lines.push(Line::from(text.trim_end().to_owned()));
-        }
-    } else {
-        lines.push(Line::from(Span::styled(
-            "Entrée pour activer le terminal",
-            app.theme.muted_style(),
-        )));
-    }
-    lines
-}
-
-fn subagent_lines(app: &App) -> Vec<Line<'static>> {
-    let subagents = app.subagents();
-    if subagents.is_empty() {
-        return vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                " Aucun sous-agent pour ce thread",
-                app.theme.muted_style(),
-            )),
-        ];
-    }
-    let mut lines = Vec::new();
-    for subagent in subagents {
-        let color = match subagent.status {
-            rucher_protocol::SubagentStatus::Completed => app.theme.success,
-            rucher_protocol::SubagentStatus::Failed => app.theme.error,
-            _ => app.theme.accent,
-        };
-        lines.push(Line::from(vec![
-            Span::styled(" ● ", Style::default().fg(color)),
-            Span::styled(
-                subagent.name.clone(),
-                Style::default()
-                    .fg(app.theme.text)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("  {:?}", subagent.status), app.theme.muted_style()),
-        ]));
-        if let Some(summary) = &subagent.summary
-            && !summary.is_empty()
-        {
-            lines.push(Line::from(vec![
-                Span::raw("    "),
-                Span::styled(summary.clone(), app.theme.muted_style()),
-            ]));
-        }
-        lines.push(Line::from(""));
-    }
-    lines
-}
-
-fn checkpoint_lines(app: &App, inner_width: usize) -> Vec<Line<'static>> {
-    let Some(detail) = &app.detail else {
-        return vec![Line::from(Span::styled(
-            " Aucun thread",
-            app.theme.muted_style(),
-        ))];
-    };
-    if detail.checkpoints.is_empty() {
-        return vec![
-            Line::from(""),
-            Line::from(Span::styled(" Aucun checkpoint", app.theme.muted_style())),
-        ];
-    }
-    detail
-        .checkpoints
-        .iter()
-        .enumerate()
-        .map(|(index, checkpoint)| {
-            let sha: String = checkpoint.commit.chars().take(8).collect();
-            let run: String = checkpoint.run_id.to_string().chars().take(8).collect();
-            styled_selection_line(
-                app,
-                vec![
-                    Span::styled(
-                        format!("{sha}  "),
-                        Style::default()
-                            .fg(app.theme.accent)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!("run {run}"), app.theme.muted_style()),
-                ],
-                inner_width,
-                index == app.checkpoints.selected,
-            )
-        })
-        .collect()
-}
-
-fn settings_lines(app: &App, inner_width: usize) -> Vec<Line<'static>> {
-    let Some(result) = &app.settings.result else {
-        return vec![Line::from(Span::styled(
-            " Chargement des paramètres…",
-            app.theme.muted_style(),
-        ))];
-    };
-    let field = |index: usize, label: &str, value: String, accent_value: bool| {
-        styled_selection_line(
-            app,
-            vec![
-                Span::styled(format!("{label:<22} "), app.theme.muted_style()),
-                if accent_value {
-                    Span::styled(value, Style::default().fg(app.theme.accent))
-                } else {
-                    Span::styled(value, Style::default().fg(app.theme.text))
-                },
-            ],
-            inner_width,
-            app.settings.selected == index,
-        )
-    };
-    let follow_label = match result.defaults.follow_up_mode {
-        rucher_protocol::FollowUpMode::Queue => "file d'attente (queue)",
-        rucher_protocol::FollowUpMode::Steer => "guidage immédiat (steer)",
-    };
-    let mut lines = vec![
-        field(0, "Suivi par défaut", follow_label.to_owned(), true),
-        field(
-            1,
-            "Mode par défaut",
-            runtime_mode_label(result.defaults.runtime_mode).to_owned(),
-            true,
-        ),
-        field(
-            2,
-            "Worktree par défaut",
-            if result.defaults.use_worktree {
-                "oui"
-            } else {
-                "non"
-            }
-            .to_owned(),
-            true,
-        ),
-        field(
-            3,
-            "Provider par défaut",
-            result
-                .defaults
-                .provider_id
-                .clone()
-                .unwrap_or_else(|| "(dernier utilisé)".to_owned()),
-            false,
-        ),
-        field(
-            4,
-            "Modèle par défaut",
-            result
-                .defaults
-                .model_id
-                .clone()
-                .unwrap_or_else(|| "(défaut du provider)".to_owned()),
-            false,
-        ),
-        Line::from(""),
-        Line::from(Span::styled(
-            " Providers ",
-            Style::default()
-                .fg(app.theme.text)
-                .add_modifier(Modifier::BOLD),
-        )),
-    ];
-    for provider in &result.providers {
-        let color = if provider.available {
-            app.theme.success
-        } else {
-            app.theme.error
-        };
-        lines.push(Line::from(vec![
-            Span::styled("   ● ", Style::default().fg(color)),
-            Span::styled(provider.id.clone(), Style::default().fg(app.theme.text)),
-            Span::styled(
-                format!("  {}", provider.detail.as_deref().unwrap_or("")),
-                app.theme.muted_style(),
-            ),
-        ]));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::styled(" Données : ", app.theme.muted_style()),
-        Span::styled(result.data_dir.clone(), app.theme.muted_style()),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled(" Config  : ", app.theme.muted_style()),
-        Span::styled(result.config_path.clone(), app.theme.muted_style()),
-    ]));
-    lines
-}
-
-fn draw_toasts(frame: &mut Frame, app: &App, area: Rect) {
-    if app.toasts.is_empty() || app.overlay != Overlay::None {
-        return;
-    }
-    let toasts: Vec<_> = app.toasts.iter().rev().take(3).collect();
-    let width = toasts
-        .iter()
-        .map(|toast| UnicodeWidthStr::width(toast.message.as_str()) + 6)
-        .max()
-        .unwrap_or(24)
-        .clamp(24, (area.width as usize).saturating_sub(4).max(24)) as u16;
-    let width = width.min(area.width.saturating_sub(2).max(1));
-    let height = (toasts.len() as u16) + 2;
-    if area.height <= height || area.width <= width {
-        return;
-    }
-    let popup = Rect {
-        x: area.right().saturating_sub(width + 1),
-        y: area.bottom().saturating_sub(height + 1),
-        width,
-        height,
-    };
-    let accent = match toasts.first().map(|t| t.kind) {
-        Some(ToastKind::Error) => app.theme.error,
-        Some(ToastKind::Success) => app.theme.success,
-        _ => app.theme.accent,
-    };
-    frame.render_widget(Clear, popup);
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(accent))
-        .style(app.theme.surface_style());
-    let lines: Vec<Line<'static>> = toasts
-        .iter()
-        .map(|toast| {
-            let color = match toast.kind {
-                ToastKind::Info => app.theme.accent,
-                ToastKind::Success => app.theme.success,
-                ToastKind::Error => app.theme.error,
-            };
-            Line::from(vec![
-                Span::styled("● ", Style::default().fg(color)),
-                Span::styled(
-                    truncate_width(&toast.message, width.saturating_sub(6) as usize),
-                    Style::default().fg(app.theme.text),
-                ),
-            ])
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(lines).block(block), popup);
-}
-
-fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
-    let width = width.min(area.width.saturating_sub(2)).max(1);
-    let height = height.min(area.height.saturating_sub(2)).max(1);
-    Rect {
-        x: area.x + area.width.saturating_sub(width) / 2,
-        y: area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
-    }
-}
-
-struct OverlayView {
-    title: String,
-    border: Color,
-    lines: Vec<Line<'static>>,
-    bottom_hints: Vec<Span<'static>>,
-    fixed_width: Option<u16>,
-    fixed_height: Option<u16>,
-    cursor: Option<(u16, u16)>, // position relative au contenu interne (col, row)
-}
-
-fn overlay_block(app: &App, view: &OverlayView) -> Block<'static> {
-    let mut block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(view.border))
-        .style(app.theme.surface_style())
-        .title_top(Line::from(Span::styled(
-            format!(" {} ", view.title),
-            Style::default()
-                .fg(view.border)
-                .add_modifier(Modifier::BOLD),
-        )))
-        .padding(Padding::horizontal(1));
-    if !view.bottom_hints.is_empty() {
-        block = block.title_bottom(Line::from(view.bottom_hints.clone()));
-    }
-    block
-}
-
-fn draw_overlay(frame: &mut Frame, app: &mut App) {
-    let area = frame.area();
-    let view = build_overlay_view(app);
-    let block = overlay_block(app, &view);
-
-    let inner_width_hint = view
-        .lines
-        .iter()
-        .map(|line| line.width())
-        .max()
-        .unwrap_or(0)
-        .max(24) as u16;
-    let width = view
-        .fixed_width
-        .unwrap_or_else(|| inner_width_hint.saturating_add(6).clamp(44, 92))
-        .min(area.width.saturating_sub(2).max(1));
-    let content_lines = view.lines.len() as u16;
-    let desired_height = content_lines
-        .saturating_add(2)
-        .clamp(4, area.height.saturating_sub(4).max(4));
-    let height = view
-        .fixed_height
-        .unwrap_or(desired_height)
-        .min(area.height.saturating_sub(2).max(1));
-
-    let popup = centered_rect(area, width, height);
-    frame.render_widget(Clear, popup);
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
-    let scroll = if app.overlay == Overlay::Help {
-        app.overlay_scroll
-    } else {
-        0
-    };
-    let visible: Vec<Line<'static>> = view
-        .lines
-        .iter()
-        .skip(scroll as usize)
-        .take(inner.height as usize)
-        .cloned()
-        .collect();
-    frame.render_widget(Paragraph::new(visible), inner);
-
-    if let Some((col, row)) = view.cursor {
-        let row = row.saturating_sub(scroll);
-        if row < inner.height {
-            let cx = inner
-                .x
-                .saturating_add(col.min(inner.width.saturating_sub(1)));
-            let cy = inner.y.saturating_add(row);
-            frame.set_cursor_position((cx, cy));
-        }
-    }
-}
-
-fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
-    let max_width = max_width.max(1);
-    let mut lines: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let mut current_width = 0usize;
-    for token in text.split_whitespace() {
-        let token_width = UnicodeWidthStr::width(token);
-        let separator = usize::from(!current.is_empty());
-        if current_width + separator + token_width <= max_width {
-            if separator == 1 {
-                current.push(' ');
-                current_width += 1;
-            }
-            current.push_str(token);
-            current_width += token_width;
-            continue;
-        }
-        if !current.is_empty() {
-            lines.push(std::mem::take(&mut current));
-            current_width = 0;
-        }
-        if token_width <= max_width {
-            current.push_str(token);
-            current_width = token_width;
-            continue;
-        }
-        for ch in token.chars() {
-            let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-            if !current.is_empty() && current_width + ch_width > max_width {
-                lines.push(std::mem::take(&mut current));
-                current_width = 0;
-            }
-            current.push(ch);
-            current_width += ch_width;
-        }
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-    lines
-}
-
-fn catalog_error_lines(app: &App, message: &str, max_width: usize) -> Vec<Line<'static>> {
-    let style = Style::default()
-        .fg(app.theme.error)
-        .add_modifier(Modifier::BOLD);
-    let body_width = max_width.saturating_sub(3).max(8);
-    wrap_text(message, body_width)
-        .into_iter()
-        .enumerate()
-        .map(|(index, text)| {
-            let prefix = if index == 0 { " ! " } else { "   " };
-            Line::from(vec![Span::styled(prefix, style), Span::styled(text, style)])
-        })
-        .collect()
-}
-
-fn field_row(
-    app: &App,
-    field_index: usize,
-    current_field: usize,
-    label: &str,
-    value: String,
-    inner_width: usize,
-) -> Line<'static> {
-    let selected = field_index == current_field;
-    let value_style = if selected {
-        Style::default()
-            .fg(app.theme.accent)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(app.theme.text)
-    };
-    styled_selection_line(
-        app,
-        vec![
-            Span::styled(format!("{label:<14} "), app.theme.muted_style()),
-            Span::styled(value, value_style),
-        ],
-        inner_width,
-        selected,
-    )
-}
-
-fn build_overlay_view(app: &mut App) -> OverlayView {
-    let accent = app.theme.accent;
-    let bottom = |hints: &[(&str, &str)]| key_hints_spans(app, hints);
-    let form_width = 46usize;
-
-    match app.overlay {
-        Overlay::Help => {
-            let mut lines = vec![
-                Line::from(Span::styled(
-                    " Deux modes : Édition (saisie dans le composer) et Navigation (Échap).",
-                    app.theme.muted_style(),
-                )),
-                Line::from(vec![
-                    Span::raw(" "),
-                    Span::styled("Maj+Entrée", Style::default().fg(app.theme.accent)),
-                    Span::styled(" ou ", app.theme.muted_style()),
-                    Span::styled("Ctrl+Entrée", Style::default().fg(app.theme.accent)),
-                    Span::styled(
-                        " insère un saut de ligne (Alt+Entrée en secours).",
-                        app.theme.muted_style(),
-                    ),
-                ]),
-                Line::from(vec![
-                    Span::raw(" "),
-                    Span::styled("Ctrl+W", Style::default().fg(app.theme.accent)),
-                    Span::styled(" efface le mot   ", app.theme.muted_style()),
-                    Span::styled("Ctrl+U", Style::default().fg(app.theme.accent)),
-                    Span::styled(" efface la ligne   ", app.theme.muted_style()),
-                    Span::styled("↑/↓", Style::default().fg(app.theme.accent)),
-                    Span::styled(" lignes & historique", app.theme.muted_style()),
-                ]),
-                Line::from(vec![
-                    Span::raw(" "),
-                    Span::styled("Souris", Style::default().fg(app.theme.accent)),
-                    Span::styled(
-                        " : clic sur un thread ou une zone pour changer de focus, molette pour défiler.",
-                        app.theme.muted_style(),
-                    ),
-                ]),
-                Line::from(""),
-                Line::from(Span::styled(
-                    " Raccourcis (personnalisables dans keybindings.toml) :",
-                    Style::default()
-                        .fg(app.theme.text)
-                        .add_modifier(Modifier::BOLD),
-                )),
-            ];
-            for action in ALL_ACTIONS {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!(" {:<20} ", display_chord(&app.keymap.describe(*action))),
-                        Style::default().fg(app.theme.accent),
-                    ),
-                    Span::raw(action_label(*action)),
-                ]));
-            }
-            OverlayView {
-                title: "Aide & raccourcis".to_owned(),
-                border: accent,
-                lines,
-                bottom_hints: bottom(&[("↑↓/PgHaut/PgBas", "défiler"), ("Échap", "fermer")]),
-                fixed_width: Some(88),
-                fixed_height: Some(34),
-                cursor: None,
-            }
-        }
-        Overlay::Permission => match &app.pending_permission {
-            Some(permission) => {
-                let risk = permission.risk.as_deref().unwrap_or("n/a");
-                let risk_color =
-                    if risk.contains("high") || risk.contains("élevé") || risk.contains("critical")
-                    {
-                        app.theme.error
-                    } else {
-                        app.theme.warning
-                    };
-                OverlayView {
-                    title: "Permission requise".to_owned(),
-                    border: app.theme.warning,
-                    lines: vec![
-                        Line::from(vec![
-                            Span::styled(" Outil  ", app.theme.muted_style()),
-                            Span::styled(
-                                permission.tool.clone(),
-                                Style::default()
-                                    .fg(app.theme.text)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled("   risque ", app.theme.muted_style()),
-                            Span::styled(risk.to_owned(), Style::default().fg(risk_color)),
-                        ]),
-                        Line::from(vec![
-                            Span::styled(" Thread ", app.theme.muted_style()),
-                            Span::raw(permission.thread_id.to_string()),
-                        ]),
-                        Line::from(""),
-                        Line::from(Span::styled(
-                            truncate_width(&permission.detail, 70),
-                            Style::default().fg(app.theme.text),
-                        )),
-                    ],
-                    bottom_hints: bottom(&[
-                        ("o/Entrée", "autoriser une fois"),
-                        ("s", "toujours (session)"),
-                        ("r/Échap", "refuser"),
-                    ]),
-                    fixed_width: Some(78),
-                    fixed_height: None,
-                    cursor: None,
-                }
-            }
-            None => OverlayView {
-                title: "Permission".to_owned(),
-                border: app.theme.warning,
-                lines: vec![Line::from("Aucune permission en attente")],
-                bottom_hints: bottom(&[("Échap", "fermer")]),
-                fixed_width: Some(48),
-                fixed_height: None,
-                cursor: None,
-            },
-        },
-        Overlay::Commit => {
-            let commit_input = app.commit_message.clone();
-            let cursor_col = UnicodeWidthStr::width(commit_input.as_str());
-            OverlayView {
-                title: "Commit".to_owned(),
-                border: accent,
-                lines: vec![
-                    Line::from(Span::styled(
-                        format!(
-                            "Message de commit sur « {} » :",
-                            app.detail
-                                .as_ref()
-                                .map(|d| d.summary.title.as_str())
-                                .unwrap_or("thread")
-                        ),
-                        app.theme.muted_style(),
-                    )),
-                    Line::from(""),
-                    Line::from(Span::styled(
-                        commit_input,
-                        Style::default()
-                            .fg(app.theme.text)
-                            .add_modifier(Modifier::BOLD),
-                    )),
-                ],
-                bottom_hints: bottom(&[("Entrée", "valider"), ("Échap", "annuler")]),
-                fixed_width: Some(74),
-                fixed_height: None,
-                cursor: Some((cursor_col as u16, 2)),
-            }
-        }
-        Overlay::AddProject => {
-            let input = app.new_project_path.clone();
-            let cursor_col = UnicodeWidthStr::width(input.as_str());
-            OverlayView {
-                title: "Ajouter un projet".to_owned(),
-                border: accent,
-                lines: vec![
-                    Line::from(Span::styled(
-                        "Chemin d'un répertoire local ou d'un dépôt Git :",
-                        app.theme.muted_style(),
-                    )),
-                    Line::from(""),
-                    Line::from(Span::styled(
-                        input,
-                        Style::default()
-                            .fg(app.theme.text)
-                            .add_modifier(Modifier::BOLD),
-                    )),
-                ],
-                bottom_hints: bottom(&[
-                    ("Entrée", "valider"),
-                    ("Ctrl+U", "effacer"),
-                    ("Échap", "annuler"),
-                ]),
-                fixed_width: Some(76),
-                fixed_height: None,
-                cursor: Some((cursor_col as u16, 2)),
-            }
-        }
-        Overlay::NewThread => {
-            let state = &app.new_thread;
-            let project = app.projects.get(state.project);
-            let project_label = project
-                .map(|p| format!("{} [{}]", p.name, App::project_kind(p)))
-                .unwrap_or_else(|| "Aucun projet (Ctrl+P pour ajouter)".to_owned());
-            let project_is_git = project.is_some_and(|p| p.is_git);
-            let provider = app
-                .providers
-                .get(state.provider)
-                .map(|p| p.id.clone())
-                .unwrap_or_else(|| "-".to_owned());
-            let models = app.models_for_provider();
-            let loading_suffix = if app.catalog_loading {
-                " (chargement…)"
-            } else {
-                ""
-            };
-            let model = models
-                .get(state.model)
-                .map(|m| {
-                    if m.name.trim().is_empty() {
-                        m.id.clone()
-                    } else {
-                        m.name.clone()
-                    }
-                })
-                .unwrap_or_else(|| "défaut".to_owned());
-            let variants = app.variant_choices();
-            let variant_label = if variants.len() <= 1 {
-                "- (aucun variant)".to_owned()
-            } else {
-                variants
-                    .get(state.variant.min(variants.len() - 1))
-                    .map(|(_, label)| label.clone())
-                    .unwrap_or_else(|| "défaut".to_owned())
-            };
-            let worktree_label = if !project_is_git {
-                "indisponible (répertoire local)".to_owned()
-            } else if state.worktree {
-                "oui".to_owned()
-            } else {
-                "non".to_owned()
-            };
-            let reuse_label = if !project_is_git {
-                "indisponible".to_owned()
-            } else if state.reuse_worktree {
-                "oui (u)".to_owned()
-            } else {
-                "non (u pour activer)".to_owned()
-            };
-
-            let mut lines = vec![
-                field_row(app, 0, state.field, "Projet", project_label, form_width),
-                field_row(app, 1, state.field, "Provider", provider, form_width),
-                field_row(
-                    app,
-                    2,
-                    state.field,
-                    "Modèle",
-                    format!("{model}{loading_suffix}"),
-                    form_width,
-                ),
-                field_row(app, 3, state.field, "Variant", variant_label, form_width),
-                field_row(
-                    app,
-                    4,
-                    state.field,
-                    "Mode",
-                    runtime_mode_label(state.runtime_mode).to_owned(),
-                    form_width,
-                ),
-                field_row(app, 5, state.field, "Worktree", worktree_label, form_width),
-                Line::from(vec![
-                    Span::raw("   "),
-                    Span::styled("Réutiliser      ", app.theme.muted_style()),
-                    Span::styled(reuse_label, app.theme.muted_style()),
-                ]),
-            ];
-            if let Some(message) = &state.catalog_error {
-                lines.extend(catalog_error_lines(app, message, form_width + 18));
-            }
-            if let Some(project) = project {
-                lines.push(Line::from(Span::styled(
-                    format!(" Chemin projet : {}", truncate_width(&project.path, 60)),
-                    app.theme.muted_style(),
-                )));
-            }
-            if !project_is_git {
-                lines.push(Line::from(Span::styled(
-                    " Worktree et checkpoints réservés aux dépôts Git.",
-                    app.theme.muted_style(),
-                )));
-            }
-            OverlayView {
-                title: "Nouveau thread".to_owned(),
-                border: accent,
-                lines,
-                bottom_hints: bottom(&[
-                    ("Tab/↑↓", "champ"),
-                    ("←→", "valeur"),
-                    ("Ctrl+P", "projet"),
-                    ("Entrée", "créer"),
-                    ("Échap", ""),
-                ]),
-                fixed_width: Some(74),
-                fixed_height: None,
-                cursor: None,
-            }
-        }
-        Overlay::Palette => {
-            let items = palette_items(app);
-            let prompt = if app.palette.mode == PaletteMode::Commands {
-                "❯"
-            } else {
-                "⌕"
-            };
-            let mut lines = Vec::new();
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!(" {prompt} "),
-                    Style::default().fg(accent).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    app.palette.query.clone(),
-                    Style::default()
-                        .fg(app.theme.text)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]));
-            lines.push(Line::from(Span::styled(
-                "─".repeat(70),
-                app.theme.muted_style().fg(app.theme.border),
-            )));
-
-            let max_rows = 12usize;
-            let total = items.len();
-            let selected = app.palette.selected.min(total.saturating_sub(1));
-            let start = if total <= max_rows {
-                0
-            } else {
-                selected.saturating_sub(max_rows / 2).min(total - max_rows)
-            };
-            let end = (start + max_rows).min(total);
-            if items.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    if app.palette.mode == PaletteMode::Search {
-                        "  Tapez une requête puis Entrée pour rechercher dans tous les threads."
-                    } else {
-                        "  Aucun résultat"
-                    },
-                    app.theme.muted_style(),
-                )));
-            } else {
-                if start > 0 {
-                    lines.push(Line::from(Span::styled(
-                        format!("   ↑ {start} résultat(s) plus haut…"),
-                        app.theme.muted_style(),
-                    )));
-                }
-                for (index, item) in items[start..end].iter().enumerate() {
-                    let idx = start + index;
-                    let selected_row = idx == selected;
-                    let detail = match &item.kind {
-                        crate::state::PaletteItemKind::SearchHit(..) => {
-                            format!("message · {}", item.detail)
-                        }
-                        _ => item.detail.clone(),
-                    };
-                    let spans = vec![
-                        Span::styled(
-                            truncate_width(&item.label, 48),
-                            Style::default().fg(app.theme.text),
-                        ),
-                        Span::styled(format!("   {detail}"), app.theme.muted_style()),
-                    ];
-                    lines.push(styled_selection_line(app, spans, 72, selected_row));
-                }
-                if end < total {
-                    lines.push(Line::from(Span::styled(
-                        format!("   ↓ {} résultat(s) plus bas…", total - end),
-                        app.theme.muted_style(),
-                    )));
-                }
-            }
-
-            let query_w = UnicodeWidthStr::width(app.palette.query.as_str()) as u16;
-            let enter_label =
-                if app.palette.mode == PaletteMode::Search && app.search_result.is_none() {
-                    "rechercher"
-                } else {
-                    "ouvrir"
-                };
-            let mode_label = if app.palette.mode == PaletteMode::Commands {
-                "Palette de commandes"
-            } else {
-                "Recherche globale"
-            };
-            OverlayView {
-                title: mode_label.to_owned(),
-                border: accent,
-                lines,
-                bottom_hints: bottom(&[
-                    ("Tab", "commandes/recherche"),
-                    ("↑↓", ""),
-                    ("Entrée", enter_label),
-                    ("Échap", ""),
-                ]),
-                fixed_width: Some(80),
-                fixed_height: None,
-                cursor: Some((query_w + 3, 0)),
-            }
-        }
-        Overlay::Queue => {
-            let mut lines = Vec::new();
-            if app.queue.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    " File vide",
-                    app.theme.muted_style(),
-                )));
-            }
-            for (index, turn) in app.queue.iter().enumerate() {
-                let content = truncate_width(&turn.message.content.replace('\n', " "), 64);
-                lines.push(styled_selection_line(
-                    app,
-                    vec![
-                        Span::styled(format!("{}. ", index + 1), app.theme.muted_style()),
-                        Span::raw(content),
-                    ],
-                    68,
-                    index == app.queue_selected,
-                ));
-            }
-            OverlayView {
-                title: format!("File de messages ({})", app.queue.len()),
-                border: accent,
-                lines,
-                bottom_hints: bottom(&[
-                    ("e/Entrée", "éditer"),
-                    ("x", "supprimer"),
-                    ("p", "promouvoir"),
-                    ("Échap", ""),
-                ]),
-                fixed_width: Some(76),
-                fixed_height: None,
-                cursor: None,
-            }
-        }
-        Overlay::ThreadSettings => {
-            let provider = app
-                .providers
-                .get(app.thread_settings.provider)
-                .map(|p| p.id.clone())
-                .unwrap_or_else(|| "-".to_owned());
-            let models = app.settings_models();
-            let model = models
-                .get(app.thread_settings.model)
-                .map(|m| m.name.clone())
-                .unwrap_or_else(|| "-".to_owned());
-            let variants = app.settings_variant_choices();
-            let variant = variants
-                .get(
-                    app.thread_settings
-                        .variant
-                        .min(variants.len().saturating_sub(1)),
-                )
-                .map(|(_, label)| label.clone())
-                .unwrap_or_else(|| "défaut".to_owned());
-            let loading = if app.thread_settings.loading {
-                " (chargement…)"
-            } else {
-                ""
-            };
-            let f = app.thread_settings.field;
-            let mut lines = vec![
-                field_row(app, 0, f, "Provider", provider, form_width),
-                field_row(app, 1, f, "Modèle", format!("{model}{loading}"), form_width),
-                field_row(app, 2, f, "Variant", variant, form_width),
-                field_row(
-                    app,
-                    3,
-                    f,
-                    "Mode",
-                    runtime_mode_label(app.thread_settings.runtime_mode).to_owned(),
-                    form_width,
-                ),
-            ];
-            if let Some(message) = &app.thread_settings.catalog_error {
-                lines.extend(catalog_error_lines(app, message, form_width + 18));
-            }
-            OverlayView {
-                title: "Modifier le thread".to_owned(),
-                border: accent,
-                lines,
-                bottom_hints: bottom(&[
-                    ("Tab/↑↓", "champ"),
-                    ("←→", "valeur"),
-                    ("Entrée", "appliquer"),
-                    ("Échap", ""),
-                ]),
-                fixed_width: Some(70),
-                fixed_height: None,
-                cursor: None,
-            }
-        }
-        Overlay::MessageActions => {
-            let mut lines = Vec::new();
-            if let Some(detail) = &app.detail {
-                for (index, message) in detail.messages.iter().enumerate() {
-                    let (role, color) = match message.role {
-                        MessageRole::User => ("Vous", app.theme.user),
-                        MessageRole::Assistant => ("Assistant", app.theme.assistant),
-                        MessageRole::System => ("Système", app.theme.muted),
-                    };
-                    let snippet = truncate_width(&message.content.replace('\n', " "), 54);
-                    lines.push(styled_selection_line(
-                        app,
-                        vec![
-                            Span::styled(format!("{role:<11}"), Style::default().fg(color)),
-                            Span::raw(snippet),
-                        ],
-                        72,
-                        index == app.message_actions.selected,
-                    ));
-                }
-            }
-            if lines.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    " Aucun message",
-                    app.theme.muted_style(),
-                )));
-            }
-            OverlayView {
-                title: "Actions sur les messages".to_owned(),
-                border: accent,
-                lines,
-                bottom_hints: bottom(&[
-                    ("↑↓", "message"),
-                    ("f", "fork"),
-                    ("r/R", "rewind"),
-                    ("c", "citer"),
-                    ("Échap", ""),
-                ]),
-                fixed_width: Some(78),
-                fixed_height: None,
-                cursor: None,
-            }
-        }
-        Overlay::Rename => {
-            let input = app.rename.input.clone();
-            let cursor_col = UnicodeWidthStr::width(input.as_str()) as u16;
-            OverlayView {
-                title: "Renommer le thread".to_owned(),
-                border: accent,
-                lines: vec![Line::from(Span::styled(
-                    input,
-                    Style::default()
-                        .fg(app.theme.text)
-                        .add_modifier(Modifier::BOLD),
-                ))],
-                bottom_hints: bottom(&[("Entrée", "valider"), ("Échap", "annuler")]),
-                fixed_width: Some(64),
-                fixed_height: Some(5),
-                cursor: Some((cursor_col, 0)),
-            }
-        }
-        Overlay::Confirm => match &app.confirm {
-            Some(confirm) => OverlayView {
-                title: confirm.title.clone(),
-                border: app.theme.warning,
-                lines: vec![
-                    Line::from(Span::styled(
-                        confirm.message.clone(),
-                        Style::default()
-                            .fg(app.theme.text)
-                            .add_modifier(Modifier::BOLD),
-                    )),
-                    Line::from(""),
-                    Line::from(vec![
-                        Span::styled(" y / Entrée ", app.theme.badge_style(app.theme.accent)),
-                        Span::styled(" Confirmer    ", app.theme.muted_style()),
-                        Span::styled(" n / Échap ", app.theme.badge_style(app.theme.muted)),
-                        Span::styled(" Annuler", app.theme.muted_style()),
-                    ]),
-                ],
-                bottom_hints: Vec::new(),
-                fixed_width: Some(64),
-                fixed_height: Some(7),
-                cursor: None,
-            },
-            None => OverlayView {
-                title: "Confirmation".to_owned(),
-                border: app.theme.warning,
-                lines: vec![Line::from("Aucune action")],
-                bottom_hints: bottom(&[("Échap", "fermer")]),
-                fixed_width: Some(48),
-                fixed_height: None,
-                cursor: None,
-            },
-        },
-        Overlay::ReviewComment => match &app.review_comment {
-            Some(state) => {
-                let comment_w = UnicodeWidthStr::width(state.comment.as_str()) as u16;
-                let prefix_w = UnicodeWidthStr::width(" Commentaire : ") as u16;
-                OverlayView {
-                    title: "Commentaire de revue".to_owned(),
-                    border: accent,
-                    lines: vec![
-                        Line::from(vec![
-                            Span::styled(
-                                format!(" {} ", state.path),
-                                Style::default().fg(accent).add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(
-                                format!("lignes {}-{}", state.start_line, state.end_line),
-                                app.theme.muted_style(),
-                            ),
-                        ]),
-                        Line::from(Span::styled(
-                            truncate_width(&state.snippet, 66),
-                            app.theme.muted_style(),
-                        )),
-                        Line::from(""),
-                        Line::from(vec![
-                            Span::styled(" Commentaire : ", app.theme.muted_style()),
-                            Span::styled(
-                                state.comment.clone(),
-                                Style::default().fg(app.theme.text),
-                            ),
-                        ]),
-                    ],
-                    bottom_hints: bottom(&[
-                        ("Tab/↑↓", "lignes"),
-                        ("Entrée", "ajouter au message"),
-                        ("Échap", ""),
-                    ]),
-                    fixed_width: Some(74),
-                    fixed_height: Some(9),
-                    cursor: if state.field == 2 {
-                        Some((prefix_w + comment_w, 3))
-                    } else {
-                        None
-                    },
-                }
-            }
-            None => OverlayView {
-                title: "Commentaire".to_owned(),
-                border: accent,
-                lines: vec![Line::from("Aucun commentaire")],
-                bottom_hints: bottom(&[("Échap", "fermer")]),
-                fixed_width: Some(48),
-                fixed_height: None,
-                cursor: None,
-            },
-        },
-        Overlay::DiffFind => {
-            let query = app.diff.find.clone().unwrap_or_default();
-            let cursor_col = UnicodeWidthStr::width(query.as_str()) as u16;
-            OverlayView {
-                title: "Filtrer le diff".to_owned(),
-                border: accent,
-                lines: vec![Line::from(Span::styled(
-                    query,
-                    Style::default()
-                        .fg(app.theme.text)
-                        .add_modifier(Modifier::BOLD),
-                ))],
-                bottom_hints: bottom(&[("Entrée", "valider"), ("Échap", "annuler")]),
-                fixed_width: Some(62),
-                fixed_height: Some(5),
-                cursor: Some((cursor_col, 0)),
-            }
-        }
-        Overlay::TranscriptSearch => {
-            let query = app.transcript_search_input.clone();
-            let cursor_col = UnicodeWidthStr::width(query.as_str()) as u16;
-            OverlayView {
-                title: "Rechercher dans le transcript".to_owned(),
-                border: accent,
-                lines: vec![Line::from(Span::styled(
-                    query,
-                    Style::default()
-                        .fg(app.theme.text)
-                        .add_modifier(Modifier::BOLD),
-                ))],
-                bottom_hints: bottom(&[("Entrée", "rechercher"), ("Échap", "annuler")]),
-                fixed_width: Some(64),
-                fixed_height: Some(5),
-                cursor: Some((cursor_col, 0)),
-            }
-        }
-        Overlay::None => OverlayView {
-            title: String::new(),
-            border: accent,
-            lines: Vec::new(),
-            bottom_hints: Vec::new(),
-            fixed_width: Some(10),
-            fixed_height: Some(3),
-            cursor: None,
-        },
     }
 }

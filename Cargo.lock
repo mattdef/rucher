@@ -340,6 +340,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
+]
+
+[[package]]
 name = "clap_derive"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1869,9 +1878,10 @@ dependencies = [
 
 [[package]]
 name = "rucher"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
+ "clap_complete",
  "rucher-client",
  "rucher-protocol",
  "rucher-providers",
@@ -1888,7 +1898,7 @@ dependencies = [
 
 [[package]]
 name = "rucher-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures-util",
  "rucher-protocol",
@@ -1900,7 +1910,7 @@ dependencies = [
 
 [[package]]
 name = "rucher-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rucher-protocol",
  "serde",
@@ -1910,7 +1920,7 @@ dependencies = [
 
 [[package]]
 name = "rucher-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "insta",
  "serde",
@@ -1921,7 +1931,7 @@ dependencies = [
 
 [[package]]
 name = "rucher-providers"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "rucher-protocol",
@@ -1937,7 +1947,7 @@ dependencies = [
 
 [[package]]
 name = "rucher-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -1959,11 +1969,12 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "rucher-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "directories",
  "rucher-core",
@@ -1978,7 +1989,7 @@ dependencies = [
 
 [[package]]
 name = "rucher-tui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crossterm",
  "directories",
@@ -1999,7 +2010,7 @@ dependencies = [
 
 [[package]]
 name = "rucher-vcs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rucher-protocol",
  "tempfile",

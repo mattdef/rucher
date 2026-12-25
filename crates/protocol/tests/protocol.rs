@@ -752,3 +752,79 @@ fn v2_types_and_methods_round_trip() {
         transcript: Vec::new(),
     });
 }
+
+/// Parseur d'enveloppes JSON-RPC : entrées aléatoires/mutées ne doivent jamais
+/// paniquer, et les enveloppes valides restent stables après mutation.
+#[test]
+fn randomized_jsonrpc_envelopes_never_panic() {
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, limit: usize) -> usize {
+            (self.next() % limit as u64) as usize
+        }
+    }
+
+    const ALPHABET: &[u8] = b"{}[]\":,0123456789abcdefABCDEF \\nrtuon-";
+    let valid = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"thread.send","params":{"threadId":"x","content":"ok"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"future.method","params":null}"#,
+        r#"{"jsonrpc":"2.0","id":4,"result":{"ok":true}}"#,
+        r#"{"jsonrpc":"2.0","method":"run.delta","params":{"delta":"é"}}"#,
+    ];
+    let mut rng = Rng(0xC0FFEE_u64 | 1);
+    for _ in 0..2_000 {
+        let len = rng.below(128);
+        let random: String = (0..len)
+            .map(|_| ALPHABET[rng.below(ALPHABET.len())] as char)
+            .collect();
+        let _ = serde_json::from_str::<Request>(&random);
+        let _ = serde_json::from_str::<Response>(&random);
+        let _ = serde_json::from_str::<Notification>(&random);
+
+        let mut bytes = valid[rng.below(valid.len())].as_bytes().to_vec();
+        if !bytes.is_empty() {
+            let pos = rng.below(bytes.len());
+            bytes[pos] = ALPHABET[rng.below(ALPHABET.len())];
+        }
+        if rng.below(2) == 0 {
+            let keep = rng.below(bytes.len().max(1));
+            bytes.truncate(keep);
+        }
+        let mutated = String::from_utf8_lossy(&bytes);
+        if let Ok(request) = serde_json::from_str::<Request>(&mutated) {
+            // Toute requête acceptée doit rester sérialisable et stable en round-trip.
+            let encoded = serde_json::to_string(&request).expect("sérialisation Request");
+            let decoded: Request = serde_json::from_str(&encoded).expect("round-trip Request");
+            assert_eq!(decoded, request);
+        }
+        if let Ok(response) = serde_json::from_str::<Response>(&mutated) {
+            let _ = response.validate();
+        }
+        let _ = serde_json::from_str::<Notification>(&mutated);
+    }
+
+    // Cas limites structurés : jamais de panic, toujours une erreur propre.
+    let malformed = [
+        "",
+        "null",
+        "[]",
+        "{}",
+        r#"{"jsonrpc":"1.0","id":1,"method":"initialize"}"#,
+        r#"{"jsonrpc":"2.0","id":-1,"method":"initialize"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":123}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"deux"}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"result":1,"error":{"code":1,"message":"x"}}"#,
+    ];
+    for raw in malformed {
+        let _ = serde_json::from_str::<Request>(raw);
+        let _ = serde_json::from_str::<Response>(raw);
+        let _ = serde_json::from_str::<Notification>(raw);
+    }
+}

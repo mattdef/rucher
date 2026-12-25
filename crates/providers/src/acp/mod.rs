@@ -5,13 +5,13 @@ pub mod wire;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rucher_protocol::{
-    ModelInfo, PermissionDecision, ProviderCapabilities, ProviderInfo, RuntimeMode,
+    ModelInfo, PermissionDecision, ProviderCapabilities, ProviderInfo, RuntimeMode, SubagentStatus,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -48,9 +48,9 @@ impl AcpProvider {
         Self::with_identity("acp", "ACP agent", "acp", command, args, true, false)
     }
 
-    /// Provider Mistral Vibe (`vibe-acp`), sans reprise `session/load` pour l'instant.
+    /// Provider Mistral Vibe (`vibe-acp`), avec reprise `session/load` (Vibe >= 3).
     pub fn vibe(command: impl Into<String>, args: Vec<String>) -> Self {
-        Self::with_identity("vibe", "Mistral Vibe", "vibe", command, args, false, true)
+        Self::with_identity("vibe", "Mistral Vibe", "vibe", command, args, true, true)
     }
 
     /// Provider OpenCode (`opencode acp`), avec reprise `session/load` et catalogue dynamique.
@@ -94,7 +94,7 @@ impl AcpProvider {
                 ],
                 steering: false,
                 conversation_rollback: false,
-                subagents: false,
+                subagents: true,
             },
         };
         Self {
@@ -135,8 +135,20 @@ impl Provider for AcpProvider {
                         .unwrap_or_else(|| format!("ACP indisponible: {command}")),
                 ));
             }
-            let (supervisor, pipes) =
-                SupervisedChild::spawn(&command, &args, Some(params.cwd.as_path())).await?;
+            let (stderr_tx, mut stderr_rx) = mpsc::unbounded_channel::<String>();
+            let (supervisor, pipes) = SupervisedChild::spawn_with_stderr_sink(
+                &command,
+                &args,
+                Some(params.cwd.as_path()),
+                Some(stderr_tx),
+            )
+            .await?;
+            let stderr_events = events.clone();
+            tokio::spawn(async move {
+                while let Some(line) = stderr_rx.recv().await {
+                    let _ = stderr_events.send(ProviderEvent::Stderr(line));
+                }
+            });
             let conn = spawn_jsonrpc(pipes.stdout, pipes.stdin);
             let session =
                 AcpSession::connect(conn, Some(supervisor), events, &params, &default_model_id)
@@ -210,10 +222,19 @@ struct PendingPermission {
     options: Vec<Value>,
 }
 
+struct TrackedSubagent {
+    name: String,
+    status: SubagentStatus,
+    summary: Option<String>,
+}
+
 struct AcpState {
     session_id: String,
     cancelled: bool,
     turn_active: bool,
+    /// Faux pendant le handshake/chargement pour ignorer les chunks de replay
+    /// `session/load` ; activé quand le premier prompt démarre.
+    accept_updates: bool,
     pending_permissions: HashMap<String, PendingPermission>,
 }
 
@@ -235,7 +256,10 @@ impl AcpSession {
         params: &StartSessionParams,
         default_model_id: &str,
     ) -> Result<Self, ProviderError> {
-        let RpcConnection { client, incoming } = conn;
+        let RpcConnection {
+            client,
+            mut incoming,
+        } = conn;
         let cwd = params.cwd.to_string_lossy().into_owned();
 
         let _init = client
@@ -244,15 +268,38 @@ impl AcpSession {
             .map_err(|err| rpc_error("initialize", err))?;
 
         let session_id = if let Some(resume_id) = params.resume_id.clone() {
-            let loaded = client
+            match client
                 .request(
                     wire::SESSION_LOAD,
                     wire::session_load_params(&resume_id, &cwd),
                 )
                 .await
-                .map_err(|err| rpc_error("session/load", err))?;
-            apply_acp_config(&client, &resume_id, &loaded, params, default_model_id).await?;
-            resume_id
+            {
+                Ok(loaded) => {
+                    apply_acp_config(&client, &resume_id, &loaded, params, default_model_id)
+                        .await?;
+                    resume_id
+                }
+                Err(load_err) => {
+                    // Session provider disparue/non matérialisée (ex. Vibe avant le
+                    // premier message) : repartir d'une session neuve plutôt que
+                    // bloquer le thread.
+                    tracing::debug!(
+                        %load_err,
+                        "ACP session/load échoué, création d'une nouvelle session"
+                    );
+                    let result = client
+                        .request(wire::SESSION_NEW, wire::session_new_params(&cwd))
+                        .await
+                        .map_err(|err| rpc_error("session/new", err))?;
+                    let session_id = wire::extract_session_id(&result).ok_or_else(|| {
+                        ProviderError::Protocol("ACP session/new sans sessionId".to_owned())
+                    })?;
+                    apply_acp_config(&client, &session_id, &result, params, default_model_id)
+                        .await?;
+                    session_id
+                }
+            }
         } else {
             let result = client
                 .request(wire::SESSION_NEW, wire::session_new_params(&cwd))
@@ -265,17 +312,37 @@ impl AcpSession {
             session_id
         };
 
+        // `session/load` rejoue l'historique de la session via des notifications
+        // `session/update` (chunks `agent_message_chunk`/`user_message_chunk`). Ces
+        // notifications sont déjà présentes dans le transcript local : on les draine
+        // avant de démarrer la boucle d'événements pour ne pas les rejouer comme
+        // réponse du nouveau tour. Les requêtes entrantes éventuelles sont conservées.
+        let mut deferred_requests = VecDeque::new();
+        while let Ok(message) = incoming.try_recv() {
+            if matches!(message, Incoming::Request { .. }) {
+                deferred_requests.push_back(message);
+            }
+        }
+
         let state = Arc::new(Mutex::new(AcpState {
             session_id: session_id.clone(),
             cancelled: false,
             turn_active: false,
+            accept_updates: false,
             pending_permissions: HashMap::new(),
         }));
         let task_state = Arc::clone(&state);
         let task_client = client.clone();
         let task_events = events.clone();
         let handle = tokio::spawn(async move {
-            acp_event_loop(incoming, task_client, task_events, task_state).await;
+            acp_event_loop(
+                incoming,
+                deferred_requests,
+                task_client,
+                task_events,
+                task_state,
+            )
+            .await;
         });
 
         Ok(Self {
@@ -300,7 +367,7 @@ impl ProviderSession for AcpSession {
         let state = Arc::clone(&self.state);
         Box::pin(async move {
             let session_id = {
-                let mut guard = state.lock().unwrap();
+                let mut guard = crate::lock_mutex(&state);
                 if guard.cancelled {
                     return Err(ProviderError::SessionClosed);
                 }
@@ -308,6 +375,7 @@ impl ProviderSession for AcpSession {
                     return Err(ProviderError::Protocol("tour ACP déjà actif".to_owned()));
                 }
                 guard.turn_active = true;
+                guard.accept_updates = true;
                 guard.session_id.clone()
             };
             let task_state = Arc::clone(&state);
@@ -320,7 +388,7 @@ impl ProviderSession for AcpSession {
                     )
                     .await;
                 let cancelled = {
-                    let mut guard = task_state.lock().unwrap();
+                    let mut guard = crate::lock_mutex(&task_state);
                     guard.turn_active = false;
                     guard.cancelled
                 };
@@ -351,9 +419,7 @@ impl ProviderSession for AcpSession {
         let state = Arc::clone(&self.state);
         let request_id = request_id.to_owned();
         Box::pin(async move {
-            let pending = state
-                .lock()
-                .unwrap()
+            let pending = crate::lock_mutex(&state)
                 .pending_permissions
                 .remove(&request_id)
                 .ok_or_else(|| ProviderError::UnknownPermission(request_id.clone()))?;
@@ -369,7 +435,7 @@ impl ProviderSession for AcpSession {
         let state = Arc::clone(&self.state);
         Box::pin(async move {
             let session_id = {
-                let mut guard = state.lock().unwrap();
+                let mut guard = crate::lock_mutex(&state);
                 if guard.cancelled {
                     return Ok(());
                 }
@@ -389,7 +455,7 @@ impl ProviderSession for AcpSession {
     fn shutdown(&self) -> ProviderFuture<'_, Result<(), ProviderError>> {
         Box::pin(async move {
             let session_id = {
-                let mut guard = self.state.lock().unwrap();
+                let mut guard = crate::lock_mutex(&self.state);
                 guard.cancelled = true;
                 guard.pending_permissions.clear();
                 guard.session_id.clone()
@@ -430,30 +496,41 @@ async fn apply_acp_config(
                 params.model_id
             ))
         })?;
-        let config_id = wire::config_option_id(option)
-            .ok_or_else(|| {
-                ProviderError::Protocol("ACP: option modèle sans identifiant".to_owned())
-            })?
-            .to_owned();
-        if let Some(values) = option.get("options").and_then(Value::as_array)
-            && !values
+        let current = option.get("currentValue").and_then(Value::as_str);
+        if current != Some(params.model_id.as_str()) {
+            let config_id = wire::config_option_id(option)
+                .ok_or_else(|| {
+                    ProviderError::Protocol("ACP: option modèle sans identifiant".to_owned())
+                })?
+                .to_owned();
+            let values = option
+                .get("options")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let known = values
                 .iter()
-                .any(|entry| entry.get("value").and_then(Value::as_str) == Some(&params.model_id))
-        {
-            return Err(ProviderError::Protocol(format!(
-                "ACP modèle inconnu: {}",
-                params.model_id
-            )));
-        }
-        let response = client
-            .request(
-                wire::SESSION_SET_CONFIG_OPTION,
-                wire::session_set_config_option_params(session_id, &config_id, &params.model_id),
-            )
-            .await
-            .map_err(|err| rpc_error("session/set_config_option(model)", err))?;
-        if response.get("configOptions").is_some() {
-            options = response;
+                .any(|entry| entry.get("value").and_then(Value::as_str) == Some(&params.model_id));
+            if !known {
+                return Err(ProviderError::Protocol(format!(
+                    "ACP modèle inconnu: {}",
+                    params.model_id
+                )));
+            }
+            let response = client
+                .request(
+                    wire::SESSION_SET_CONFIG_OPTION,
+                    wire::session_set_config_option_params(
+                        session_id,
+                        &config_id,
+                        &params.model_id,
+                    ),
+                )
+                .await
+                .map_err(|err| rpc_error("session/set_config_option(model)", err))?;
+            if response.get("configOptions").is_some() {
+                options = response;
+            }
         }
     }
 
@@ -580,19 +657,29 @@ fn id_key(id: &Value) -> String {
 
 async fn acp_event_loop(
     mut incoming: mpsc::UnboundedReceiver<Incoming>,
+    mut deferred_requests: VecDeque<Incoming>,
     client: RpcClient,
     events: mpsc::UnboundedSender<ProviderEvent>,
     state: Arc<Mutex<AcpState>>,
 ) {
-    while let Some(message) = incoming.recv().await {
+    let mut subagents: HashMap<String, TrackedSubagent> = HashMap::new();
+    loop {
+        let message = match deferred_requests.pop_front() {
+            Some(message) => message,
+            None => match incoming.recv().await {
+                Some(message) => message,
+                None => break,
+            },
+        };
         match message {
             Incoming::Notification { method, params } => {
                 if method != wire::SESSION_UPDATE {
                     continue;
                 }
                 let accepted = {
-                    let guard = state.lock().unwrap();
-                    !guard.cancelled
+                    let guard = crate::lock_mutex(&state);
+                    guard.accept_updates
+                        && !guard.cancelled
                         && params
                             .get("sessionId")
                             .and_then(Value::as_str)
@@ -602,13 +689,51 @@ async fn acp_event_loop(
                     continue;
                 }
                 if let Some(update) = params.get("update") {
-                    for event in wire::map_session_update(update) {
-                        let _ = events.send(event);
+                    if update.get("sessionUpdate").and_then(Value::as_str)
+                        == Some("subagent_update")
+                    {
+                        if let Some(fields) = wire::parse_subagent_update(update) {
+                            let entry = subagents.entry(fields.id.clone()).or_insert_with(|| {
+                                TrackedSubagent {
+                                    name: fields.id.clone(),
+                                    status: SubagentStatus::Running,
+                                    summary: None,
+                                }
+                            });
+                            if let Some(title) = fields.title {
+                                entry.name = title;
+                            }
+                            if let Some(description) = fields.description {
+                                entry.summary = Some(description);
+                            }
+                            if let Some(error) = fields.error.as_deref() {
+                                entry.summary = Some(error.to_owned());
+                            } else if let Some(stop_reason) = fields.stop_reason.as_deref()
+                                && entry.summary.is_none()
+                            {
+                                entry.summary = Some(stop_reason.to_owned());
+                            }
+                            entry.status = wire::subagent_status_for(
+                                fields.state.as_deref(),
+                                fields.stop_reason.as_deref(),
+                                entry.status,
+                            );
+                            let _ = events.send(ProviderEvent::SubagentUpdated {
+                                id: fields.id,
+                                name: entry.name.clone(),
+                                status: entry.status,
+                                summary: entry.summary.clone(),
+                            });
+                        }
+                    } else {
+                        for event in wire::map_session_update(update) {
+                            let _ = events.send(event);
+                        }
                     }
                 }
             }
             Incoming::Request { id, method, params } => {
-                let cancelled = state.lock().unwrap().cancelled;
+                let cancelled = crate::lock_mutex(&state).cancelled;
                 if method != wire::REQUEST_PERMISSION {
                     let _ =
                         client.respond_error(id, -32601, format!("unsupported method: {method}"));
@@ -628,7 +753,7 @@ async fn acp_event_loop(
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                state.lock().unwrap().pending_permissions.insert(
+                crate::lock_mutex(&state).pending_permissions.insert(
                     key.clone(),
                     PendingPermission {
                         rpc_id: id,
@@ -645,7 +770,7 @@ async fn acp_event_loop(
     }
 
     let still_active = {
-        let mut guard = state.lock().unwrap();
+        let mut guard = crate::lock_mutex(&state);
         let active = guard.turn_active && !guard.cancelled;
         guard.turn_active = false;
         active
