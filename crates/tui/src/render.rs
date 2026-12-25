@@ -1873,6 +1873,66 @@ fn draw_overlay(frame: &mut Frame, app: &mut App) {
     }
 }
 
+fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
+    let max_width = max_width.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_width = 0usize;
+    for token in text.split_whitespace() {
+        let token_width = UnicodeWidthStr::width(token);
+        let separator = usize::from(!current.is_empty());
+        if current_width + separator + token_width <= max_width {
+            if separator == 1 {
+                current.push(' ');
+                current_width += 1;
+            }
+            current.push_str(token);
+            current_width += token_width;
+            continue;
+        }
+        if !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+            current_width = 0;
+        }
+        if token_width <= max_width {
+            current.push_str(token);
+            current_width = token_width;
+            continue;
+        }
+        for ch in token.chars() {
+            let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if !current.is_empty() && current_width + ch_width > max_width {
+                lines.push(std::mem::take(&mut current));
+                current_width = 0;
+            }
+            current.push(ch);
+            current_width += ch_width;
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn catalog_error_lines(app: &App, message: &str, max_width: usize) -> Vec<Line<'static>> {
+    let style = Style::default()
+        .fg(app.theme.error)
+        .add_modifier(Modifier::BOLD);
+    let body_width = max_width.saturating_sub(3).max(8);
+    wrap_text(message, body_width)
+        .into_iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let prefix = if index == 0 { " ! " } else { "   " };
+            Line::from(vec![Span::styled(prefix, style), Span::styled(text, style)])
+        })
+        .collect()
+}
+
 fn field_row(
     app: &App,
     field_index: usize,
@@ -2160,6 +2220,15 @@ fn build_overlay_view(app: &mut App) -> OverlayView {
                     Span::styled(reuse_label, app.theme.muted_style()),
                 ]),
             ];
+            if let Some(message) = &state.catalog_error {
+                lines.extend(catalog_error_lines(app, message, form_width + 18));
+            }
+            if let Some(project) = project {
+                lines.push(Line::from(Span::styled(
+                    format!(" Chemin projet : {}", truncate_width(&project.path, 60)),
+                    app.theme.muted_style(),
+                )));
+            }
             if !project_is_git {
                 lines.push(Line::from(Span::styled(
                     " Worktree et checkpoints réservés aux dépôts Git.",
@@ -2346,22 +2415,26 @@ fn build_overlay_view(app: &mut App) -> OverlayView {
                 ""
             };
             let f = app.thread_settings.field;
+            let mut lines = vec![
+                field_row(app, 0, f, "Provider", provider, form_width),
+                field_row(app, 1, f, "Modèle", format!("{model}{loading}"), form_width),
+                field_row(app, 2, f, "Variant", variant, form_width),
+                field_row(
+                    app,
+                    3,
+                    f,
+                    "Mode",
+                    runtime_mode_label(app.thread_settings.runtime_mode).to_owned(),
+                    form_width,
+                ),
+            ];
+            if let Some(message) = &app.thread_settings.catalog_error {
+                lines.extend(catalog_error_lines(app, message, form_width + 18));
+            }
             OverlayView {
                 title: "Modifier le thread".to_owned(),
                 border: accent,
-                lines: vec![
-                    field_row(app, 0, f, "Provider", provider, form_width),
-                    field_row(app, 1, f, "Modèle", format!("{model}{loading}"), form_width),
-                    field_row(app, 2, f, "Variant", variant, form_width),
-                    field_row(
-                        app,
-                        3,
-                        f,
-                        "Mode",
-                        runtime_mode_label(app.thread_settings.runtime_mode).to_owned(),
-                        form_width,
-                    ),
-                ],
+                lines,
                 bottom_hints: bottom(&[
                     ("Tab/↑↓", "champ"),
                     ("←→", "valeur"),

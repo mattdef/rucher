@@ -7,6 +7,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use rucher_protocol::{
     Notification, NotificationMethod, TerminalExited, TerminalInfo, TerminalOutput, ThreadId,
 };
+use rucher_providers::ProcessTree;
 
 use crate::Orchestrator;
 
@@ -15,6 +16,8 @@ struct TerminalSession {
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
+    /// Tue le shell et tous ses descendants (Job Object / groupe de process).
+    tree: Mutex<Option<ProcessTree>>,
 }
 
 /// Gestionnaire de terminaux PTY possédés par le serveur.
@@ -74,10 +77,34 @@ impl TerminalManager {
         if cwd.exists() {
             command.cwd(cwd);
         }
-        let child = pair
+        let mut child = pair
             .slave
             .spawn_command(command)
             .map_err(|err| err.to_string())?;
+        // Supervise l'arbre : `child.kill()` seul ne tue que le shell direct et
+        // laisserait ses descendants orphelins (contraire à docs/security.md).
+        #[cfg(windows)]
+        let tree = {
+            let Some(handle) = child.as_raw_handle() else {
+                let _ = child.kill();
+                return Err("handle du shell PTY introuvable".to_owned());
+            };
+            match ProcessTree::from_raw_handle(handle) {
+                Ok(tree) => Some(tree),
+                Err(err) => {
+                    let _ = child.kill();
+                    return Err(format!("supervision du terminal impossible: {err}"));
+                }
+            }
+        };
+        #[cfg(unix)]
+        let tree = match child.process_id() {
+            Some(pid) => Some(ProcessTree::from_group_leader(pid)),
+            None => {
+                let _ = child.kill();
+                return Err("pid du shell PTY introuvable".to_owned());
+            }
+        };
         drop(pair.slave);
         let mut reader = pair
             .master
@@ -98,6 +125,7 @@ impl TerminalManager {
             writer: Mutex::new(writer),
             master: Mutex::new(pair.master),
             child: Mutex::new(child),
+            tree: Mutex::new(tree),
         });
         self.sessions
             .lock()
@@ -182,6 +210,9 @@ impl TerminalManager {
             }
             sessions.remove(terminal_id).unwrap()
         };
+        if let Some(tree) = session.tree.lock().unwrap().as_ref() {
+            tree.terminate();
+        }
         let _ = session.child.lock().unwrap().kill();
         Ok(())
     }

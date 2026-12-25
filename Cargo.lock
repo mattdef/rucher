@@ -1984,7 +1984,6 @@ dependencies = [
  "directories",
  "futures-util",
  "insta",
- "portable-pty",
  "pulldown-cmark",
  "ratatui",
  "rucher-client",

@@ -1,7 +1,8 @@
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use rucher_protocol::{Project, ProjectId};
@@ -282,10 +283,10 @@ impl LocalServer {
 async fn cmd_default() -> Result<(), Box<dyn Error>> {
     let data_dir = resolve_data_dir()?;
     let info_path = server_json_path(&data_dir);
-    if info_path.exists() {
-        let info = read_server_info(&info_path)?;
-        return rucher_tui::run_attach(&format!("127.0.0.1:{}", info.port), &info.admin_token)
-            .await;
+    if info_path.exists()
+        && let Some((addr, token)) = probe_existing_server(&info_path).await
+    {
+        return rucher_tui::run_attach(&addr, &token).await;
     }
     let (cfg_host, cfg_port) = load_server_defaults(&resolve_config_path()?)?;
     let server = start_local_server(
@@ -321,6 +322,18 @@ async fn cmd_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     let port = args.port.or(cfg_port).unwrap_or(7878);
     start_local_server(data_dir, host, port).await?.run().await
 }
+fn parse_http_response(buffer: &[u8]) -> (u16, Value) {
+    let text = String::from_utf8_lossy(buffer);
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+    let json = serde_json::from_str(body).unwrap_or(Value::Null);
+    (status, json)
+}
+
 async fn http_post_json(
     addr: &str,
     path: &str,
@@ -341,15 +354,45 @@ async fn http_post_json(
     stream.write_all(request.as_bytes()).await?;
     let mut buffer = Vec::new();
     stream.read_to_end(&mut buffer).await?;
-    let text = String::from_utf8_lossy(&buffer);
-    let status = text
-        .split_whitespace()
-        .nth(1)
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or(0);
-    let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
-    let json = serde_json::from_str(body).unwrap_or(Value::Null);
-    Ok((status, json))
+    Ok(parse_http_response(&buffer))
+}
+
+async fn http_get_json(addr: &str, path: &str) -> Result<(u16, Value), Box<dyn Error>> {
+    let mut stream = TcpStream::connect(addr).await?;
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await?;
+    let mut buffer = Vec::new();
+    stream.read_to_end(&mut buffer).await?;
+    Ok(parse_http_response(&buffer))
+}
+
+async fn server_is_alive(addr: &str) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(1), http_get_json(addr, "/health")).await,
+        Ok(Ok((200, body)))
+            if body.get("name").and_then(Value::as_str) == Some("rucher")
+    )
+}
+
+/// Retourne `(adresse, jeton)` si le serveur décrit par `server.json` répond.
+///
+/// Sinon, supprime le fichier devenu obsolète pour permettre un démarrage local.
+async fn probe_existing_server(info_path: &Path) -> Option<(String, String)> {
+    let info = match read_server_info(info_path) {
+        Ok(info) => info,
+        Err(err) => {
+            eprintln!("server.json invalide ({err}) : suppression.");
+            let _ = std::fs::remove_file(info_path);
+            return None;
+        }
+    };
+    let addr = format!("127.0.0.1:{}", info.port);
+    if server_is_alive(&addr).await {
+        return Some((addr, info.admin_token));
+    }
+    eprintln!("Serveur Rucher introuvable sur {addr} : suppression de server.json obsolète.");
+    let _ = std::fs::remove_file(info_path);
+    None
 }
 
 async fn cmd_pair(args: PairArgs) -> Result<(), Box<dyn Error>> {
@@ -586,4 +629,80 @@ fn cmd_doctor() -> Result<(), Box<dyn Error>> {
         }
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_path() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "rucher-test-{}-{}.json",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::SeqCst)
+        ))
+    }
+
+    #[test]
+    fn parses_http_json_response() {
+        let (status, body) = parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        assert_eq!(status, 200);
+        assert_eq!(body, json!({}));
+    }
+
+    #[tokio::test]
+    async fn probe_existing_server_removes_stale_info() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let path = temp_path();
+        write_server_info(
+            &path,
+            &ServerInfo {
+                port,
+                pid: 999_999,
+                admin_token: "t".to_owned(),
+            },
+        )
+        .unwrap();
+        assert!(probe_existing_server(&path).await.is_none());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn probe_existing_server_accepts_live_health() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = stream.read(&mut buffer).await;
+            let body = r#"{"status":"ok","name":"rucher","version":"0.1.0"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+        let path = temp_path();
+        write_server_info(
+            &path,
+            &ServerInfo {
+                port: addr.port(),
+                pid: std::process::id(),
+                admin_token: "tok".to_owned(),
+            },
+        )
+        .unwrap();
+        let found = probe_existing_server(&path).await;
+        server.await.unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            found,
+            Some((format!("127.0.0.1:{}", addr.port()), "tok".to_owned()))
+        );
+    }
 }

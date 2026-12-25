@@ -956,3 +956,26 @@ fn missing_binary_marks_provider_unavailable() {
     assert!(!info.available);
     assert!(info.detail.unwrap().contains("introuvable"));
 }
+
+#[tokio::test(start_paused = true)]
+async fn handshake_times_out_when_agent_never_answers() {
+    // L'agent garde ses extrémités ouvertes mais ne répond jamais à `initialize`.
+    let (client_stream, _agent_lines, _agent_out) = split_duplex();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let result = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &params(None),
+        "acp-default",
+    )
+    .await;
+    match result {
+        Ok(_) => panic!("un agent muet ne doit pas aboutir"),
+        Err(err) => {
+            let message = err.to_string();
+            assert!(message.contains("initialize"), "message: {message}");
+            assert!(message.contains("timeout"), "message: {message}");
+        }
+    }
+}

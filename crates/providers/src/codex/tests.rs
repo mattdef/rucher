@@ -629,3 +629,18 @@ fn codex_provider_defaults_to_app_server_and_reports_unavailable() {
     assert!(!info.available);
     assert!(info.capabilities.resume);
 }
+
+#[tokio::test(start_paused = true)]
+async fn handshake_times_out_when_agent_never_answers() {
+    let (client_stream, _agent_lines, _agent_out) = split_duplex();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let result = CodexSession::connect(connection(client_stream), None, tx, &params(None)).await;
+    match result {
+        Ok(_) => panic!("un agent muet ne doit pas aboutir"),
+        Err(err) => {
+            let message = err.to_string();
+            assert!(message.contains("initialize"), "message: {message}");
+            assert!(message.contains("timeout"), "message: {message}");
+        }
+    }
+}

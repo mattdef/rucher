@@ -26,6 +26,6 @@ pub use fake::{FakeProvider, FakeScenario, FakeStep, FakeTurn, fake_provider_inf
 pub use jsonrpc_stdio::{Incoming, JsonRpcError, RpcClient, RpcConnection, spawn_jsonrpc};
 pub use registry::{ProviderConfig, ProviderRegistry, ProvidersConfig, fake_enabled_from_env};
 pub use supervise::{
-    ChildPipes, MAX_STDERR_LINE_CHARS, MAX_STDERR_LINES, StderrBuffer, SupervisedChild,
+    ChildPipes, MAX_STDERR_LINE_CHARS, MAX_STDERR_LINES, ProcessTree, StderrBuffer, SupervisedChild,
 };
 pub use traits::{Provider, ProviderEvent, ProviderFuture, ProviderSession, StartSessionParams};

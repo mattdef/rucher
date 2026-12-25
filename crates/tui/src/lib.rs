@@ -551,6 +551,56 @@ mod tests {
     }
 
     #[test]
+    fn thread_settings_surfaces_catalog_error() {
+        let mut app = sample_app();
+        app.overlay = Overlay::ThreadSettings;
+        app.thread_settings = crate::state::ThreadSettingsState {
+            field: 1,
+            provider: 0,
+            model: 0,
+            variant: 0,
+            runtime_mode: RuntimeMode::Auto,
+            models: app.providers[0].capabilities.models.clone(),
+            loading: false,
+            request_id: 0,
+            catalog_error: Some(
+                "Catalogue modèles indisponible : répertoire du projet introuvable".to_owned(),
+            ),
+        };
+        let snapshot = render_snapshot(&mut app);
+        assert!(snapshot.contains("Catalogue"), "snapshot:\n{snapshot}");
+        assert!(snapshot.contains("répertoire"), "snapshot:\n{snapshot}");
+        assert!(snapshot.contains("introuvable"), "snapshot:\n{snapshot}");
+
+        app.overlay = Overlay::NewThread;
+        app.new_thread.catalog_error = Some("Catalogue modèles indisponible : test".to_owned());
+        let snapshot = render_snapshot(&mut app);
+        assert!(snapshot.contains("Catalogue"), "snapshot:\n{snapshot}");
+        assert!(snapshot.contains("test"), "snapshot:\n{snapshot}");
+    }
+
+    #[test]
+    fn new_thread_overlay_shows_selected_project() {
+        let mut app = sample_app();
+        app.projects.push(Project {
+            id: ProjectId::new(),
+            name: "my-app".to_owned(),
+            path: "D:\\Projects\\test\\my-app".to_owned(),
+            created_at: 1,
+            is_git: false,
+        });
+        app.overlay = Overlay::NewThread;
+        app.new_thread = crate::state::NewThreadState {
+            project: 1,
+            field: 0,
+            ..Default::default()
+        };
+        let snapshot = render_snapshot(&mut app);
+        assert!(snapshot.contains("my-app"), "snapshot:\n{snapshot}");
+        assert!(snapshot.contains("Projet"), "snapshot:\n{snapshot}");
+    }
+
+    #[test]
     fn snapshots_new_screens() {
         let mut app = rich_app();
         insta::assert_snapshot!("tui_main_screen", render_snapshot(&mut app));
@@ -598,6 +648,7 @@ mod tests {
             models: app.providers[0].capabilities.models.clone(),
             loading: false,
             request_id: 0,
+            catalog_error: None,
         };
         insta::assert_snapshot!("tui_overlay_thread_settings", render_snapshot(&mut app));
 

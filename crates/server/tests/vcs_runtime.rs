@@ -198,10 +198,11 @@ async fn fake_run_captures_checkpoint_on_hidden_git_ref() {
         .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
+        // `git restore` remplace le fichier : une lecture concurrente peut
+        // brièvement renvoyer NotFound pendant la restauration.
         if std::fs::read_to_string(wt.join("README.md"))
-            .unwrap()
-            .trim()
-            == "modified before checkpoint"
+            .map(|content| content.trim() == "modified before checkpoint")
+            .unwrap_or(false)
         {
             break;
         }

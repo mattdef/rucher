@@ -33,7 +33,8 @@ use rucher_vcs::VcsError;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast, mpsc};
+use tokio::task::JoinSet;
 
 use crate::auth::{AuthError, AuthState, PAIRING_TTL_MS, Scopes};
 use crate::fs_ops;
@@ -190,10 +191,16 @@ async fn ws_handler(
         .on_upgrade(move |socket| connection_loop(socket, state, scopes))
 }
 
+/// Nombre maximal de requêtes traitées simultanément par connexion WebSocket.
+const MAX_IN_FLIGHT_REQUESTS: usize = 64;
+
 async fn connection_loop(socket: WebSocket, state: Arc<AppState>, scopes: Scopes) {
     let (mut sink, mut stream) = socket.split();
     let mut notifications = state.orchestrator.subscribe();
     let mut initialized = false;
+    let (responses_tx, mut responses_rx) = mpsc::channel::<Response>(MAX_IN_FLIGHT_REQUESTS);
+    let in_flight = Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS));
+    let mut tasks: JoinSet<()> = JoinSet::new();
 
     loop {
         tokio::select! {
@@ -212,10 +219,28 @@ async fn connection_loop(socket: WebSocket, state: Arc<AppState>, scopes: Scopes
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
+            response = responses_rx.recv() => {
+                let Some(response) = response else { break };
+                let Ok(payload) = serde_json::to_string(&response) else { continue };
+                if sink.send(Message::Text(payload.into())).await.is_err() {
+                    break;
+                }
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
             incoming = stream.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        if let Some(response) = process_incoming(&state, &mut initialized, scopes, text.as_str()).await {
+                        let immediate = handle_request_text(
+                            &state,
+                            scopes,
+                            &mut initialized,
+                            &in_flight,
+                            &responses_tx,
+                            &mut tasks,
+                            text.as_str(),
+                        )
+                        .await;
+                        if let Some(response) = immediate {
                             let Ok(payload) = serde_json::to_string(&response) else { continue };
                             if sink.send(Message::Text(payload.into())).await.is_err() {
                                 break;
@@ -234,12 +259,23 @@ async fn connection_loop(socket: WebSocket, state: Arc<AppState>, scopes: Scopes
             }
         }
     }
+    tasks.abort_all();
 }
 
-async fn process_incoming(
+/// Traite un message texte entrant.
+///
+/// Retourne `Some(response)` pour les réponses immédiates (parse error,
+/// `initialize`, erreur de protocole, limite de concurrence). Les autres
+/// requêtes sont exécutées dans une tâche dédiée et leur réponse revient par
+/// `responses`, sans bloquer les notifications ni les autres requêtes.
+#[allow(clippy::too_many_arguments)]
+async fn handle_request_text(
     state: &Arc<AppState>,
-    initialized: &mut bool,
     scopes: Scopes,
+    initialized: &mut bool,
+    in_flight: &Arc<Semaphore>,
+    responses: &mpsc::Sender<Response>,
+    tasks: &mut JoinSet<()>,
     text: &str,
 ) -> Option<Response> {
     let request: Request = match serde_json::from_str(text) {
@@ -251,12 +287,59 @@ async fn process_incoming(
             ));
         }
     };
-    let id = request.id;
-    let result = dispatch(state, initialized, scopes, &request).await;
-    Some(match result {
-        Ok(value) => Response::ok_value(id, value),
-        Err(error) => Response::err(id, error),
-    })
+    if matches!(request.method, Method::Unknown(_)) {
+        let error = protocol_error(
+            ErrorCode::MethodNotFound,
+            format!("méthode inconnue: {}", request.method),
+        );
+        return Some(Response::err(request.id, error));
+    }
+    if !*initialized {
+        if request.method != Method::Initialize {
+            return Some(Response::err(
+                request.id,
+                protocol_error(
+                    ErrorCode::InvalidRequest,
+                    "initialize requis avant toute autre méthode",
+                ),
+            ));
+        }
+        return Some(match dispatch(state, scopes, &request).await {
+            Ok(value) => {
+                *initialized = true;
+                Response::ok_value(request.id, value)
+            }
+            Err(error) => Response::err(request.id, error),
+        });
+    }
+    let Ok(permit) = Arc::clone(in_flight).try_acquire_owned() else {
+        return Some(Response::err(
+            request.id,
+            protocol_error(
+                ErrorCode::InternalError,
+                "trop de requêtes concurrentes sur cette connexion",
+            ),
+        ));
+    };
+    let state = Arc::clone(state);
+    let responses = responses.clone();
+    tasks.spawn(async move {
+        let _permit = permit;
+        let response = match dispatch(&state, scopes, &request).await {
+            Ok(value) => Response::ok_value(request.id, value),
+            Err(error) => Response::err(request.id, error),
+        };
+        let _ = responses.send(response).await;
+    });
+    None
+}
+
+/// Transforme l'échec d'une tâche `spawn_blocking` (panic/annulation) en erreur RPC.
+fn blocking_join_error(label: &'static str, err: tokio::task::JoinError) -> RpcError {
+    protocol_error(
+        ErrorCode::InternalError,
+        format!("{label}: tâche bloquante interrompue: {err}"),
+    )
 }
 
 fn protocol_error(code: ErrorCode, message: impl Into<String>) -> RpcError {
@@ -423,6 +506,18 @@ async fn project_for_thread(state: &AppState, detail: &ThreadDetail) -> Result<P
         .ok_or_else(|| protocol_error(ErrorCode::NotFound, "projet du thread introuvable"))
 }
 
+/// Refuse les opérations dont le répertoire de projet n'existe plus.
+fn ensure_project_directory(project: &Project) -> Result<(), RpcError> {
+    if Path::new(&project.path).is_dir() {
+        Ok(())
+    } else {
+        Err(protocol_error(
+            ErrorCode::InvalidParams,
+            format!("répertoire du projet introuvable: {}", project.path),
+        ))
+    }
+}
+
 async fn queue_result(
     state: &AppState,
     thread_id: ThreadId,
@@ -458,7 +553,6 @@ async fn settings_result(state: &AppState) -> Result<SettingsResult, RpcError> {
 
 async fn dispatch(
     state: &Arc<AppState>,
-    initialized: &mut bool,
     scopes: Scopes,
     request: &Request,
 ) -> Result<Value, RpcError> {
@@ -470,18 +564,11 @@ async fn dispatch(
         ));
     }
     let _ = &state.terminals;
-    if !*initialized && *method != Method::Initialize {
-        return Err(protocol_error(
-            ErrorCode::InvalidRequest,
-            "initialize requis avant toute autre méthode",
-        ));
-    }
 
     match method {
         Method::Initialize => {
             let params: InitializeParams = parse_params(request)?;
             params.validate()?;
-            *initialized = true;
             to_value(&InitializeResult {
                 protocol_version: PROTOCOL_VERSION,
                 server_name: "rucher".to_owned(),
@@ -508,6 +595,7 @@ async fn dispatch(
                         format!("projet {} introuvable", params.project_id),
                     )
                 })?;
+            ensure_project_directory(&project)?;
             let provider = state.registry.get(&params.provider_id).ok_or_else(|| {
                 protocol_error(
                     ErrorCode::NotFound,
@@ -598,6 +686,7 @@ async fn dispatch(
                         format!("projet {} introuvable", params.project_id),
                     )
                 })?;
+            ensure_project_directory(&project)?;
             let provider = state.registry.get(&params.provider_id).ok_or_else(|| {
                 protocol_error(
                     ErrorCode::NotFound,
@@ -778,6 +867,9 @@ async fn dispatch(
         Method::ThreadSend => {
             check_scopes(scopes, Scopes::OPERATE)?;
             let params: ThreadSendParams = parse_params(request)?;
+            let detail = thread_detail(state, params.thread_id).await?;
+            let project = project_for_thread(state, &detail).await?;
+            ensure_project_directory(&project)?;
             let outcome = state
                 .orchestrator
                 .send_message_with(
@@ -855,6 +947,7 @@ async fn dispatch(
             let params: ThreadUpdateParams = parse_params(request)?;
             let detail = thread_detail(state, params.thread_id).await?;
             let project = project_for_thread(state, &detail).await?;
+            ensure_project_directory(&project)?;
             if let Some(provider_id) = params.provider_id.as_deref() {
                 let provider = state.registry.get(provider_id).ok_or_else(|| {
                     protocol_error(
@@ -1024,6 +1117,7 @@ async fn dispatch(
             let params: ThreadForkParams = parse_params(request)?;
             let source = thread_detail(state, params.thread_id).await?;
             let project = project_for_thread(state, &source).await?;
+            ensure_project_directory(&project)?;
             let cut_index = match params.from_message_id {
                 Some(message_id) => source
                     .messages
@@ -1211,34 +1305,44 @@ async fn dispatch(
             check_scopes(scopes, Scopes::READ)?;
             let params: FsListParams = parse_params(request)?;
             let root = thread_workspace(state, params.thread_id).await?;
-            let entries = fs_ops::list_entries(&root, params.path.as_deref(), 500)
-                .map_err(|err| protocol_error(ErrorCode::InvalidParams, err))?;
+            let entries = tokio::task::spawn_blocking(move || {
+                fs_ops::list_entries(&root, params.path.as_deref(), 500)
+            })
+            .await
+            .map_err(|err| blocking_join_error("fs.list", err))?
+            .map_err(|err| protocol_error(ErrorCode::InvalidParams, err))?;
             to_value(&FsListResult { entries })
         }
         Method::FsRead => {
             check_scopes(scopes, Scopes::READ)?;
             let params: FsReadParams = parse_params(request)?;
             let root = thread_workspace(state, params.thread_id).await?;
-            let file = fs_ops::read_file(&root, &params.path, 256 * 1024)
-                .map_err(|err| protocol_error(ErrorCode::InvalidParams, err))?;
+            let file = tokio::task::spawn_blocking(move || {
+                fs_ops::read_file(&root, &params.path, 256 * 1024)
+            })
+            .await
+            .map_err(|err| blocking_join_error("fs.read", err))?
+            .map_err(|err| protocol_error(ErrorCode::InvalidParams, err))?;
             to_value(&file)
         }
         Method::FsWrite => {
             check_scopes(scopes, Scopes::OPERATE)?;
             let params: FsWriteParams = parse_params(request)?;
             let root = thread_workspace(state, params.thread_id).await?;
-            let hash = fs_ops::write_file(
-                &root,
-                &params.path,
-                &params.content,
-                params.expected_hash.as_deref(),
-                1024 * 1024,
-            )
-            .map_err(|err| protocol_error(ErrorCode::InvalidParams, err))?;
-            to_value(&FsWriteResult {
-                path: params.path,
-                hash,
+            let path = params.path.clone();
+            let hash = tokio::task::spawn_blocking(move || {
+                fs_ops::write_file(
+                    &root,
+                    &params.path,
+                    &params.content,
+                    params.expected_hash.as_deref(),
+                    1024 * 1024,
+                )
             })
+            .await
+            .map_err(|err| blocking_join_error("fs.write", err))?
+            .map_err(|err| protocol_error(ErrorCode::InvalidParams, err))?;
+            to_value(&FsWriteResult { path, hash })
         }
         Method::TerminalList => {
             check_scopes(scopes, Scopes::READ)?;
@@ -1251,49 +1355,62 @@ async fn dispatch(
             check_scopes(scopes, Scopes::OPERATE)?;
             let params: TerminalCreateParams = parse_params(request)?;
             let root = thread_workspace(state, params.thread_id).await?;
-            let info = state
-                .terminals
-                .create(
+            let terminals = state.terminals.clone();
+            let orchestrator = state.orchestrator.clone();
+            let info = tokio::task::spawn_blocking(move || {
+                terminals.create(
                     params.thread_id,
                     &root,
                     params.shell,
                     params.cols,
                     params.rows,
-                    state.orchestrator.clone(),
+                    orchestrator,
                 )
-                .map_err(|err| protocol_error(ErrorCode::InternalError, err))?;
+            })
+            .await
+            .map_err(|err| blocking_join_error("terminal.create", err))?
+            .map_err(|err| protocol_error(ErrorCode::InternalError, err))?;
             to_value(&info)
         }
         Method::TerminalInput => {
             check_scopes(scopes, Scopes::OPERATE)?;
             let params: TerminalInputParams = parse_params(request)?;
-            state
-                .terminals
-                .input(params.thread_id, &params.terminal_id, &params.data)
-                .map_err(|err| protocol_error(ErrorCode::NotFound, err))?;
+            let terminals = state.terminals.clone();
+            tokio::task::spawn_blocking(move || {
+                terminals.input(params.thread_id, &params.terminal_id, &params.data)
+            })
+            .await
+            .map_err(|err| blocking_join_error("terminal.input", err))?
+            .map_err(|err| protocol_error(ErrorCode::NotFound, err))?;
             to_value(&TerminalOkResult { ok: true })
         }
         Method::TerminalResize => {
             check_scopes(scopes, Scopes::OPERATE)?;
             let params: TerminalResizeParams = parse_params(request)?;
-            state
-                .terminals
-                .resize(
+            let terminals = state.terminals.clone();
+            tokio::task::spawn_blocking(move || {
+                terminals.resize(
                     params.thread_id,
                     &params.terminal_id,
                     params.cols,
                     params.rows,
                 )
-                .map_err(|err| protocol_error(ErrorCode::NotFound, err))?;
+            })
+            .await
+            .map_err(|err| blocking_join_error("terminal.resize", err))?
+            .map_err(|err| protocol_error(ErrorCode::NotFound, err))?;
             to_value(&TerminalOkResult { ok: true })
         }
         Method::TerminalClose => {
             check_scopes(scopes, Scopes::OPERATE)?;
             let params: TerminalCloseParams = parse_params(request)?;
-            state
-                .terminals
-                .close(params.thread_id, &params.terminal_id)
-                .map_err(|err| protocol_error(ErrorCode::NotFound, err))?;
+            let terminals = state.terminals.clone();
+            tokio::task::spawn_blocking(move || {
+                terminals.close(params.thread_id, &params.terminal_id)
+            })
+            .await
+            .map_err(|err| blocking_join_error("terminal.close", err))?
+            .map_err(|err| protocol_error(ErrorCode::NotFound, err))?;
             to_value(&TerminalOkResult { ok: true })
         }
         Method::SettingsGet => {

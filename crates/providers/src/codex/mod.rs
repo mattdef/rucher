@@ -380,8 +380,9 @@ impl ProviderSession for CodexSession {
             };
             let task_state = Arc::clone(&state);
             tokio::spawn(async move {
+                // Le tour est l'opération longue : pas de délai client.
                 let result = client
-                    .request(
+                    .request_unbounded(
                         wire::TURN_START,
                         wire::turn_start_params(&thread_id, &prompt),
                     )
@@ -448,11 +449,9 @@ impl ProviderSession for CodexSession {
                 (guard.thread_id.clone(), guard.turn_id.clone())
             };
             let params = wire::turn_interrupt_params(&thread_id, turn_id.as_deref());
-            let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                client.request(wire::TURN_INTERRUPT, params),
-            )
-            .await;
+            let _ = client
+                .request_timeout(wire::TURN_INTERRUPT, params, Duration::from_secs(2))
+                .await;
             Ok(())
         })
     }

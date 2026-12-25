@@ -423,11 +423,13 @@ pub fn request_catalog(app: &mut App, client: &Client, target: CatalogTarget) {
         CatalogTarget::NewThread => {
             app.catalog_request_id = app.catalog_request_id.wrapping_add(1);
             app.new_thread.request_id = app.catalog_request_id;
+            app.new_thread.catalog_error = None;
             app.catalog_loading = true;
         }
         CatalogTarget::ThreadSettings => {
             app.catalog_request_id = app.catalog_request_id.wrapping_add(1);
             app.thread_settings.request_id = app.catalog_request_id;
+            app.thread_settings.catalog_error = None;
             app.thread_settings.loading = true;
         }
     }
@@ -458,6 +460,7 @@ pub fn apply_catalog(app: &mut App, fetch: CatalogFetch) {
             app.catalog_loading = false;
             match fetch.result {
                 Ok(models) if !models.is_empty() => {
+                    app.new_thread.catalog_error = None;
                     let previous_model_id = app
                         .models_for_provider()
                         .get(app.new_thread.model)
@@ -477,8 +480,18 @@ pub fn apply_catalog(app: &mut App, fetch: CatalogFetch) {
                         })
                         .unwrap_or(0);
                 }
-                Ok(_) => app.info("Catalogue de modèles vide : modèles statiques utilisés"),
-                Err(err) => app.error(format!("Catalogue modèles indisponible: {err}")),
+                Ok(_) => {
+                    let message =
+                        "Catalogue de modèles vide : modèles statiques utilisés".to_owned();
+                    app.new_thread.catalog_error = Some(message.clone());
+                    app.info(message);
+                }
+                Err(err) => {
+                    let detail = err.strip_prefix("RPC error: ").unwrap_or(&err);
+                    let message = format!("Catalogue modèles indisponible : {detail}");
+                    app.new_thread.catalog_error = Some(message.clone());
+                    app.error(message);
+                }
             }
         }
         CatalogTarget::ThreadSettings => {
@@ -488,6 +501,7 @@ pub fn apply_catalog(app: &mut App, fetch: CatalogFetch) {
             app.thread_settings.loading = false;
             match fetch.result {
                 Ok(models) if !models.is_empty() => {
+                    app.thread_settings.catalog_error = None;
                     app.thread_settings.models = models;
                     app.thread_settings.model = app
                         .thread_settings
@@ -499,8 +513,18 @@ pub fn apply_catalog(app: &mut App, fetch: CatalogFetch) {
                         .variant
                         .min(choices.len().saturating_sub(1));
                 }
-                Ok(_) => {}
-                Err(err) => app.error(format!("Catalogue modèles indisponible: {err}")),
+                Ok(_) => {
+                    let message =
+                        "Catalogue de modèles vide : modèles statiques utilisés".to_owned();
+                    app.thread_settings.catalog_error = Some(message.clone());
+                    app.info(message);
+                }
+                Err(err) => {
+                    let detail = err.strip_prefix("RPC error: ").unwrap_or(&err);
+                    let message = format!("Catalogue modèles indisponible : {detail}");
+                    app.thread_settings.catalog_error = Some(message.clone());
+                    app.error(message);
+                }
             }
         }
     }
@@ -824,6 +848,61 @@ pub async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
     }
 }
 
+/// Ajoute le projet s'il est absent et retourne son index dans la liste.
+fn apply_added_project(app: &mut App, project: Project) -> usize {
+    if !app
+        .projects
+        .iter()
+        .any(|existing| existing.id == project.id)
+    {
+        app.projects.push(project.clone());
+    }
+    app.projects
+        .iter()
+        .position(|existing| existing.id == project.id)
+        .unwrap_or_else(|| app.projects.len().saturating_sub(1))
+}
+
+/// Réinitialise le formulaire de nouveau thread pour un projet donné (ou le
+/// projet le plus récent par défaut) et applique les paramètres par défaut.
+fn reset_new_thread(app: &mut App, project: Option<usize>) {
+    app.new_thread = Default::default();
+    app.new_thread.project = project.unwrap_or_else(|| app.projects.len().saturating_sub(1));
+    app.new_thread_models.clear();
+    app.new_thread.request_id = app.catalog_request_id.wrapping_add(1);
+    if let Some(result) = app.settings.result.clone() {
+        let defaults = result.defaults;
+        if let Some(provider_id) = defaults.provider_id.as_deref()
+            && let Some(index) = app
+                .providers
+                .iter()
+                .position(|provider| provider.id == provider_id)
+        {
+            app.new_thread.provider = index;
+        }
+        if let Some(model_id) = defaults.model_id.as_deref() {
+            let models = app.models_for_provider();
+            if let Some(index) = models.iter().position(|model| model.id == model_id) {
+                app.new_thread.model = index;
+            }
+        }
+        let modes = app.provider_modes(app.new_thread.provider);
+        app.new_thread.runtime_mode = if modes.contains(&defaults.runtime_mode) {
+            defaults.runtime_mode
+        } else {
+            modes.first().copied().unwrap_or(RuntimeMode::Auto)
+        };
+        app.new_thread.worktree = defaults.use_worktree;
+    }
+    app.normalize_new_thread_worktree();
+}
+
+fn open_new_thread_with_project(app: &mut App, client: &Client, project: Option<usize>) {
+    reset_new_thread(app, project);
+    app.overlay = Overlay::NewThread;
+    request_catalog(app, client, CatalogTarget::NewThread);
+}
+
 fn open_new_thread(app: &mut App, client: &Client) {
     if app.providers.is_empty() {
         app.error("Aucun provider actif : configurez config.toml puis relancez rucher serve");
@@ -833,36 +912,7 @@ fn open_new_thread(app: &mut App, client: &Client) {
         app.overlay = Overlay::AddProject;
         app.info("Aucun projet : ajoutez un répertoire local ou un dépôt Git");
     } else {
-        app.new_thread = Default::default();
-        app.new_thread_models.clear();
-        app.new_thread.request_id = app.catalog_request_id.wrapping_add(1);
-        if let Some(result) = app.settings.result.clone() {
-            let defaults = result.defaults;
-            if let Some(provider_id) = defaults.provider_id.as_deref()
-                && let Some(index) = app
-                    .providers
-                    .iter()
-                    .position(|provider| provider.id == provider_id)
-            {
-                app.new_thread.provider = index;
-            }
-            if let Some(model_id) = defaults.model_id.as_deref() {
-                let models = app.models_for_provider();
-                if let Some(index) = models.iter().position(|model| model.id == model_id) {
-                    app.new_thread.model = index;
-                }
-            }
-            let modes = app.provider_modes(app.new_thread.provider);
-            app.new_thread.runtime_mode = if modes.contains(&defaults.runtime_mode) {
-                defaults.runtime_mode
-            } else {
-                modes.first().copied().unwrap_or(RuntimeMode::Auto)
-            };
-            app.new_thread.worktree = defaults.use_worktree;
-            app.normalize_new_thread_worktree();
-        }
-        app.overlay = Overlay::NewThread;
-        request_catalog(app, client, CatalogTarget::NewThread);
+        open_new_thread_with_project(app, client, None);
     }
 }
 
@@ -906,6 +956,7 @@ fn open_thread_settings(app: &mut App, client: &Client) {
         models,
         loading: false,
         request_id: app.catalog_request_id.wrapping_add(1),
+        catalog_error: None,
     };
     app.overlay = Overlay::ThreadSettings;
     request_catalog(app, client, CatalogTarget::ThreadSettings);
@@ -1017,10 +1068,7 @@ async fn handle_add_project_key(app: &mut App, key: KeyEvent, client: &Client) {
                 && !app.projects.is_empty()
                 && !app.providers.is_empty()
             {
-                app.new_thread = Default::default();
-                app.new_thread_models.clear();
-                app.overlay = Overlay::NewThread;
-                request_catalog(app, client, CatalogTarget::NewThread);
+                open_new_thread_with_project(app, client, None);
             } else {
                 app.overlay = Overlay::None;
             }
@@ -1038,32 +1086,20 @@ async fn handle_add_project_key(app: &mut App, key: KeyEvent, client: &Client) {
             {
                 Ok(value) => match serde_json::from_value::<Project>(value) {
                     Ok(project) => {
-                        if !app
-                            .projects
-                            .iter()
-                            .any(|existing| existing.id == project.id)
-                        {
-                            app.projects.push(project.clone());
-                        }
-                        let index = app
-                            .projects
-                            .iter()
-                            .position(|existing| existing.id == project.id)
-                            .unwrap_or_else(|| app.projects.len().saturating_sub(1));
+                        let index = apply_added_project(app, project.clone());
                         app.new_project_path.clear();
                         app.success(format!(
                             "Projet ajouté ({}) : {}",
                             App::project_kind(&project),
                             project.name
                         ));
-                        if app.open_new_thread_after_project && !app.providers.is_empty() {
-                            app.new_thread = Default::default();
-                            app.new_thread.project = index;
-                            app.new_thread_models.clear();
-                            app.overlay = Overlay::NewThread;
-                            request_catalog(app, client, CatalogTarget::NewThread);
+                        if !app.providers.is_empty() {
+                            open_new_thread_with_project(app, client, Some(index));
                         } else {
                             app.overlay = Overlay::None;
+                            app.error(
+                                "Aucun provider actif : configurez config.toml puis relancez rucher serve",
+                            );
                         }
                         app.open_new_thread_after_project = false;
                     }
@@ -3610,6 +3646,99 @@ mod tests {
             cycle_runtime_mode_in(&[], RuntimeMode::Auto, 1),
             RuntimeMode::Auto
         );
+    }
+
+    #[test]
+    fn added_project_is_selected_for_new_thread() {
+        let mut app = App::new();
+        let dampen = Project {
+            id: rucher_protocol::ProjectId::new(),
+            name: "dampen".to_owned(),
+            path: "D:\\Projects\\test\\dampen".to_owned(),
+            created_at: 1,
+            is_git: false,
+        };
+        let my_app = Project {
+            id: rucher_protocol::ProjectId::new(),
+            name: "my-app".to_owned(),
+            path: "D:\\Projects\\test\\my-app".to_owned(),
+            created_at: 2,
+            is_git: false,
+        };
+        app.projects.push(dampen);
+
+        let index = apply_added_project(&mut app, my_app.clone());
+        assert_eq!(index, 1);
+        assert_eq!(app.projects.len(), 2);
+
+        reset_new_thread(&mut app, Some(index));
+        assert_eq!(app.new_thread.project, 1);
+        assert_eq!(app.new_thread.field, 0);
+        assert_eq!(app.new_thread.catalog_error, None);
+
+        // Un ajout idempotent ne duplique pas le projet et le resélectionne.
+        let again = apply_added_project(&mut app, my_app);
+        assert_eq!(again, 1);
+        assert_eq!(app.projects.len(), 2);
+
+        // Sans projet explicite, le projet le plus récent est proposé.
+        reset_new_thread(&mut app, None);
+        assert_eq!(app.new_thread.project, 1);
+        assert_eq!(app.new_thread.field, 0);
+    }
+
+    #[test]
+    fn catalog_errors_are_recorded_and_cleared() {
+        let mut app = App::new();
+        app.new_thread.request_id = 3;
+        app.thread_settings.request_id = 4;
+
+        apply_catalog(
+            &mut app,
+            CatalogFetch {
+                target: CatalogTarget::NewThread,
+                request_id: 3,
+                result: Err("provider.models: boom".to_owned()),
+            },
+        );
+        assert_eq!(
+            app.new_thread.catalog_error.as_deref(),
+            Some("Catalogue modèles indisponible : provider.models: boom")
+        );
+
+        apply_catalog(
+            &mut app,
+            CatalogFetch {
+                target: CatalogTarget::ThreadSettings,
+                request_id: 4,
+                result: Err("répertoire du projet introuvable".to_owned()),
+            },
+        );
+        assert_eq!(
+            app.thread_settings.catalog_error.as_deref(),
+            Some("Catalogue modèles indisponible : répertoire du projet introuvable")
+        );
+
+        let models = vec![rucher_protocol::ModelInfo::new("m1", "Modèle 1")];
+        apply_catalog(
+            &mut app,
+            CatalogFetch {
+                target: CatalogTarget::NewThread,
+                request_id: 3,
+                result: Ok(models.clone()),
+            },
+        );
+        assert!(app.new_thread.catalog_error.is_none());
+
+        apply_catalog(
+            &mut app,
+            CatalogFetch {
+                target: CatalogTarget::ThreadSettings,
+                request_id: 4,
+                result: Ok(models),
+            },
+        );
+        assert!(app.thread_settings.catalog_error.is_none());
     }
 
     #[test]

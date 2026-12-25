@@ -312,8 +312,9 @@ impl ProviderSession for AcpSession {
             };
             let task_state = Arc::clone(&state);
             tokio::spawn(async move {
+                // Le prompt est l'opération longue du tour : pas de délai client.
                 let result = client
-                    .request(
+                    .request_unbounded(
                         wire::SESSION_PROMPT,
                         wire::prompt_params(&session_id, &prompt),
                     )
@@ -515,11 +516,13 @@ async fn probe_catalog(
     } = spawn_jsonrpc(pipes.stdout, pipes.stdin);
     let result = probe_catalog_session(&client, cwd).await;
     if let Ok((_, Some(session_id))) = &result {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            client.request(wire::SESSION_CLOSE, wire::session_close_params(session_id)),
-        )
-        .await;
+        let _ = client
+            .request_timeout(
+                wire::SESSION_CLOSE,
+                wire::session_close_params(session_id),
+                Duration::from_secs(2),
+            )
+            .await;
     }
     let _ = supervisor.shutdown(Duration::from_millis(300)).await;
     result.map(|(models, _)| models)

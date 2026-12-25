@@ -542,6 +542,7 @@ pub struct ThreadSettingsState {
     pub models: Vec<ModelInfo>,
     pub loading: bool,
     pub request_id: u64,
+    pub catalog_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -555,6 +556,7 @@ pub struct NewThreadState {
     pub reuse_worktree: bool,
     pub field: usize,
     pub request_id: u64,
+    pub catalog_error: Option<String>,
 }
 
 impl Default for NewThreadState {
@@ -567,8 +569,9 @@ impl Default for NewThreadState {
             runtime_mode: RuntimeMode::Auto,
             worktree: false,
             reuse_worktree: false,
-            field: 1,
+            field: 0,
             request_id: 0,
+            catalog_error: None,
         }
     }
 }

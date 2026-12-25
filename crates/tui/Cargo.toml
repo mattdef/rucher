@@ -17,7 +17,6 @@ futures-util.workspace = true
 ratatui.workspace = true
 rucher-client.workspace = true
 rucher-protocol.workspace = true
-portable-pty.workspace = true
 pulldown-cmark.workspace = true
 serde.workspace = true
 serde_json.workspace = true

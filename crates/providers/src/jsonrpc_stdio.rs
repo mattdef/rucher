@@ -1,10 +1,17 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
+
+/// Délai par défaut des requêtes de contrôle (handshake, configuration, catalogues).
+///
+/// Les opérations longues (prompt/tour d'agent) doivent utiliser
+/// [`RpcClient::request_unbounded`] pour ne pas être coupées.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Erreur JSON-RPC côté transport (indépendante des types métier).
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -20,6 +27,14 @@ impl JsonRpcError {
         Self {
             code: -32000,
             message: "connection closed".to_owned(),
+            data: None,
+        }
+    }
+
+    pub fn timeout(method: &str, timeout: Duration) -> Self {
+        Self {
+            code: -32001,
+            message: format!("request timeout after {}s: {method}", timeout.as_secs_f64()),
             data: None,
         }
     }
@@ -50,8 +65,51 @@ pub struct RpcClient {
 }
 
 impl RpcClient {
-    /// Envoie une requête et attend sa réponse (ou l'erreur JSON-RPC).
+    /// Envoie une requête et attend sa réponse avec [`DEFAULT_REQUEST_TIMEOUT`].
+    ///
+    /// Pour les opérations longues (prompt ou tour d'agent), utiliser
+    /// [`RpcClient::request_unbounded`].
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, JsonRpcError> {
+        self.request_timeout(method, params, DEFAULT_REQUEST_TIMEOUT)
+            .await
+    }
+
+    /// Envoie une requête et attend sa réponse au plus `timeout`.
+    ///
+    /// En cas de délai dépassé, l'entrée pendante est retirée ; une réponse
+    /// tardive éventuelle est ignorée.
+    pub async fn request_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, JsonRpcError> {
+        let (id, rx) = self.send_request(method, params)?;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(JsonRpcError::closed()),
+            Err(_) => {
+                self.pending.lock().unwrap().remove(&id);
+                Err(JsonRpcError::timeout(method, timeout))
+            }
+        }
+    }
+
+    /// Envoie une requête sans délai côté client (prompt/tour d'agent long).
+    pub async fn request_unbounded(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, JsonRpcError> {
+        let (_id, rx) = self.send_request(method, params)?;
+        rx.await.map_err(|_| JsonRpcError::closed())?
+    }
+
+    fn send_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(u64, oneshot::Receiver<Result<Value, JsonRpcError>>), JsonRpcError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
@@ -65,7 +123,7 @@ impl RpcClient {
             self.pending.lock().unwrap().remove(&id);
             return Err(JsonRpcError::closed());
         }
-        rx.await.map_err(|_| JsonRpcError::closed())?
+        Ok((id, rx))
     }
 
     /// Envoie une notification (sans réponse attendue).
@@ -214,4 +272,79 @@ fn route_message(message: Value, pending: &Pending, incoming: &mpsc::UnboundedSe
         Ok(message.get("result").cloned().unwrap_or(Value::Null))
     };
     let _ = tx.send(result);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn mute_connection() -> (RpcClient, tokio::io::DuplexStream) {
+        let (client_io, peer) = tokio::io::duplex(64 * 1024);
+        let (read, write) = tokio::io::split(client_io);
+        let RpcConnection {
+            client,
+            incoming: _incoming,
+        } = spawn_jsonrpc(read, write);
+        (client, peer)
+    }
+
+    #[tokio::test]
+    async fn request_timeout_returns_error_and_cleans_pending() {
+        let (client, mut peer) = mute_connection();
+        let started = std::time::Instant::now();
+        let err = client
+            .request_timeout("initialize", json!({}), Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("timeout"), "message: {}", err.message);
+        assert!(err.message.contains("initialize"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(client.pending.lock().unwrap().is_empty());
+
+        // Une réponse tardive pour l'identifiant expiré est ignorée sans effet.
+        let late = json!({"jsonrpc":"2.0","id":1,"result":{"ok":true}}).to_string() + "\n";
+        peer.write_all(late.as_bytes()).await.unwrap();
+        peer.flush().await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(client.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_is_bounded_by_default_timeout() {
+        let (client, _peer) = mute_connection();
+        let err = client.request("session/new", json!({})).await.unwrap_err();
+        assert!(err.message.contains("timeout"), "message: {}", err.message);
+        assert!(err.message.contains("30"));
+        assert!(client.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_unbounded_waits_for_slow_response() {
+        let (client_io, mut peer) = tokio::io::duplex(64 * 1024);
+        let (read, write) = tokio::io::split(client_io);
+        let RpcConnection {
+            client,
+            incoming: _incoming,
+        } = spawn_jsonrpc(read, write);
+        let responder = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let count = peer.read(&mut buf).await.unwrap();
+            let line = String::from_utf8_lossy(&buf[..count]);
+            let request: Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(request["method"], "session/prompt");
+            // Bien au-delà du délai par défaut : request_unbounded doit attendre.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let response =
+                json!({"jsonrpc":"2.0","id":request["id"],"result":{"ok":true}}).to_string() + "\n";
+            peer.write_all(response.as_bytes()).await.unwrap();
+            peer.flush().await.unwrap();
+        });
+        let result = client
+            .request_unbounded("session/prompt", json!({"sessionId":"s"}))
+            .await
+            .unwrap();
+        assert_eq!(result["ok"], true);
+        responder.await.unwrap();
+    }
 }

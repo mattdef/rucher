@@ -213,10 +213,6 @@ impl ProviderRuntime {
             .ok()
             .flatten()
             .and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok());
-        let stored_provider = stored_session
-            .as_ref()
-            .and_then(|value| value.get("providerId").and_then(serde_json::Value::as_str));
-        let provider_changed = stored_provider.is_some_and(|stored| stored != provider_id);
         let resume_id = if provider_info.capabilities.resume {
             stored_session.as_ref().and_then(|value| {
                 let provider = value.get("providerId")?.as_str()?;
@@ -229,24 +225,8 @@ impl ProviderRuntime {
         // Handoff minimal quand aucune session provider n'est reprenable (changement de
         // provider, fork, provider sans reprise) : injecter un contexte borné.
         if resume_id.is_none() && !prior_messages.is_empty() {
-            let mut context = String::from("[Contexte des messages précédents]\n");
-            let start = prior_messages.len().saturating_sub(12);
-            for message in &prior_messages[start..] {
-                let role = match message.role {
-                    MessageRole::User => "Utilisateur",
-                    MessageRole::Assistant => "Assistant",
-                    MessageRole::System => "Système",
-                };
-                let snippet: String = message.content.chars().take(1200).collect();
-                context.push_str(&format!("{role}: {snippet}\n"));
-            }
-            context.push_str("[Fin du contexte]\n\n");
-            if context.len() > 12_000 {
-                context.truncate(12_000);
-            }
-            prompt = format!("{context}{prompt}");
+            prompt = format!("{}{prompt}", handoff_context(&prior_messages));
         }
-        let _ = provider_changed;
         let params = StartSessionParams {
             thread_id,
             run_id,
@@ -568,6 +548,40 @@ async fn run_event_loop(
     let _ = active.event_task.lock().unwrap().take();
 }
 
+/// Taille maximale (en octets) du contexte de handoff injecté au provider.
+const HANDOFF_MAX_BYTES: usize = 12_000;
+
+/// Tronque `text` à `max_bytes` sans jamais couper un caractère UTF-8.
+fn truncate_on_char_boundary(text: &mut String, max_bytes: usize) {
+    if text.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+}
+
+/// Contexte borné des derniers messages, injecté quand aucune session provider
+/// n'est reprenable (changement de provider, fork, provider sans reprise).
+fn handoff_context(prior_messages: &[&rucher_protocol::Message]) -> String {
+    let mut context = String::from("[Contexte des messages précédents]\n");
+    let start = prior_messages.len().saturating_sub(12);
+    for message in &prior_messages[start..] {
+        let role = match message.role {
+            MessageRole::User => "Utilisateur",
+            MessageRole::Assistant => "Assistant",
+            MessageRole::System => "Système",
+        };
+        let snippet: String = message.content.chars().take(1200).collect();
+        context.push_str(&format!("{role}: {snippet}\n"));
+    }
+    context.push_str("[Fin du contexte]\n\n");
+    truncate_on_char_boundary(&mut context, HANDOFF_MAX_BYTES);
+    context
+}
+
 fn publish_delta(
     orchestrator: &Orchestrator,
     thread_id: ThreadId,
@@ -614,5 +628,47 @@ fn publish_activity(orchestrator: &Orchestrator, entry: &ActivityEntry) {
     match Notification::new(NotificationMethod::ActivityAppended, entry) {
         Ok(notification) => orchestrator.publish(notification),
         Err(err) => warn!(error = %err, "failed to serialize activity.appended"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rucher_protocol::{Message, ThreadId};
+
+    fn message(content: String) -> Message {
+        Message {
+            id: MessageId::new(),
+            thread_id: ThreadId::new(),
+            run_id: None,
+            role: MessageRole::Assistant,
+            content,
+            usage: None,
+            attachments: Vec::new(),
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn truncation_respects_utf8_boundaries() {
+        let mut text = format!("x{}", "é".repeat(7_000));
+        truncate_on_char_boundary(&mut text, 12_000);
+        assert!(text.len() <= 12_000);
+        // 12 000 tombe au milieu d'un « é » : on recule à la frontière précédente.
+        assert_eq!(text.len(), 11_999);
+        assert_eq!(text.chars().count(), 6_000);
+    }
+
+    #[test]
+    fn handoff_context_is_bounded_and_valid_utf8() {
+        let long = "é".repeat(7_000);
+        let messages: Vec<Message> = (0..14).map(|_| message(long.clone())).collect();
+        let refs: Vec<&Message> = messages.iter().collect();
+        let context = handoff_context(&refs);
+        assert!(context.len() <= HANDOFF_MAX_BYTES);
+        assert!(context.len() >= HANDOFF_MAX_BYTES - 4);
+        assert!(context.starts_with("[Contexte des messages précédents]\n"));
+        // Le contenu reste du texte valide (aucune panique sur un caractère coupé).
+        assert!(context.chars().count() >= 6_000);
     }
 }

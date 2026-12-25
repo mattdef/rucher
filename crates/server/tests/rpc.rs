@@ -3,8 +3,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use rucher_protocol::SubagentStatus;
-use rucher_providers::{FakeScenario, FakeStep, FakeTurn, ProviderRegistry};
+use rucher_protocol::{ModelInfo, ProviderCapabilities, ProviderInfo, SubagentStatus};
+use rucher_providers::{
+    FakeScenario, FakeStep, FakeTurn, Provider, ProviderError, ProviderEvent, ProviderFuture,
+    ProviderRegistry, ProviderSession, StartSessionParams,
+};
 use rucher_server::{
     AppState, AuthState, EffectWorker, Orchestrator, ProviderRuntime, Scopes, VcsExecutor,
     WorkerConfig, serve,
@@ -52,20 +55,7 @@ fn git(cwd: &Path, args: &[&str]) {
 }
 
 async fn start_server() -> TestServer {
-    let data = TempDir::new().unwrap();
-    let repo = TempDir::new().unwrap();
-    git(repo.path(), &["init", "-q"]);
-    git(
-        repo.path(),
-        &["config", "user.email", "rucher@example.test"],
-    );
-    git(repo.path(), &["config", "user.name", "Rucher Test"]);
-    std::fs::write(repo.path().join("README.md"), "initial\n").unwrap();
-    git(repo.path(), &["add", "."]);
-    git(repo.path(), &["commit", "-q", "-m", "init"]);
-
-    let store = Store::open(data.path().join("rucher.db")).unwrap();
-    let registry = Arc::new(ProviderRegistry::with_fake(FakeScenario {
+    let registry = ProviderRegistry::with_fake(FakeScenario {
         turns: vec![
             FakeTurn {
                 steps: vec![
@@ -141,7 +131,25 @@ async fn start_server() -> TestServer {
                 ],
             },
         ],
-    }));
+    });
+    start_server_with_registry(registry).await
+}
+
+async fn start_server_with_registry(registry: ProviderRegistry) -> TestServer {
+    let data = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    git(repo.path(), &["init", "-q"]);
+    git(
+        repo.path(),
+        &["config", "user.email", "rucher@example.test"],
+    );
+    git(repo.path(), &["config", "user.name", "Rucher Test"]);
+    std::fs::write(repo.path().join("README.md"), "initial\n").unwrap();
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-q", "-m", "init"]);
+
+    let store = Store::open(data.path().join("rucher.db")).unwrap();
+    let registry = Arc::new(registry);
     let vcs = Arc::new(Vcs::new(data.path().join("worktrees")));
     let orchestrator = Orchestrator::start(store.clone()).await.unwrap();
     let provider_runtime = Arc::new(ProviderRuntime::new(
@@ -1102,4 +1110,291 @@ async fn parity_core_rpc_features() {
         .await
         .unwrap();
     assert_eq!(unarchived["archived"], false);
+}
+
+#[tokio::test]
+async fn missing_project_directory_is_rejected_with_clear_error() {
+    let server = start_server().await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": 2}))
+        .await
+        .unwrap();
+    let project_dir = TempDir::new().unwrap();
+    let project = ws
+        .call(
+            "project.add",
+            json!({"path": project_dir.path().to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+    let project_id = project["id"].as_str().unwrap().to_owned();
+    let detail = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project_id,
+                "title": "Thread valide",
+                "providerId": "fake",
+                "modelId": "fake-fast",
+                "runtimeMode": "auto",
+                "useWorktree": false
+            }),
+        )
+        .await
+        .unwrap();
+    let thread_id = detail["id"].as_str().unwrap().to_owned();
+    drop(project_dir);
+
+    let models_err = ws
+        .call(
+            "provider.models",
+            json!({"providerId": "fake", "projectId": project_id}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(models_err["code"], -32602);
+    assert!(
+        models_err["message"]
+            .as_str()
+            .unwrap()
+            .contains("répertoire du projet introuvable"),
+        "message: {models_err}"
+    );
+
+    let create_err = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project_id,
+                "title": "Thread invalide",
+                "providerId": "fake",
+                "modelId": "fake-fast",
+                "runtimeMode": "auto",
+                "useWorktree": false
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(create_err["code"], -32602);
+    assert!(
+        create_err["message"]
+            .as_str()
+            .unwrap()
+            .contains("répertoire du projet introuvable"),
+        "message: {create_err}"
+    );
+
+    let send_err = ws
+        .call(
+            "thread.send",
+            json!({"threadId": thread_id, "content": "Salut"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(send_err["code"], -32602);
+    assert!(
+        send_err["message"]
+            .as_str()
+            .unwrap()
+            .contains("répertoire du projet introuvable"),
+        "message: {send_err}"
+    );
+
+    let update_err = ws
+        .call(
+            "thread.update",
+            json!({"threadId": thread_id, "modelId": "fake-reasoning"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(update_err["code"], -32602);
+    assert!(
+        update_err["message"]
+            .as_str()
+            .unwrap()
+            .contains("répertoire du projet introuvable"),
+        "message: {update_err}"
+    );
+}
+
+/// Provider lent pour vérifier que les requêtes WS ne bloquent pas la boucle.
+struct SlowProvider;
+
+impl Provider for SlowProvider {
+    fn info(&self) -> ProviderInfo {
+        ProviderInfo {
+            id: "slow".to_owned(),
+            name: "Slow".to_owned(),
+            available: true,
+            detail: None,
+            capabilities: ProviderCapabilities {
+                models: vec![ModelInfo::new("slow-1", "Slow 1")],
+                resume: false,
+                permission_modes: Vec::new(),
+                steering: false,
+                conversation_rollback: false,
+                subagents: false,
+            },
+        }
+    }
+
+    fn start_session(
+        &self,
+        _params: StartSessionParams,
+        _events: tokio::sync::mpsc::UnboundedSender<ProviderEvent>,
+    ) -> ProviderFuture<'_, Result<Box<dyn ProviderSession>, ProviderError>> {
+        Box::pin(async { Err(ProviderError::Unavailable("slow: test".to_owned())) })
+    }
+
+    fn list_models(
+        &self,
+        _cwd: &Path,
+    ) -> ProviderFuture<'_, Result<Vec<ModelInfo>, ProviderError>> {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            Ok(vec![ModelInfo::new("slow-1", "Slow 1")])
+        })
+    }
+}
+
+#[tokio::test]
+async fn slow_request_does_not_block_other_ws_requests() {
+    let mut registry = ProviderRegistry::with_fake_echo();
+    registry.register(Arc::new(SlowProvider));
+    let server = start_server_with_registry(registry).await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": 2}))
+        .await
+        .unwrap();
+    let project = ws
+        .call(
+            "project.add",
+            json!({"path": server.repo.path().to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+    let project_id = project["id"].as_str().unwrap().to_owned();
+
+    let slow_id = 1001u64;
+    let fast_id = 1002u64;
+    let slow = json!({
+        "jsonrpc": "2.0",
+        "id": slow_id,
+        "method": "provider.models",
+        "params": {"providerId": "slow", "projectId": project_id},
+    });
+    let fast = json!({
+        "jsonrpc": "2.0",
+        "id": fast_id,
+        "method": "project.list",
+        "params": {},
+    });
+    ws.stream
+        .send(Message::Text(slow.to_string().into()))
+        .await
+        .unwrap();
+    ws.stream
+        .send(Message::Text(fast.to_string().into()))
+        .await
+        .unwrap();
+
+    // La requête rapide doit répondre avant la lente : la boucle WS n'attend
+    // plus la fin d'une requête avant de traiter les suivantes.
+    let first = ws.next_message().await;
+    assert_eq!(first["id"], fast_id, "premier message: {first}");
+    let second = ws.next_message().await;
+    assert_eq!(second["id"], slow_id, "second message: {second}");
+    assert!(second.get("result").is_some(), "réponse lente: {second}");
+}
+
+#[tokio::test]
+async fn terminal_close_kills_descendant_processes() {
+    let server = start_server().await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": 2}))
+        .await
+        .unwrap();
+    let project = ws
+        .call(
+            "project.add",
+            json!({"path": server.repo.path().to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+    let project_id = project["id"].as_str().unwrap().to_owned();
+    let detail = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project_id,
+                "title": "Terminal tree",
+                "providerId": "fake",
+                "modelId": "fake-fast",
+                "runtimeMode": "auto",
+                "useWorktree": false
+            }),
+        )
+        .await
+        .unwrap();
+    let thread_id = detail["id"].as_str().unwrap().to_owned();
+
+    let marker_dir = TempDir::new().unwrap();
+    let marker = marker_dir.path().join("marker.txt");
+    let terminal = ws
+        .call(
+            "terminal.create",
+            json!({"threadId": thread_id, "cols": 80, "rows": 24}),
+        )
+        .await
+        .unwrap();
+    let terminal_id = terminal["id"].as_str().unwrap().to_owned();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let command = if cfg!(windows) {
+        format!(
+            "echo ready & ping -n 3 127.0.0.1 >nul & echo alive> \"{}\"",
+            marker.display()
+        )
+    } else {
+        format!("echo ready; sleep 2; echo alive > '{}'", marker.display())
+    };
+    ws.call(
+        "terminal.input",
+        json!({"threadId": thread_id, "terminalId": terminal_id, "data": format!("{command}\r")}),
+    )
+    .await
+    .unwrap();
+
+    let mut collected = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while !collected.contains("ready") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sortie terminal non reçue: {collected:?}"
+        );
+        let output = ws
+            .notification("terminal.output", |params| {
+                params["terminalId"] == terminal_id
+            })
+            .await;
+        if let Some(data) = output["params"]["data"].as_str() {
+            collected.push_str(data);
+        }
+    }
+    // Laisse le shell lancer le descendant (ping/sleep) avant de fermer.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    ws.call(
+        "terminal.close",
+        json!({"threadId": thread_id, "terminalId": terminal_id}),
+    )
+    .await
+    .unwrap();
+
+    // Sans kill de l'arbre, le descendant écrirait le marqueur vers ~2 s.
+    tokio::time::sleep(Duration::from_millis(2400)).await;
+    assert!(
+        !marker.exists(),
+        "un descendant du terminal a survécu à la fermeture: {}",
+        marker.display()
+    );
 }

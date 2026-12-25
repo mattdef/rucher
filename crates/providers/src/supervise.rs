@@ -64,13 +64,58 @@ pub struct ChildPipes {
     pub stdout: ChildStdout,
 }
 
-/// Process provider supervisé ; stderr est capturé dans un anneau borné.
-pub struct SupervisedChild {
-    child: Child,
+/// Tue l'arbre de processus d'un enfant : Job Object Windows ou groupe de
+/// process Unix. Partagé entre les providers supervisés et les terminaux PTY.
+pub struct ProcessTree {
     #[cfg(unix)]
     pgid: Option<i32>,
     #[cfg(windows)]
     job: Option<JobObject>,
+}
+
+impl ProcessTree {
+    /// Unix : supervise le groupe conduit par `pid` (shell issu de `setsid`).
+    #[cfg(unix)]
+    pub fn from_group_leader(pid: u32) -> Self {
+        Self {
+            pgid: Some(pid as i32),
+        }
+    }
+
+    /// Windows : attache un processus vivant (handle brut) à un nouveau Job Object.
+    #[cfg(windows)]
+    pub fn from_raw_handle(handle: std::os::windows::io::RawHandle) -> std::io::Result<Self> {
+        let job = JobObject::create()?;
+        job.assign(handle)?;
+        Ok(Self { job: Some(job) })
+    }
+
+    /// Tue le processus et tous ses descendants (idempotent).
+    pub fn terminate(&self) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            // SAFETY: `pgid` est le groupe de process de l'enfant ; ESRCH est ignoré.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+/// Process provider supervisé ; stderr est capturé dans un anneau borné.
+pub struct SupervisedChild {
+    child: Child,
+    tree: ProcessTree,
     stderr: StderrBuffer,
 }
 
@@ -113,17 +158,22 @@ impl SupervisedChild {
             .ok_or_else(|| ProviderError::Unavailable("child stderr unavailable".to_owned()))?;
 
         #[cfg(windows)]
-        let job = {
+        let tree = {
             let job = JobObject::create().map_err(|err| {
                 ProviderError::Unavailable(format!("cannot create job object: {err}"))
             })?;
-            job.assign(&child).map_err(|err| {
+            let raw = child
+                .raw_handle()
+                .ok_or_else(|| ProviderError::Unavailable("child has no raw handle".to_owned()))?;
+            job.assign(raw).map_err(|err| {
                 ProviderError::Unavailable(format!("cannot assign child to job object: {err}"))
             })?;
-            Some(job)
+            ProcessTree { job: Some(job) }
         };
         #[cfg(unix)]
-        let pgid = child.id().map(|pid| pid as i32);
+        let tree = ProcessTree {
+            pgid: child.id().map(|pid| pid as i32),
+        };
 
         let stderr = StderrBuffer::default();
         let buffer = stderr.clone();
@@ -150,10 +200,7 @@ impl SupervisedChild {
         Ok((
             Self {
                 child,
-                #[cfg(unix)]
-                pgid,
-                #[cfg(windows)]
-                job,
+                tree,
                 stderr,
             },
             ChildPipes { stdin, stdout },
@@ -192,39 +239,9 @@ impl SupervisedChild {
         if !exited {
             let _ = self.child.start_kill();
         }
-        self.terminate_tree();
+        self.tree.terminate();
         let _ = self.child.wait().await;
         Ok(())
-    }
-
-    fn terminate_tree(&self) {
-        #[cfg(windows)]
-        if let Some(job) = &self.job {
-            job.terminate();
-        }
-        #[cfg(unix)]
-        if let Some(pgid) = self.pgid {
-            // SAFETY: `pgid` est le groupe créé pour cet enfant ; ESRCH est ignoré.
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
-    }
-}
-
-impl Drop for SupervisedChild {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(pgid) = self.pgid {
-            // SAFETY: tue uniquement le groupe de process créé pour cet enfant.
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
-        #[cfg(windows)]
-        if let Some(job) = &self.job {
-            job.terminate();
-        }
     }
 }
 

@@ -7,7 +7,6 @@
 
 use std::io;
 
-use tokio::process::Child;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -46,13 +45,13 @@ impl JobObject {
         Ok(job)
     }
 
-    /// Assigne le process enfant au Job Object (les descendants y héritent).
-    pub(crate) fn assign(&self, child: &Child) -> io::Result<()> {
-        let raw = child
-            .raw_handle()
-            .ok_or_else(|| io::Error::other("child has no raw handle"))?;
+    /// Assigne un handle de processus vivant au Job Object (les descendants y héritent).
+    pub(crate) fn assign(&self, raw: windows_sys::Win32::Foundation::HANDLE) -> io::Result<()> {
+        if raw.is_null() {
+            return Err(io::Error::other("child has no raw handle"));
+        }
         // SAFETY: `self.0` est un handle de Job valide, `raw` un handle de process vivant.
-        let ok = unsafe { AssignProcessToJobObject(self.0, raw as HANDLE) };
+        let ok = unsafe { AssignProcessToJobObject(self.0, raw) };
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }

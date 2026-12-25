@@ -1,4 +1,4 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -39,25 +39,32 @@ pub fn read_server_info(path: &Path) -> io::Result<ServerInfo> {
 }
 
 /// Verrou mono-instance sur un répertoire de données (fichier `server.lock`).
+///
+/// Le verrou est porté par le handle de fichier (verrou consultatif OS) : un
+/// fichier `server.lock` laissé par un process interrompu ne bloque pas un
+/// nouveau démarrage.
 pub struct InstanceLock {
-    path: PathBuf,
+    _file: File,
 }
 
 impl InstanceLock {
     pub fn acquire(data_dir: &Path) -> io::Result<Self> {
         fs::create_dir_all(data_dir)?;
         let path = data_dir.join("server.lock");
-        OpenOptions::new()
+        let file = OpenOptions::new()
+            .read(true)
             .write(true)
-            .create_new(true)
+            .create(true)
+            .truncate(false)
             .open(&path)?;
-        Ok(Self { path })
-    }
-}
-
-impl Drop for InstanceLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(TryLockError::WouldBlock) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "another server instance is already running for this data directory",
+            )),
+            Err(TryLockError::Error(err)) => Err(err),
+        }
     }
 }
 
@@ -77,6 +84,16 @@ mod tests {
         write_server_info(&path, &info).unwrap();
         assert_eq!(read_server_info(&path).unwrap(), info);
 
+        let lock = InstanceLock::acquire(dir.path()).unwrap();
+        assert!(InstanceLock::acquire(dir.path()).is_err());
+        drop(lock);
+        assert!(InstanceLock::acquire(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn stale_lock_file_does_not_block_new_instance() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("server.lock"), b"").unwrap();
         let lock = InstanceLock::acquire(dir.path()).unwrap();
         assert!(InstanceLock::acquire(dir.path()).is_err());
         drop(lock);
