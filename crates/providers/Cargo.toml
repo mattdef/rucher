@@ -4,7 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
+homepage.workspace = true
+description = "Providers d'agents de code (ACP, Codex, fake) et supervision pour Rucher"
 
 [lints]
 workspace = true

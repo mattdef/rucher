@@ -11,6 +11,8 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
+repository = "https://github.com/mattdef/rucher"
+homepage = "https://github.com/mattdef/rucher"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -20,14 +22,14 @@ all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
 # Crates internes
-rucher-protocol = { path = "crates/protocol" }
-rucher-core = { path = "crates/core" }
-rucher-store = { path = "crates/store" }
-rucher-providers = { path = "crates/providers" }
-rucher-vcs = { path = "crates/vcs" }
-rucher-server = { path = "crates/server" }
-rucher-client = { path = "crates/client" }
-rucher-tui = { path = "crates/tui" }
+rucher-protocol = { version = "0.2.0", path = "crates/protocol" }
+rucher-core = { version = "0.2.0", path = "crates/core" }
+rucher-store = { version = "0.2.0", path = "crates/store" }
+rucher-providers = { version = "0.2.0", path = "crates/providers" }
+rucher-vcs = { version = "0.2.0", path = "crates/vcs" }
+rucher-server = { version = "0.2.0", path = "crates/server" }
+rucher-client = { version = "0.2.0", path = "crates/client" }
+rucher-tui = { version = "0.2.0", path = "crates/tui" }
 
 # Runtime et transport
 tokio = { version = "1.55.0", features = ["full"] }

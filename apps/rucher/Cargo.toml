@@ -4,9 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
+homepage.workspace = true
 description = "Serveur local, providers et TUI pour piloter des agents de code"
-repository = "https://github.com/mattdef/rucher"
 
 [lints]
 workspace = true
