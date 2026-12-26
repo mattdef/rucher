@@ -5,6 +5,17 @@ organisée en modules : `state`, `update`, `render` (sous-modules `panels`, `ove
 `effects` (sous-modules `overlays`, `panels`, `composer`), `keymap`, `theme`,
 `commands`, `markdown`, `transcript`.
 
+## Projet courant
+
+La TUI n'affiche que les threads du **projet courant** : liste des threads, palette
+`Ctrl+K` et recherche `Ctrl+F`. Au lancement de `rucher`, le répertoire courant est
+enregistré comme projet (idempotent ; racine du dépôt s'il s'agit d'un dépôt Git) et
+devient le projet courant. `Ctrl+E` ouvre le sélecteur de projets (également accessible
+par la commande palette « Changer de projet courant », les entrées `Projet : …` de la
+palette et `/projet`). Changer de projet recharge ses threads et réinitialise l'état du
+thread précédent ; créer un thread dans un autre projet bascule automatiquement le projet
+courant. Le nom du projet courant est visible dans l'en-tête et la liste des threads.
+
 ## Saisie et navigation
 
 La TUI fonctionne en deux modes : **édition** (par défaut, toute la saisie va dans le
@@ -21,8 +32,9 @@ caractère revient en édition.
 | `Échap` | En édition → navigation · En navigation → effacer le statut / fermer overlay |
 | `F4` puis `↑` / `↓`, `Entrée` | Choisir un thread dans la liste puis ouvrir le composer (`Ctrl+K` permet aussi de chercher un thread) |
 | Souris | Clic sur un thread pour l'ouvrir, clic sur une zone pour lui donner le focus, molette pour défiler le transcript ou la liste des threads |
-| `Ctrl+N` | Nouveau thread (projet, provider, modèle, variant, mode ReadOnly/Auto/FullAccess, worktree si dépôt Git) |
+| `Ctrl+N` | Nouveau thread (projet courant par défaut, provider, modèle, variant, mode ReadOnly/Auto/FullAccess, worktree si dépôt Git) |
 | `Ctrl+P` | Ajouter un projet (chemin d'un dépôt Git ou d'un répertoire local), depuis la TUI principale ou `Ctrl+N` |
+| `Ctrl+E` | Changer de projet courant (sélecteur de projets) |
 | `r` | Recharger projets, providers et threads (navigation) |
 | `PgUp` / `PgDn` / `Home` / `End` | Défiler le transcript / reprendre le suivi du flux (navigation) |
 | `F9` | Afficher / masquer les appels d'outils dans le transcript |
@@ -50,8 +62,8 @@ les appels d'outils sont regroupés dans le run auquel ils appartiennent.
 
 La TUI couvre le cœur du pilotage d'agents :
 
-- **Palette `Ctrl+K`** (commandes, threads, projets) et **recherche globale `Ctrl+F`**
-  (threads, branches, projets, messages via `thread.search`).
+- **Palette `Ctrl+K`** (commandes, projets, threads du projet courant) et **recherche
+  ciblée `Ctrl+F`** limitée au projet courant (threads, branches, messages via `thread.search`).
 - **Panneaux/onglets** (`F2`/`F3`, `F7`) : Diff, Fichiers, Activité, Terminal serveur,
   Sous-agents, Checkpoints, Paramètres.
 - **Contrôle du thread** : `Ctrl+M` change provider/modèle/variant/mode à chaud
@@ -59,7 +71,7 @@ La TUI couvre le cœur du pilotage d'agents :
   (éditer, supprimer, promouvoir) ; `Ctrl+O` fork/rewind/citation de message ; rollback par
   checkpoint depuis le panneau Checkpoints.
 - **Composer** : rappel du prompt (`↑` vide), stash (`Ctrl+S`), slash commands (`/help`,
-  `/new`, `/diff`, `/files`, `/activity`, `/terminal`, `/settings`, `/model`, `/mode`,
+  `/new`, `/projet`, `/diff`, `/files`, `/activity`, `/terminal`, `/settings`, `/model`, `/mode`,
   `/stop`, `/queue`, `/fork`, `/rewind`, `/rollback`, `/search <q>`), mentions `@fichier`,
   pièces jointes et citations avec commentaire de revue.
 - **Revue** : diff par périmètre (`non commité`, `dernier tour`, `branche vs base`, `commit`),
@@ -84,8 +96,9 @@ La TUI couvre le cœur du pilotage d'agents :
 
 | Touche | Action |
 |---|---|
-| `Ctrl+K` / `Ctrl+F` | Palette de commandes / recherche globale |
+| `Ctrl+K` / `Ctrl+F` | Palette de commandes / recherche du projet courant |
 | `Ctrl+N` | Nouveau thread (défauts des Paramètres appliqués) |
+| `Ctrl+E` | Changer de projet courant |
 | `Ctrl+M` | Modifier provider / modèle / variant / mode du thread |
 | `Ctrl+Q` | File de messages (éditer / supprimer / promouvoir) |
 | `Ctrl+O` | Actions sur les messages (fork, rewind, citer) |

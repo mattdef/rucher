@@ -17,39 +17,25 @@ pub(super) fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled(" ⬡ rucher ", app.theme.badge_style(app.theme.accent)),
         Span::raw(" "),
     ];
-    if let Some(detail) = &app.detail {
-        if let Some(project) = app
-            .projects
-            .iter()
-            .find(|project| project.id == detail.summary.project_id)
-        {
-            left.push(Span::styled(
-                project.name.clone(),
-                Style::default()
-                    .fg(app.theme.text)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            if let Some(worktree) = &detail.summary.worktree {
-                left.push(Span::styled(
-                    format!(" · {}", worktree.branch),
-                    app.theme.muted_style(),
-                ));
-            } else if !project.is_git {
-                left.push(Span::styled(" · local", app.theme.muted_style()));
-            }
-        } else {
-            left.push(Span::styled(
-                detail.summary.provider_id.clone(),
-                app.theme.muted_style(),
-            ));
-        }
-    } else if let Some(project) = app.projects.first() {
+    if let Some(project) = app.current_project() {
         left.push(Span::styled(
             project.name.clone(),
             Style::default()
                 .fg(app.theme.text)
                 .add_modifier(Modifier::BOLD),
         ));
+        let detail_matches = app
+            .detail
+            .as_ref()
+            .filter(|detail| detail.summary.project_id == project.id);
+        if let Some(worktree) = detail_matches.and_then(|detail| detail.summary.worktree.as_ref()) {
+            left.push(Span::styled(
+                format!(" · {}", worktree.branch),
+                app.theme.muted_style(),
+            ));
+        } else if !project.is_git {
+            left.push(Span::styled(" · local", app.theme.muted_style()));
+        }
     } else {
         left.push(Span::styled("Aucun projet", app.theme.muted_style()));
     }

@@ -4,6 +4,7 @@ mod confirm;
 mod editors;
 mod message_actions;
 mod palette;
+mod projects;
 mod queue;
 mod thread_setup;
 
@@ -14,6 +15,7 @@ use editors::{
 };
 use message_actions::handle_message_actions_key;
 use palette::handle_palette_key;
+use projects::handle_projects_key;
 use queue::handle_queue_key;
 use thread_setup::{handle_add_project_key, handle_new_thread_key, handle_thread_settings_key};
 
@@ -29,6 +31,7 @@ pub(super) async fn handle_overlay_key(app: &mut App, key: KeyEvent, client: &Cl
             _ => {}
         },
         Overlay::AddProject => handle_add_project_key(app, key, client).await,
+        Overlay::Projects => handle_projects_key(app, key, client).await,
         Overlay::Permission => handle_permission_key(app, key, client).await,
         Overlay::Commit => handle_commit_key(app, key, client).await,
         Overlay::NewThread => handle_new_thread_key(app, key, client).await,

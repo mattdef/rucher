@@ -36,7 +36,7 @@ pub(super) async fn handle_palette_key(app: &mut App, key: KeyEvent, client: &Cl
                 }
                 let params = ThreadSearchParams {
                     query,
-                    project_id: None,
+                    project_id: app.current_project_id,
                     include_archived: true,
                     limit: Some(50),
                 };
@@ -62,6 +62,9 @@ pub(super) async fn handle_palette_key(app: &mut App, key: KeyEvent, client: &Cl
             app.overlay = Overlay::None;
             match item.kind {
                 PaletteItemKind::Command(id) => execute_command(app, id, client).await,
+                PaletteItemKind::Project(project_id) => {
+                    switch_project(app, client, project_id).await;
+                }
                 PaletteItemKind::Thread(thread_id) => {
                     if let Some(index) =
                         app.threads.iter().position(|thread| thread.id == thread_id)

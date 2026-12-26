@@ -4,6 +4,7 @@ use crate::state::{App, PaletteItem, PaletteItemKind, PaletteMode};
 pub const COMMANDS: &[(&str, &str)] = &[
     ("new-thread", "Nouveau thread"),
     ("add-project", "Ajouter un projet"),
+    ("projects", "Changer de projet courant"),
     ("thread-settings", "Modifier modèle / mode / provider"),
     ("queue", "Gérer la file de messages"),
     (
@@ -30,7 +31,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("push", "Push de la branche"),
     ("pr", "Créer une pull request"),
     ("refresh", "Recharger projets / providers / threads"),
-    ("search", "Recherche globale threads & messages"),
+    (
+        "search",
+        "Rechercher dans le projet courant (threads & messages)",
+    ),
     ("search-transcript", "Rechercher dans le transcript"),
     ("rename", "Renommer le thread"),
     ("pin", "Épingler / désépingler le thread"),
@@ -65,6 +69,32 @@ pub fn palette_items(app: &App) -> Vec<PaletteItem> {
                     });
                 }
             }
+            for project in &app.projects {
+                let is_current = app.current_project_id == Some(project.id);
+                let label = if is_current {
+                    format!("Projet : {} (courant)", project.name)
+                } else {
+                    format!("Projet : {}", project.name)
+                };
+                let haystack = format!(
+                    "projet project {} {} {}",
+                    project.name,
+                    project.path,
+                    App::project_kind(project)
+                )
+                .to_lowercase();
+                if query.is_empty() || fuzzy_match(&haystack, &query) {
+                    items.push(PaletteItem {
+                        label,
+                        detail: format!(
+                            "projet · {} · {}",
+                            App::project_kind(project),
+                            project.path
+                        ),
+                        kind: PaletteItemKind::Project(project.id),
+                    });
+                }
+            }
             for thread in &app.threads {
                 let haystack = thread.title.to_lowercase();
                 if query.is_empty() || fuzzy_match(&haystack, &query) {
@@ -78,10 +108,10 @@ pub fn palette_items(app: &App) -> Vec<PaletteItem> {
             if !query.is_empty() {
                 items.push(PaletteItem {
                     label: format!(
-                        "Rechercher dans tous les threads : « {} »",
+                        "Rechercher dans le projet courant : « {} »",
                         app.palette.query.trim()
                     ),
-                    detail: "recherche globale".to_owned(),
+                    detail: "recherche projet".to_owned(),
                     kind: PaletteItemKind::SearchAll(app.palette.query.trim().to_owned()),
                 });
             }

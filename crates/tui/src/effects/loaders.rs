@@ -1,5 +1,52 @@
 use super::*;
 
+/// Applique les threads d'un nouveau projet courant et réinitialise tout état
+/// lié au thread/projet précédent.
+pub(super) fn adopt_project_threads(
+    app: &mut App,
+    project_id: ProjectId,
+    threads: Vec<ThreadSummary>,
+    select_thread_id: Option<ThreadId>,
+) {
+    app.current_project_id = Some(project_id);
+    app.threads = threads;
+    app.reset_project_context();
+    app.selected = select_thread_id
+        .and_then(|id| app.threads.iter().position(|thread| thread.id == id))
+        .unwrap_or(0);
+}
+
+pub(super) async fn switch_project(app: &mut App, client: &Client, project_id: ProjectId) {
+    let Some(project) = app
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .cloned()
+    else {
+        app.overlay = Overlay::None;
+        app.error("Projet introuvable");
+        return;
+    };
+    if app.current_project_id == Some(project_id) {
+        app.overlay = Overlay::None;
+        return;
+    }
+    match fetch_project_threads(client, Some(project_id)).await {
+        Ok(threads) => {
+            adopt_project_threads(app, project_id, threads, None);
+            if let Some(thread) = app.selected_thread() {
+                load_thread(app, client, thread.id).await;
+            }
+            app.overlay = Overlay::None;
+            app.success(format!("Projet courant : {}", project.name));
+        }
+        Err(err) => {
+            app.overlay = Overlay::None;
+            app.error(format!("Threads du projet indisponibles: {err}"));
+        }
+    }
+}
+
 pub(super) async fn load_thread(
     app: &mut App,
     client: &Client,

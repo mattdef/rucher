@@ -243,6 +243,7 @@ fn build_overlay_view(app: &mut App) -> OverlayView {
         Overlay::Permission => dialogs::permission_view(app),
         Overlay::Commit => dialogs::commit_view(app),
         Overlay::AddProject => dialogs::add_project_view(app),
+        Overlay::Projects => lists::projects_view(app),
         Overlay::NewThread => forms::new_thread_view(app),
         Overlay::Palette => lists::palette_view(app),
         Overlay::Queue => lists::queue_view(app),

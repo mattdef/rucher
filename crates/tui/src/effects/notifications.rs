@@ -161,6 +161,9 @@ pub(super) async fn handle_notification(
 }
 
 pub(super) fn upsert_thread(app: &mut App, summary: ThreadSummary) {
+    if app.current_project_id != Some(summary.project_id) {
+        return;
+    }
     if let Some(existing) = app
         .threads
         .iter_mut()

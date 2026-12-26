@@ -1,17 +1,19 @@
+use std::path::Path;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use rucher_client::Client;
 use rucher_protocol::{
     ActivityEntry, ActivityListResult, DiffScope, DiffSummary, FileContent, FollowUpMode,
     FsListParams, FsListResult, FsReadParams, FsWriteParams, MessageAttachment, Method,
     Notification, NotificationMethod, PermissionDecision, PermissionRequest, PermissionResolved,
-    PermissionRespondParams, Project, ProviderListResult, ProviderModelsResult, QueueUpdated,
-    RunCompleted, RunDelta, RunStarted, RuntimeMode, SendMode, SettingsResult,
+    PermissionRespondParams, Project, ProjectId, ProviderListResult, ProviderModelsResult,
+    QueueUpdated, RunCompleted, RunDelta, RunStarted, RuntimeMode, SendMode, SettingsResult,
     SettingsUpdateParams, SubagentUpdated, TerminalCreateParams, TerminalExited, TerminalInfo,
     TerminalInputParams, TerminalListParams, TerminalListResult, TerminalOutput,
-    ThreadCreateParams, ThreadDetail, ThreadDiffParams, ThreadForkParams, ThreadListResult,
-    ThreadOrganizeParams, ThreadQueueEditParams, ThreadQueueResult, ThreadQueueRunParams,
-    ThreadRewindParams, ThreadSearchParams, ThreadSearchResult, ThreadSendParams, ThreadSummary,
-    ThreadUpdateParams,
+    ThreadCreateParams, ThreadDetail, ThreadDiffParams, ThreadForkParams, ThreadId,
+    ThreadListParams, ThreadListResult, ThreadOrganizeParams, ThreadQueueEditParams,
+    ThreadQueueResult, ThreadQueueRunParams, ThreadRewindParams, ThreadSearchParams,
+    ThreadSearchResult, ThreadSendParams, ThreadSummary, ThreadUpdateParams,
 };
 use serde_json::{Value, json};
 
@@ -47,13 +49,14 @@ use catalog::{apply_catalog, request_catalog};
 use composer::{execute_command, handle_composer_key};
 use keys::handle_key;
 use loaders::{
-    create_terminal, load_activity, load_diff, load_files, load_terminals, load_thread, open_file,
-    save_file, save_settings, select_thread,
+    adopt_project_threads, create_terminal, load_activity, load_diff, load_files, load_terminals,
+    load_thread, open_file, save_file, save_settings, select_thread, switch_project,
 };
 #[cfg(test)]
 use new_thread::reset_new_thread;
 use new_thread::{
-    apply_added_project, open_new_thread, open_new_thread_with_project, open_thread_settings,
+    apply_added_project, open_new_thread, open_new_thread_with_project, open_project_picker,
+    open_thread_settings,
 };
 use notifications::{handle_notification, upsert_thread};
 use overlays::handle_overlay_key;
@@ -83,12 +86,28 @@ pub async fn fetch_json<T: serde::de::DeserializeOwned>(
     serde_json::from_value(value).map_err(|err| err.to_string())
 }
 
-pub async fn fetch_snapshot(
+pub(super) async fn fetch_project_threads(
     client: &Client,
+    project_id: Option<ProjectId>,
+) -> Result<Vec<ThreadSummary>, String> {
+    let params = ThreadListParams {
+        project_id,
+        include_archived: true,
+    };
+    let result: ThreadListResult =
+        fetch_json(client, Method::ThreadList, params_value(&params)).await?;
+    Ok(result.threads)
+}
+
+async fn fetch_scoped_snapshot(
+    client: &Client,
+    preferred: Option<ProjectId>,
+    existing: Option<ProjectId>,
 ) -> Result<
     (
         Vec<rucher_protocol::ProviderInfo>,
         Vec<Project>,
+        Option<ProjectId>,
         Vec<ThreadSummary>,
     ),
     String,
@@ -96,29 +115,95 @@ pub async fn fetch_snapshot(
     let providers: ProviderListResult = fetch_json(client, Method::ProviderList, None).await?;
     let projects: rucher_protocol::ProjectListResult =
         fetch_json(client, Method::ProjectList, None).await?;
-    let threads: ThreadListResult = fetch_json(
-        client,
-        Method::ThreadList,
-        Some(json!({ "includeArchived": true })),
-    )
-    .await?;
-    Ok((providers.providers, projects.projects, threads.threads))
+    let projects = projects.projects;
+    let candidate = preferred
+        .or(existing)
+        .filter(|id| projects.iter().any(|project| project.id == *id));
+    let (current, threads) = if let Some(id) = candidate {
+        (Some(id), fetch_project_threads(client, Some(id)).await?)
+    } else if projects.is_empty() {
+        (None, Vec::new())
+    } else {
+        let all = fetch_project_threads(client, None).await?;
+        let chosen = all
+            .iter()
+            .find_map(|summary| {
+                projects
+                    .iter()
+                    .find(|project| project.id == summary.project_id)
+                    .map(|project| project.id)
+            })
+            .or_else(|| projects.last().map(|project| project.id));
+        let threads = match chosen {
+            Some(id) => all
+                .into_iter()
+                .filter(|summary| summary.project_id == id)
+                .collect(),
+            None => Vec::new(),
+        };
+        (chosen, threads)
+    };
+    Ok((providers.providers, projects, current, threads))
+}
+
+async fn register_startup_project(
+    app: &mut App,
+    client: &Client,
+    directory: &Path,
+) -> Option<ProjectId> {
+    let params = rucher_protocol::ProjectAddParams {
+        path: directory.to_string_lossy().into_owned(),
+    };
+    match client.call(Method::ProjectAdd, params_value(&params)).await {
+        Ok(value) => match serde_json::from_value::<Project>(value) {
+            Ok(project) => Some(project.id),
+            Err(err) => {
+                app.error(format!("Projet courant invalide: {err}"));
+                None
+            }
+        },
+        Err(err) => {
+            app.error(format!("Projet courant indisponible: {err}"));
+            None
+        }
+    }
+}
+
+/// Démarre la TUI en enregistrant le répertoire de lancement comme projet
+/// courant par défaut (idempotent si le projet existe déjà).
+pub async fn start(app: &mut App, client: &Client, directory: Option<&Path>) {
+    let preferred = match directory {
+        Some(directory) => register_startup_project(app, client, directory).await,
+        None => None,
+    };
+    load_state(app, client, preferred).await;
 }
 
 pub async fn reload(app: &mut App, client: &Client) {
-    match fetch_snapshot(client).await {
-        Ok((providers, projects, threads)) => {
+    load_state(app, client, None).await;
+}
+
+async fn load_state(app: &mut App, client: &Client, preferred: Option<ProjectId>) {
+    match fetch_scoped_snapshot(client, preferred, app.current_project_id).await {
+        Ok((providers, projects, current, threads)) => {
+            let changed = app.current_project_id != current;
             app.providers = providers;
             app.projects = projects;
+            app.current_project_id = current;
             app.threads = threads;
+            if changed {
+                app.reset_project_context();
+            }
             if app.selected >= app.threads.len() {
                 app.selected = app.threads.len().saturating_sub(1);
             }
             if let Some(thread) = app.selected_thread() {
                 load_thread(app, client, thread.id).await;
             } else {
+                app.selected = 0;
                 app.detail = None;
                 app.queue.clear();
+                app.pending_permission = None;
             }
             app.connected = true;
         }
@@ -239,6 +324,116 @@ mod tests {
         reset_new_thread(&mut app, None);
         assert_eq!(app.new_thread.project, 1);
         assert_eq!(app.new_thread.field, 0);
+    }
+
+    fn summary(project_id: ProjectId, title: &str) -> ThreadSummary {
+        ThreadSummary {
+            id: ThreadId::new(),
+            project_id,
+            title: title.to_owned(),
+            provider_id: "fake".to_owned(),
+            model_id: "fake-fast".to_owned(),
+            model_variant: None,
+            runtime_mode: RuntimeMode::Auto,
+            status: rucher_protocol::ThreadStatus::Idle,
+            worktree: None,
+            active_run: None,
+            pinned: false,
+            settled: false,
+            snoozed_until: None,
+            unread: false,
+            archived: false,
+            last_read_at: None,
+            total_usage: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    fn project(name: &str, path: &str) -> Project {
+        Project {
+            id: ProjectId::new(),
+            name: name.to_owned(),
+            path: path.to_owned(),
+            created_at: 0,
+            is_git: false,
+        }
+    }
+
+    #[test]
+    fn upsert_only_keeps_current_project_threads() {
+        let mut app = App::new();
+        let alpha = project("alpha", "C:\\alpha");
+        let beta = project("beta", "C:\\beta");
+        app.current_project_id = Some(alpha.id);
+        app.projects = vec![alpha.clone(), beta.clone()];
+
+        let alpha_thread = summary(alpha.id, "Alpha");
+        let beta_thread = summary(beta.id, "Beta");
+        let beta_id = beta_thread.id;
+
+        notifications::upsert_thread(&mut app, alpha_thread.clone());
+        notifications::upsert_thread(&mut app, beta_thread);
+        assert_eq!(app.threads.len(), 1);
+        assert_eq!(app.threads[0].id, alpha_thread.id);
+        assert!(app.threads.iter().all(|thread| thread.id != beta_id));
+
+        let mut renamed = alpha_thread.clone();
+        renamed.title = "Alpha renommé".to_owned();
+        notifications::upsert_thread(&mut app, renamed);
+        assert_eq!(app.threads.len(), 1);
+        assert_eq!(app.threads[0].title, "Alpha renommé");
+    }
+
+    #[test]
+    fn adopt_project_threads_resets_state_and_selects_target() {
+        let mut app = App::new();
+        let alpha = project("alpha", "C:\\alpha");
+        let beta = project("beta", "C:\\beta");
+        app.current_project_id = Some(alpha.id);
+        app.projects = vec![alpha.clone(), beta.clone()];
+        app.threads = vec![summary(alpha.id, "Alpha")];
+        app.marked.insert(ThreadId::new());
+        app.composer.set_text("brouillon");
+        app.panel = crate::state::Panel::Files;
+        app.undo = Some(crate::state::UndoAction::Archive(ThreadId::new()));
+        app.search_result = Some(ThreadSearchResult {
+            threads: Vec::new(),
+            hits: Vec::new(),
+        });
+        app.project_selection = 1;
+
+        let first = summary(beta.id, "Beta 1");
+        let second = summary(beta.id, "Beta 2");
+        let target_id = second.id;
+        loaders::adopt_project_threads(&mut app, beta.id, vec![first, second], Some(target_id));
+
+        assert_eq!(app.current_project_id, Some(beta.id));
+        assert_eq!(app.threads.len(), 2);
+        assert_eq!(
+            app.selected_thread().map(|thread| thread.id),
+            Some(target_id)
+        );
+        assert!(app.marked.is_empty());
+        assert!(app.composer.text.is_empty());
+        assert_eq!(app.panel, crate::state::Panel::None);
+        assert!(app.undo.is_none());
+        assert!(app.search_result.is_none());
+    }
+
+    #[test]
+    fn project_picker_starts_on_current_project_and_new_thread_defaults_to_it() {
+        let mut app = App::new();
+        let alpha = project("alpha", "C:\\alpha");
+        let beta = project("beta", "C:\\beta");
+        app.projects = vec![alpha.clone(), beta.clone()];
+        app.current_project_id = Some(alpha.id);
+        open_project_picker(&mut app);
+        assert_eq!(app.overlay, Overlay::Projects);
+        assert_eq!(app.project_selection, 0);
+
+        reset_new_thread(&mut app, None);
+        assert_eq!(app.new_thread.project, 0);
     }
 
     #[test]

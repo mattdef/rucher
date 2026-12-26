@@ -85,6 +85,10 @@ pub(super) fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
         row_threads.push(None);
     }
 
+    let project_name = app
+        .current_project()
+        .map(|project| project.name.as_str())
+        .unwrap_or("aucun projet");
     let title = Line::from(vec![
         Span::styled(
             " Threads ",
@@ -97,6 +101,7 @@ pub(super) fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(format!("{} ", app.threads.len()), app.theme.muted_style()),
+        Span::styled(format!("· {project_name} "), app.theme.muted_style()),
     ]);
     let mut block = pane_block(app, focused).title_top(title);
     block = if focused {

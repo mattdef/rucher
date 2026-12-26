@@ -3,7 +3,7 @@ source: crates/tui/src/lib.rs
 expression: render_snapshot(&mut app)
 ---
  ⬡ rucher  demo                                                                          fake-fast · auto   ● connecté
-╭ Threads 1 ─────────────────╮ ╭ Thread de test ──────────────── 2 messages ╮ ╭ Fichiers ──────────────────────────────╮
+╭ Threads 1 · demo ──────────╮ ╭ Thread de test ──────────────── 2 messages ╮ ╭ Fichiers ──────────────────────────────╮
 │   Actifs · 1               │ │ ● Vous                                     │ │ src/lib.rs                             │
 │ ▎ ○ Thread de test         │ │ ▎ Ajoute un test                           │ │                                        │
 │                            │ │                                            │ │    1 │ fn main() {}                    │

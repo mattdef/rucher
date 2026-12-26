@@ -48,6 +48,10 @@ pub(super) async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
         app.overlay = Overlay::AddProject;
         return;
     }
+    if app.keymap.matches(Action::SwitchProject, key) {
+        open_project_picker(app);
+        return;
+    }
     if app.keymap.matches(Action::ThreadSettings, key) {
         open_thread_settings(app, client);
         return;

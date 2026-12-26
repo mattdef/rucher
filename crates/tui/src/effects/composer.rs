@@ -234,6 +234,7 @@ async fn execute_slash_command(app: &mut App, content: &str, client: &Client) {
     let mapped = match command {
         "/help" => Some("help"),
         "/new" => Some("new-thread"),
+        "/projet" | "/projects" => Some("projects"),
         "/diff" => Some(match argument.as_str() {
             "turn" => "diff-turn",
             "branch" => "diff-branch",
@@ -280,6 +281,7 @@ pub(super) async fn execute_command(app: &mut App, command: &str, client: &Clien
             app.new_project_path.clear();
             app.overlay = Overlay::AddProject;
         }
+        "projects" => open_project_picker(app),
         "thread-settings" => open_thread_settings(app, client),
         "queue" => {
             app.overlay = Overlay::Queue;

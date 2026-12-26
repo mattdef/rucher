@@ -5,9 +5,9 @@ use ratatui::layout::Rect;
 use ratatui::text::Line;
 use rucher_protocol::{
     ActivityEntry, CheckpointId, DeltaKind, DiffScope, DiffSummary, FileContent, FileEntry,
-    MessageAttachment, ModelInfo, ModelVariant, PermissionRequest, Project, ProviderInfo,
-    QueuedTurn, RunId, RuntimeMode, SettingsResult, SubagentInfo, TerminalInfo, ThreadDetail,
-    ThreadId, ThreadSearchResult, ThreadSummary,
+    MessageAttachment, ModelInfo, ModelVariant, PermissionRequest, Project, ProjectId,
+    ProviderInfo, QueuedTurn, RunId, RuntimeMode, SettingsResult, SubagentInfo, TerminalInfo,
+    ThreadDetail, ThreadId, ThreadSearchResult, ThreadSummary,
 };
 
 use crate::keymap::Keymap;
@@ -21,6 +21,7 @@ pub enum Overlay {
     Permission,
     Commit,
     AddProject,
+    Projects,
     Palette,
     Queue,
     ThreadSettings,
@@ -95,6 +96,7 @@ pub enum PaletteMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteItemKind {
     Command(&'static str),
+    Project(ProjectId),
     Thread(ThreadId),
     SearchHit(ThreadId, Option<rucher_protocol::MessageId>),
     SearchAll(String),
@@ -626,6 +628,10 @@ impl LayoutState {
 pub struct App {
     pub providers: Vec<ProviderInfo>,
     pub projects: Vec<Project>,
+    /// Projet dont les threads sont affichés dans la TUI.
+    pub current_project_id: Option<ProjectId>,
+    /// Ligne sélectionnée dans le sélecteur de projet (`Overlay::Projects`).
+    pub project_selection: usize,
     pub threads: Vec<ThreadSummary>,
     pub detail: Option<ThreadDetail>,
     pub selected: usize,
@@ -697,6 +703,8 @@ impl App {
         Self {
             providers: Vec::new(),
             projects: Vec::new(),
+            current_project_id: None,
+            project_selection: 0,
             threads: Vec::new(),
             detail: None,
             selected: 0,
@@ -759,8 +767,56 @@ impl App {
         }
     }
 
+    pub fn current_project(&self) -> Option<&Project> {
+        let id = self.current_project_id?;
+        self.projects.iter().find(|project| project.id == id)
+    }
+
+    pub fn current_project_index(&self) -> Option<usize> {
+        let id = self.current_project_id?;
+        self.projects.iter().position(|project| project.id == id)
+    }
+
     pub fn selected_thread(&self) -> Option<ThreadSummary> {
         self.threads.get(self.selected).cloned()
+    }
+
+    /// Réinitialise l'état lié au projet/thread courant lors d'un changement de projet.
+    pub fn reset_project_context(&mut self) {
+        self.selected = 0;
+        self.marked.clear();
+        self.search_result = None;
+        self.pending_permission = None;
+        self.detail = None;
+        self.queue.clear();
+        self.queue_selected = 0;
+        self.queue_edit_run = None;
+        self.composer.clear();
+        self.composer.chips.clear();
+        self.transcript.follow = true;
+        self.transcript.scroll = 0;
+        self.transcript.max_scroll = 0;
+        self.transcript.search = None;
+        self.transcript.search_index = 0;
+        self.activity.entries.clear();
+        self.activity.selected = 0;
+        self.files = Default::default();
+        self.diff = Default::default();
+        self.terminals = Default::default();
+        self.terminals.parsers.clear();
+        self.message_actions = MessageActionsState::default();
+        self.checkpoints.selected = 0;
+        self.streaming.clear();
+        self.thinking.clear();
+        self.pending_streaming.clear();
+        self.pending_thinking.clear();
+        self.stream_render_cache.clear();
+        self.render_cache.clear();
+        self.undo = None;
+        self.panel = Panel::None;
+        if self.focus == Focus::Panel {
+            self.focus = Focus::Composer;
+        }
     }
 
     /// Bufferise un delta de streaming (appliqué au prochain tick).

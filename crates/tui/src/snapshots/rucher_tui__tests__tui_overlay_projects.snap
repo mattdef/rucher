@@ -1,0 +1,40 @@
+---
+source: crates/tui/src/lib.rs
+expression: render_snapshot(&mut app)
+---
+ ⬡ rucher  demo                                                                          fake-fast · auto   ● connecté
+╭ Threads 1 · demo ──────────╮ ╭ Thread de test ─────────────────────────────────────────────────────────── 2 messages ╮
+│   Actifs · 1               │ │ ● Vous                                                                                │
+│ ▎ ○ Thread de test         │ │ ▎ Ajoute un test                                                                      │
+│                            │ │                                                                                       │
+│                            │ │ ✦ Assistant   120↓ 48↑                                                                │
+│                            │ │   Test ajouté.                                                                        │
+│                            │ │                                                                                       │
+│                            │ │   ╭─ rust ────────────────────────                                                    │
+│                            │ │   │ assert!(true);                                                                    │
+│                            │ │   ╰───────────────────────────────                                                    │
+│                            │ │                                                                                       │
+│                            │ │                                                                                       │
+│                            │ │                                                                                       │
+│                            │ │                                                                                       │
+│                            │ │                                                                                       │
+│           ╭ Projets (2) · courant : demo ────────────────────────────────────────────────────────────────╮           │
+│           │   ● demo  dépôt Git · D:\demo                                                                │           │
+│           │ ▎ ○ my-app  répertoire local · D:\Projects\my-app                                            │           │
+│           ╰ ↑↓ projet  Entrée basculer  Échap fermer ────────────────────────────────────────────────────╯           │
+│                            │ │                                                                                       │
+│                            │ │                                                                                       │
+│                            │ │                                                                                       │
+│                            │ │                                                                                       │
+│                            │ │                                                                                       │
+│                            │ │                                                                                       │
+╰ F4 threads · F6 composer ──╯ ╰ F5 focus  / rechercher ───────────────────────────────────────────────────────────────╯
+╭ File d'attente 1 ────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ▎ 1. Question en file                                                                                                │
+╰ Ctrl+Q gérer la file ────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+╭ Message ─────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Écrire un message…  (/ commandes, @fichier)                                                                          │
+╰ Entrée envoyer  Maj+Entrée nouvelle ligne ─────────────────────────────────────────────────────────── Ctrl+K palette ╯
+
+ ÉDITION   Prêt                                                                   Ctrl+N thread  Ctrl+K palette  ? aide

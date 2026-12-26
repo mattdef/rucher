@@ -222,7 +222,7 @@ pub(super) fn palette_view(app: &mut App) -> OverlayView {
         if items.is_empty() {
             lines.push(Line::from(Span::styled(
                 if app.palette.mode == PaletteMode::Search {
-                    "  Tapez une requête puis Entrée pour rechercher dans tous les threads."
+                    "  Tapez une requête puis Entrée pour rechercher dans le projet courant."
                 } else {
                     "  Aucun résultat"
                 },
@@ -271,7 +271,7 @@ pub(super) fn palette_view(app: &mut App) -> OverlayView {
         let mode_label = if app.palette.mode == PaletteMode::Commands {
             "Palette de commandes"
         } else {
-            "Recherche globale"
+            "Recherche du projet courant"
         };
         OverlayView {
             title: mode_label.to_owned(),
@@ -286,6 +286,89 @@ pub(super) fn palette_view(app: &mut App) -> OverlayView {
             fixed_width: Some(80),
             fixed_height: None,
             cursor: Some((query_w + 3, 0)),
+        }
+    }
+}
+
+pub(super) fn projects_view(app: &mut App) -> OverlayView {
+    let accent = app.theme.accent;
+    let bottom = |hints: &[(&str, &str)]| key_hints_spans(app, hints);
+    {
+        let total = app.projects.len();
+        let selected = app.project_selection.min(total.saturating_sub(1));
+        let max_rows = 12usize;
+        let start = if total <= max_rows {
+            0
+        } else {
+            selected.saturating_sub(max_rows / 2).min(total - max_rows)
+        };
+        let end = (start + max_rows).min(total);
+        let mut lines = Vec::new();
+        if total == 0 {
+            lines.push(Line::from(Span::styled(
+                " Aucun projet (Ctrl+P pour ajouter)",
+                app.theme.muted_style(),
+            )));
+        } else {
+            if start > 0 {
+                lines.push(Line::from(Span::styled(
+                    format!("   ↑ {start} projet(s) plus haut…"),
+                    app.theme.muted_style(),
+                )));
+            }
+            for (offset, project) in app.projects[start..end].iter().enumerate() {
+                let index = start + offset;
+                let is_current = app.current_project_id == Some(project.id);
+                let marker = if is_current { "● " } else { "○ " };
+                let marker_style = if is_current {
+                    Style::default().fg(app.theme.success)
+                } else {
+                    app.theme.muted_style()
+                };
+                let name_style = if is_current {
+                    Style::default()
+                        .fg(app.theme.text)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(app.theme.text)
+                };
+                let spans = vec![
+                    Span::styled(marker, marker_style),
+                    Span::styled(truncate_width(&project.name, 28), name_style),
+                    Span::styled(
+                        format!(
+                            "  {} · {}",
+                            App::project_kind(project),
+                            truncate_width(&project.path, 42)
+                        ),
+                        app.theme.muted_style(),
+                    ),
+                ];
+                lines.push(styled_selection_line(app, spans, 90, index == selected));
+            }
+            if end < total {
+                lines.push(Line::from(Span::styled(
+                    format!("   ↓ {} projet(s) plus bas…", total - end),
+                    app.theme.muted_style(),
+                )));
+            }
+        }
+        let current = app
+            .current_project()
+            .map(|project| project.name.as_str())
+            .unwrap_or("aucun");
+        OverlayView {
+            title: format!("Projets ({total}) · courant : {current}"),
+            border: accent,
+            lines,
+            bottom_hints: bottom(&[
+                ("↑↓", "projet"),
+                ("Entrée", "basculer"),
+                ("Échap", "fermer"),
+            ]),
+            fixed_width: Some(96),
+            fixed_height: None,
+            cursor: None,
         }
     }
 }

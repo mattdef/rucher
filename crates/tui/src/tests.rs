@@ -45,6 +45,7 @@ fn sample_app() -> App {
         created_at: 0,
         is_git: true,
     });
+    app.current_project_id = Some(app.projects[0].id);
     let thread_id = ThreadId::new();
     let summary = ThreadSummary {
         id: thread_id,
@@ -120,6 +121,7 @@ fn renders_main_layout_and_panels_without_panic() {
         Overlay::Permission,
         Overlay::Commit,
         Overlay::AddProject,
+        Overlay::Projects,
         Overlay::Palette,
         Overlay::Queue,
         Overlay::ThreadSettings,
@@ -152,7 +154,40 @@ fn palette_lists_commands_and_filters() {
     assert!(
         items
             .iter()
-            .any(|item| item.label.contains("Rechercher dans tous"))
+            .any(|item| item.label.contains("Rechercher dans le projet"))
+    );
+}
+
+#[test]
+fn palette_lists_projects_and_marks_current() {
+    let mut app = sample_app();
+    let other_id = ProjectId::new();
+    app.projects.push(Project {
+        id: other_id,
+        name: "other-app".to_owned(),
+        path: "D:\\Projects\\other-app".to_owned(),
+        created_at: 1,
+        is_git: false,
+    });
+    app.palette.query = "projet".to_owned();
+    let items = commands::palette_items(&app);
+    assert!(
+        items
+            .iter()
+            .any(|item| item.label.contains("demo") && item.label.contains("(courant)"))
+    );
+    assert!(items.iter().any(|item| item.label.contains("other-app")));
+
+    app.palette.query = "other-app".to_owned();
+    let items = commands::palette_items(&app);
+    assert!(items.iter().any(
+        |item| matches!(item.kind, crate::state::PaletteItemKind::Project(id) if id == other_id)
+    ));
+    assert!(
+        !items
+            .iter()
+            .any(|item| matches!(item.kind, crate::state::PaletteItemKind::Thread(_))),
+        "le thread du projet courant ne doit pas correspondre à la requête"
     );
 }
 
@@ -166,6 +201,10 @@ fn keymap_defaults_and_remap() {
     assert!(keymap.matches(
         Action::NewThread,
         KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL)
+    ));
+    assert!(keymap.matches(
+        Action::SwitchProject,
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL)
     ));
 }
 
@@ -529,6 +568,17 @@ fn snapshots_new_screens() {
     app.overlay = Overlay::MessageActions;
     app.message_actions = Default::default();
     insta::assert_snapshot!("tui_overlay_message_actions", render_snapshot(&mut app));
+
+    app.overlay = Overlay::Projects;
+    app.projects.push(Project {
+        id: ProjectId::new(),
+        name: "my-app".to_owned(),
+        path: "D:\\Projects\\my-app".to_owned(),
+        created_at: 1,
+        is_git: false,
+    });
+    app.project_selection = 1;
+    insta::assert_snapshot!("tui_overlay_projects", render_snapshot(&mut app));
 }
 
 #[test]

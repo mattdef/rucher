@@ -143,7 +143,8 @@ Les réglages d'interface sont locaux au client, dans `~/.config/rucher/` (surch
 `RUCHER_CONFIG_DIR`) :
 
 - `keybindings.toml` : `[keys]` associe un nom d'action à une touche, par ex.
-  `palette = "ctrl+k"`, `newThread = "ctrl+n"`, `newline = "shift+enter"`, `diff = "d"`.
+  `palette = "ctrl+k"`, `newThread = "ctrl+n"`, `switchProject = "ctrl+e"`,
+  `newline = "shift+enter"`, `diff = "d"`.
   Par défaut `newline` est `shift+enter` (`Ctrl+Entrée` et `Alt+Entrée` fonctionnent aussi).
   Les noms d'actions sont listés dans l'aide (`?`) et dans `crates/tui/src/keymap.rs`.
 - `theme.toml` : couleurs `accent`, `purple`, `success`, `warning`, `error`, `muted`, `border`,

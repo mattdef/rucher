@@ -27,9 +27,11 @@ rucher project list                      # liste les projets (type git/local)
 ```
 
 `rucher` sans sous-commande démarre le serveur local s'il n'y en a pas déjà un (sinon
-s'attache au serveur existant via `~/.rucher/server.json`) puis ouvre la TUI. Un projet
-peut aussi être ajouté directement dans la TUI avec `Ctrl+P` (saisie du chemin d'un dépôt
-Git **ou d'un répertoire local**).
+s'attache au serveur existant via `~/.rucher/server.json`) puis ouvre la TUI. Le répertoire
+courant de lancement est enregistré comme projet par défaut (racine Git si dépôt) et
+devient le projet courant ; `Ctrl+E` permet de changer de projet, et seuls les threads du
+projet courant sont affichés. Un projet peut aussi être ajouté directement dans la TUI
+avec `Ctrl+P` (saisie du chemin d'un dépôt Git **ou d'un répertoire local**).
 
 - **Dépôt Git** : worktree par thread optionnel (`Ctrl+N`), checkpoints/rollback, diff,
   commit, push et PR disponibles.

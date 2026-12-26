@@ -34,7 +34,8 @@ pub async fn run_attach(addr: &str, token: &str) -> Result<(), Box<dyn std::erro
     let mut app = App::new();
     let (catalog_tx, mut catalog_rx) = mpsc::unbounded_channel::<CatalogFetch>();
     app.catalog_tx = Some(catalog_tx);
-    effects::reload(&mut app, &client).await;
+    let startup_dir = std::env::current_dir().ok();
+    effects::start(&mut app, &client, startup_dir.as_deref()).await;
     effects::load_settings(&mut app, &client).await;
 
     let reconnect_client = client.clone();

@@ -187,11 +187,33 @@ pub(super) async fn handle_new_thread_key(app: &mut App, key: KeyEvent, client: 
             {
                 Ok(value) => match serde_json::from_value::<ThreadDetail>(value) {
                     Ok(detail) => {
-                        app.threads.push(detail.summary.clone());
-                        app.selected = app.threads.len() - 1;
-                        app.detail = Some(detail);
-                        app.queue.clear();
-                        app.activity.entries.clear();
+                        if app.current_project_id == Some(project.id) {
+                            app.threads.push(detail.summary.clone());
+                            app.selected = app.threads.len() - 1;
+                            app.detail = Some(detail);
+                            app.queue.clear();
+                            app.activity.entries.clear();
+                        } else {
+                            let threads = match fetch_project_threads(client, Some(project.id))
+                                .await
+                            {
+                                Ok(mut threads) => {
+                                    if !threads.iter().any(|thread| thread.id == detail.summary.id)
+                                    {
+                                        threads.insert(0, detail.summary.clone());
+                                    }
+                                    threads
+                                }
+                                Err(_) => vec![detail.summary.clone()],
+                            };
+                            adopt_project_threads(
+                                app,
+                                project.id,
+                                threads,
+                                Some(detail.summary.id),
+                            );
+                            app.detail = Some(detail);
+                        }
                         app.overlay = Overlay::None;
                         app.composer.clear();
                         app.composer.chips.clear();

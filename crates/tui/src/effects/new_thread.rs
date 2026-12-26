@@ -15,11 +15,23 @@ pub(super) fn apply_added_project(app: &mut App, project: Project) -> usize {
         .unwrap_or_else(|| app.projects.len().saturating_sub(1))
 }
 
+pub(super) fn open_project_picker(app: &mut App) {
+    if app.projects.is_empty() {
+        app.error("Aucun projet : Ctrl+P pour ajouter");
+        return;
+    }
+    app.project_selection = app.current_project_index().unwrap_or(0);
+    app.overlay = Overlay::Projects;
+}
+
 /// Réinitialise le formulaire de nouveau thread pour un projet donné (ou le
-/// projet le plus récent par défaut) et applique les paramètres par défaut.
+/// projet courant par défaut) et applique les paramètres par défaut.
 pub(super) fn reset_new_thread(app: &mut App, project: Option<usize>) {
     app.new_thread = Default::default();
-    app.new_thread.project = project.unwrap_or_else(|| app.projects.len().saturating_sub(1));
+    app.new_thread.project = project.unwrap_or_else(|| {
+        app.current_project_index()
+            .unwrap_or_else(|| app.projects.len().saturating_sub(1))
+    });
     app.new_thread_models.clear();
     app.new_thread.request_id = app.catalog_request_id.wrapping_add(1);
     if let Some(result) = app.settings.result.clone() {
@@ -64,7 +76,7 @@ pub(super) fn open_new_thread(app: &mut App, client: &Client) {
         app.overlay = Overlay::AddProject;
         app.info("Aucun projet : ajoutez un répertoire local ou un dépôt Git");
     } else {
-        open_new_thread_with_project(app, client, None);
+        open_new_thread_with_project(app, client, app.current_project_index());
     }
 }
 
