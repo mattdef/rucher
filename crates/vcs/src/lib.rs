@@ -137,13 +137,16 @@ impl Vcs {
             .join(thread_id.to_string())
     }
 
+    /// Nom de branche dédié au thread : `rucher/<thread-id>` complet.
+    ///
+    /// Pas de préfixe raccourci : les 8 premiers caractères d'un UUID v7 sont
+    /// le préfixe temporel (même valeur pour tous les threads créés dans la même
+    /// minute), ce qui faisait entrer en collision deux worktrees du même dépôt.
     fn branch_name(thread_id: ThreadId) -> String {
-        let full = thread_id.to_string();
-        let short: String = full.chars().take(8).collect();
-        format!("rucher/{short}")
+        format!("rucher/{thread_id}")
     }
 
-    /// Crée un worktree dédié au thread sur la branche `rucher/<short-id>`.
+    /// Crée un worktree dédié au thread sur la branche `rucher/<thread-id>`.
     pub async fn create_worktree(
         &self,
         project: &Project,

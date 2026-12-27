@@ -52,8 +52,7 @@ async fn project_worktree_diff_commit_and_archive() {
     let thread_id = ThreadId::new();
 
     let worktree = vcs.create_worktree(&project, thread_id).await.unwrap();
-    let short: String = thread_id.to_string().chars().take(8).collect();
-    assert_eq!(worktree.branch, format!("rucher/{short}"));
+    assert_eq!(worktree.branch, format!("rucher/{thread_id}"));
     let wt = Path::new(&worktree.path);
     assert!(wt.join("README.md").exists());
     assert_eq!(
@@ -142,6 +141,46 @@ async fn checkpoint_is_captured_on_hidden_ref_and_restores_tracked_files() {
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn threads_sharing_uuidv7_timestamp_prefix_get_distinct_worktrees() {
+    let repo = init_repo();
+    let worktrees = TempDir::new().unwrap();
+    let vcs = Vcs::new(worktrees.path());
+    let project = project_for(&vcs, &repo).await;
+    // Deux UUID v7 de la même fenêtre temporelle partagent leurs 8 premiers
+    // caractères : les branches de worktree doivent malgré tout être uniques.
+    let first: ThreadId = "0190a5c0-0000-7000-8000-000000000001".parse().unwrap();
+    let second: ThreadId = "0190a5c0-0000-7000-8000-000000000002".parse().unwrap();
+    assert_eq!(&first.to_string()[..8], &second.to_string()[..8]);
+
+    let first_tree = vcs
+        .create_worktree(&project, first)
+        .await
+        .expect("worktree du premier thread");
+    let second_tree = vcs
+        .create_worktree(&project, second)
+        .await
+        .expect("worktree du second thread");
+    assert_ne!(first_tree.branch, second_tree.branch);
+    assert_eq!(first_tree.branch, format!("rucher/{first}"));
+    assert_eq!(second_tree.branch, format!("rucher/{second}"));
+    assert_ne!(first_tree.path, second_tree.path);
+    assert_eq!(
+        git(
+            Path::new(&first_tree.path),
+            &["rev-parse", "--abbrev-ref", "HEAD"]
+        ),
+        first_tree.branch
+    );
+    assert_eq!(
+        git(
+            Path::new(&second_tree.path),
+            &["rev-parse", "--abbrev-ref", "HEAD"]
+        ),
+        second_tree.branch
     );
 }
 
