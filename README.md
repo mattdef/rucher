@@ -55,7 +55,7 @@ apps/rucher        binaire unique (serve, attach, pair, doctor, setup)
 crates/protocol    JSON-RPC 2.0 versionné (v2) et DTOs partagés
 crates/core        domaine pur : ThreadState, Command, decide, Event, Effect
 crates/store       SQLite (WAL, migrations, projections, outbox, rétention)
-crates/providers   capacités, registre, fake, ACP, Codex, supervision, JSON-RPC stdio
+crates/providers   capacités, registre, fake, ACP (OpenCode, Vibe, Antigravity), Codex, supervision, JSON-RPC stdio
 crates/vcs         git/gh : worktrees, diff, commit/push/PR, checkpoints/rollback
 crates/server      orchestrateur, workers d'effets, runtime providers, VCS, RPC/auth
 crates/client      client WebSocket asynchrone (notifications, reconnexion)
@@ -83,10 +83,10 @@ Prérequis : Rust stable `1.99.1` (épinglé par `rust-toolchain.toml` et lu par
 
 ## État / limites connues
 
-- Version `0.2.0` : protocole v2, TUI parité cœur, providers ACP (OpenCode, Mistral Vibe)
-  et Codex avec catalogue dynamique, sous-agents et stderr dans l'activité, rollback
-  conversationnel natif Codex, rewind ACP par reconstruction de contexte borné, terminal
-  PTY serveur.
+- Version `0.2.0` : protocole v2, TUI parité cœur, providers ACP (OpenCode, Mistral Vibe,
+  Google Antigravity via `agy acp`) et Codex avec catalogue dynamique, sous-agents et stderr
+  dans l'activité, rollback conversationnel natif Codex, rewind ACP par reconstruction de
+  contexte borné, terminal PTY serveur.
 - Expérience : streaming throttlé (deltas bufferisés au tick 120 ms + cache Markdown par
   run), ouverture externe des fichiers (`o` dans le panneau Fichiers), aide contextuelle et
   rechargement à chaud de `theme.toml`/`keybindings.toml`, `rucher setup` (config

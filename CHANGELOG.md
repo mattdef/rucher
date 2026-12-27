@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased
+
+- Provider `antigravity` (`[providers.antigravity]`) : pilotage d'Antigravity CLI via
+  `agy acp` (ACP v1 sur stdio). Résolution `agy` (`config > PATH > %LOCALAPPDATA%\agy\bin\agy.exe`
+  ou `~/.local/bin/agy`), args par défaut `["acp"]`, `AGY_CLI_DISABLE_AUTO_UPDATE=true` posé sur
+  les processus enfants. Catalogue dynamique (`configOptions` `model` / `thought_level`, options
+  groupées) et modes en repli sûr (`ReadOnly → plan` exigé, `AutoAcceptEdits → accept-edits`,
+  `Auto → auto` sinon `default` averti, `FullAccess` opt-in via
+  `--dangerously-skip-permissions`). Reprise `session/resume` → `session/load` → `session/new`
+  (repli uniquement sur session introuvable), authentification `agy login` / `GEMINI_API_KEY`
+  (repli `authenticate("gemini-api-key")`, méthode `type: "terminal"` jamais appelée, jamais de
+  secret en JSON), `session/close` best-effort, usage tokens mappé, message actionnable en cas
+  d'auth requise (`-32000`). ACP : `_meta` OpenCode limité au flavor OpenCode, `tool_call_update`
+  `cancelled`, contenus en tableau/diff, options `select` groupées, `initialize` sans extension
+  `subagents` pour Antigravity, `initialize` lu (`loadSession`/`sessionCapabilities.resume`/`close`).
+- `rucher doctor` / `rucher setup` : détection Antigravity, auth (clé API, ADC,
+  `agy login --status` borné à 5 s, codes inconnus classés `unchecked`), suggestions
+  d'installation, `[providers.antigravity]` généré.
+- Rollback de checkpoint : capacité `conversation_rollback` évaluée sur le provider courant du
+  registre (corrige un booléen obsolète après `thread.update` entre providers de capacités
+  différentes).
+- Git : les branches de worktree utilisent l'identifiant complet du thread
+  (`rucher/<thread-id>`) au lieu de ses 8 premiers caractères. Les UUID v7 partageant leur
+  préfixe temporel, deux threads créés dans la même minute dans un même dépôt entraient en
+  collision (`git worktree add` en échec) ; les worktrees existants conservent leur branche
+  enregistrée.
+- Tests : fixtures ACP Antigravity (modes, `thought_level`, reprise, auth, catalogue), test
+  processus réel via `rucher-supervise-helper acp`, test RPC de changement de provider +
+  rollback, sondes réelles `#[ignore]` et `scripts/real-provider-smoke.sh` (SKIP propre si
+  `agy` absent/non authentifié). Validé sur Windows avec Antigravity CLI 1.6.4 (OAuth Google) :
+  handshake, catalogue (`gemini-helium`, `gemini-4-hydrogen` avec variants `low`→`xhigh`),
+  tour simple, outil/permission PowerShell, reprise stricte inter-processus (`session/resume`).
+
 ## 0.1.0
 
 - Workspace Rust `rucher` : protocole JSON-RPC 2.0 versionné, domaine pur event-sourced, store SQLite (WAL, projections, outbox à deux voies, rétention du journal, récupération au redémarrage).

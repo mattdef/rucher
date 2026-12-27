@@ -154,6 +154,9 @@ async fn fixture_streams_updates_tools_and_permission_request() {
         tx,
         &params(None),
         "acp-default",
+        AcpFlavor::Generic,
+        None,
+        false,
     )
     .await
     .unwrap();
@@ -228,7 +231,10 @@ async fn fixture_uses_session_load_when_resume_id_is_set() {
         assert_eq!(init["method"], "initialize");
         write_json(
             &mut agent_out,
-            &json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}),
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{
+                "protocolVersion":1,
+                "agentCapabilities":{"loadSession":true}
+            }}),
         )
         .await;
         let load = read_json(&mut agent_lines).await;
@@ -251,6 +257,9 @@ async fn fixture_uses_session_load_when_resume_id_is_set() {
         tx,
         &params(Some("sess-existante")),
         "acp-default",
+        AcpFlavor::Generic,
+        None,
+        false,
     )
     .await
     .unwrap();
@@ -265,7 +274,10 @@ async fn fixture_ignores_session_load_replay_notifications() {
         let init = read_json(&mut agent_lines).await;
         write_json(
             &mut agent_out,
-            &json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}),
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{
+                "protocolVersion":1,
+                "agentCapabilities":{"loadSession":true}
+            }}),
         )
         .await;
 
@@ -314,6 +326,9 @@ async fn fixture_ignores_session_load_replay_notifications() {
         tx,
         &params(Some("sess-reprise")),
         "acp-default",
+        AcpFlavor::Generic,
+        None,
+        false,
     )
     .await
     .unwrap();
@@ -355,7 +370,10 @@ async fn fixture_falls_back_to_session_new_when_load_fails() {
         let init = read_json(&mut agent_lines).await;
         write_json(
             &mut agent_out,
-            &json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}),
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{
+                "protocolVersion":1,
+                "agentCapabilities":{"loadSession":true}
+            }}),
         )
         .await;
         let load = read_json(&mut agent_lines).await;
@@ -387,6 +405,9 @@ async fn fixture_falls_back_to_session_new_when_load_fails() {
         tx,
         &params(Some("sess-old")),
         "acp-default",
+        AcpFlavor::Generic,
+        None,
+        false,
     )
     .await
     .expect("repli session/new");
@@ -426,6 +447,9 @@ async fn fixture_connection_closed_mid_turn_emits_turn_failed() {
         tx,
         &params(None),
         "acp-default",
+        AcpFlavor::Generic,
+        None,
+        false,
     )
     .await
     .unwrap();
@@ -484,6 +508,9 @@ async fn fixture_cancel_sends_session_cancel_and_suppresses_completion() {
         tx,
         &params(None),
         "acp-default",
+        AcpFlavor::Generic,
+        None,
+        false,
     )
     .await
     .unwrap();
@@ -1004,6 +1031,9 @@ async fn fixture_applies_model_variant_and_mode() {
         tx,
         &session_params,
         "acp-default",
+        AcpFlavor::Generic,
+        None,
+        false,
     )
     .await
     .unwrap();
@@ -1071,10 +1101,15 @@ async fn fixture_probe_catalog_lists_models_and_variants() {
         client,
         incoming: _incoming,
     } = connection(client_stream);
-    let (models, session_id) =
-        probe_catalog_session(&client, std::path::Path::new("/tmp/projet-test"))
-            .await
-            .unwrap();
+    let (models, session_id) = probe_catalog_session(
+        &client,
+        std::path::Path::new("/tmp/projet-test"),
+        AcpFlavor::Generic,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
     assert_eq!(session_id.as_deref(), Some("sess-probe"));
     assert_eq!(models.len(), 2);
     assert_eq!(models[0].id, "prov/a");
@@ -1096,6 +1131,790 @@ async fn fixture_probe_catalog_lists_models_and_variants() {
             .collect::<Vec<_>>(),
         vec![("low", "Low"), ("max", "Max")]
     );
+    agent.await.unwrap();
+}
+
+fn antigravity_initialize_result() -> Value {
+    json!({
+        "protocolVersion": 1,
+        "agentCapabilities": {
+            "loadSession": true,
+            "sessionCapabilities": {"resume": {}, "close": {}}
+        },
+        "authMethods": [
+            {"id": "oauth-personal", "name": "Continue with Google"},
+            {"id": "gemini-api-key", "name": "Gemini API key"}
+        ]
+    })
+}
+
+fn antigravity_params(resume_id: Option<&str>) -> StartSessionParams {
+    let mut params = params(resume_id);
+    params.model_id = "antigravity-default".to_owned();
+    params
+}
+
+#[test]
+fn antigravity_provider_capabilities_follow_safe_mode_mapping() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let exe = dir
+        .path()
+        .join(if cfg!(windows) { "agy.exe" } else { "agy" });
+    std::fs::write(&exe, b"stub").unwrap();
+    let program = exe.to_string_lossy().into_owned();
+
+    let provider = AcpProvider::antigravity(program.clone(), Vec::new());
+    let info = provider.info();
+    assert_eq!(info.id, "antigravity");
+    assert_eq!(info.name, "Google Antigravity");
+    assert!(info.available);
+    assert!(info.capabilities.resume);
+    assert!(!info.capabilities.conversation_rollback);
+    assert!(!info.capabilities.subagents);
+    assert_eq!(info.capabilities.models[0].id, "antigravity-default");
+    assert_eq!(
+        info.capabilities.permission_modes,
+        vec![
+            RuntimeMode::ReadOnly,
+            RuntimeMode::AutoAcceptEdits,
+            RuntimeMode::Auto
+        ]
+    );
+    assert_eq!(provider.args, vec!["acp".to_owned()]);
+    assert!(
+        provider
+            .extra_env
+            .iter()
+            .any(|(key, value)| key == "AGY_CLI_DISABLE_AUTO_UPDATE" && value == "true")
+            || std::env::var_os("AGY_CLI_DISABLE_AUTO_UPDATE").is_some()
+    );
+
+    let bypass = AcpProvider::antigravity(
+        program,
+        vec![
+            "acp".to_owned(),
+            "--dangerously-skip-permissions".to_owned(),
+        ],
+    );
+    assert_eq!(
+        bypass.info().capabilities.permission_modes,
+        vec![
+            RuntimeMode::ReadOnly,
+            RuntimeMode::AutoAcceptEdits,
+            RuntimeMode::Auto,
+            RuntimeMode::FullAccess
+        ]
+    );
+}
+
+#[test]
+fn auth_required_discriminates_transport_closed_errors() {
+    assert!(is_auth_required(&JsonRpcError {
+        code: -32000,
+        message: "Authentication required".to_owned(),
+        data: None,
+    }));
+    assert!(!is_auth_required(&JsonRpcError::closed()));
+    assert!(!is_auth_required(&JsonRpcError::timeout(
+        "session/new",
+        Duration::from_secs(1)
+    )));
+    assert!(!is_auth_required(&JsonRpcError {
+        code: -32602,
+        message: "Session not found".to_owned(),
+        data: None,
+    }));
+}
+
+#[tokio::test]
+async fn fixture_antigravity_applies_model_thought_level_and_mode() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        assert_eq!(init["method"], "initialize");
+        assert_eq!(init["params"]["protocolVersion"], 1);
+        assert!(
+            init["params"]["clientCapabilities"]
+                .get("subagents")
+                .is_none(),
+            "l'extension subagents ne doit pas être annoncée à Antigravity"
+        );
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result": antigravity_initialize_result()}),
+        )
+        .await;
+
+        let new = read_json(&mut agent_lines).await;
+        assert_eq!(new["method"], "session/new");
+        write_json(
+            &mut agent_out,
+            &json!({
+                "jsonrpc":"2.0","id":new["id"],"result":{
+                    "sessionId":"sess-ag",
+                    "configOptions":[
+                        {"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-flash","options":[
+                            {"group":"gemini","name":"Gemini","options":[
+                                {"value":"gemini-pro","name":"Gemini Pro"},
+                                {"value":"gemini-flash","name":"Gemini Flash"}
+                            ]}
+                        ]},
+                        {"id":"thought_level","name":"Thinking level","type":"select","currentValue":"Low","options":[
+                            {"value":"Low","name":"Low"},
+                            {"value":"High","name":"High"}
+                        ]},
+                        {"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"plan","options":[
+                            {"value":"default","name":"Default"},
+                            {"value":"accept-edits","name":"Accept edits"},
+                            {"value":"auto","name":"Auto"},
+                            {"value":"plan","name":"Plan"}
+                        ]}
+                    ]
+                }}
+            ),
+        )
+        .await;
+
+        let set_model = read_json(&mut agent_lines).await;
+        assert_eq!(set_model["method"], "session/set_config_option");
+        assert_eq!(set_model["params"]["configId"], "model");
+        assert_eq!(set_model["params"]["value"], "gemini-pro");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_model["id"],"result":{"configOptions":[
+                {"id":"model","category":"model","type":"select","currentValue":"gemini-pro","options":[
+                    {"value":"gemini-pro","name":"Gemini Pro"},
+                    {"value":"gemini-flash","name":"Gemini Flash"}
+                ]},
+                {"id":"thought_level","type":"select","currentValue":"Low","options":[
+                    {"value":"Max","name":"Max"},
+                    {"value":"High","name":"High"}
+                ]},
+                {"id":"mode","category":"mode","type":"select","currentValue":"plan","options":[
+                    {"value":"default","name":"Default"},
+                    {"value":"accept-edits","name":"Accept edits"},
+                    {"value":"auto","name":"Auto"},
+                    {"value":"plan","name":"Plan"}
+                ]}
+            ]}}),
+        )
+        .await;
+
+        let set_level = read_json(&mut agent_lines).await;
+        assert_eq!(set_level["method"], "session/set_config_option");
+        assert_eq!(set_level["params"]["configId"], "thought_level");
+        assert_eq!(set_level["params"]["value"], "High");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_level["id"],"result":{"configOptions":[
+                {"id":"mode","category":"mode","type":"select","currentValue":"plan","options":[
+                    {"value":"default","name":"Default"},
+                    {"value":"auto","name":"Auto"},
+                    {"value":"plan","name":"Plan"}
+                ]}
+            ]}}),
+        )
+        .await;
+
+        let set_mode = read_json(&mut agent_lines).await;
+        assert_eq!(set_mode["method"], "session/set_config_option");
+        assert_eq!(set_mode["params"]["configId"], "mode");
+        assert_eq!(set_mode["params"]["value"], "auto");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_mode["id"],"result":{"configOptions":[]}}),
+        )
+        .await;
+
+        let cancel = read_json(&mut agent_lines).await;
+        assert_eq!(cancel["method"], "session/cancel");
+        let close = read_json(&mut agent_lines).await;
+        assert_eq!(close["method"], "session/close");
+        assert_eq!(close["params"]["sessionId"], "sess-ag");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":close["id"],"result":{}}),
+        )
+        .await;
+    });
+
+    let mut session_params = antigravity_params(None);
+    session_params.model_id = "gemini-pro".to_owned();
+    session_params.model_variant = Some("High".to_owned());
+    session_params.runtime_mode = RuntimeMode::Auto;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &session_params,
+        "antigravity-default",
+        AcpFlavor::Antigravity,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.resume_id().as_deref(), Some("sess-ag"));
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_antigravity_auto_falls_back_to_default_when_unavailable() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result": antigravity_initialize_result()}),
+        )
+        .await;
+        let new = read_json(&mut agent_lines).await;
+        assert_eq!(new["method"], "session/new");
+        write_json(
+            &mut agent_out,
+            &json!({
+                "jsonrpc":"2.0","id":new["id"],"result":{
+                    "sessionId":"sess-ag",
+                    "configOptions":[
+                        {"id":"mode","category":"mode","type":"select","currentValue":"plan","options":[
+                            {"value":"plan","name":"Plan"},
+                            {"value":"default","name":"Default"},
+                            {"value":"accept-edits","name":"Accept edits"}
+                        ]}
+                    ]
+                }}
+            ),
+        )
+        .await;
+        let set_mode = read_json(&mut agent_lines).await;
+        assert_eq!(set_mode["method"], "session/set_config_option");
+        assert_eq!(set_mode["params"]["configId"], "mode");
+        assert_eq!(set_mode["params"]["value"], "default");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_mode["id"],"result":{"configOptions":[]}}),
+        )
+        .await;
+        let cancel = read_json(&mut agent_lines).await;
+        assert_eq!(cancel["method"], "session/cancel");
+        let close = read_json(&mut agent_lines).await;
+        assert_eq!(close["method"], "session/close");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":close["id"],"result":{}}),
+        )
+        .await;
+    });
+
+    let mut session_params = antigravity_params(None);
+    session_params.runtime_mode = RuntimeMode::Auto;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &session_params,
+        "antigravity-default",
+        AcpFlavor::Antigravity,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    match next_event(&mut rx).await {
+        ProviderEvent::Stderr(message) => {
+            assert!(message.contains("auto"), "{message}");
+            assert!(message.contains("default"), "{message}");
+        }
+        other => panic!("avertissement Stderr attendu, reçu: {other:?}"),
+    }
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_antigravity_readonly_requires_plan() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result": antigravity_initialize_result()}),
+        )
+        .await;
+        let new = read_json(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":new["id"],"result":{
+                "sessionId":"sess-ag",
+                "configOptions":[{"id":"mode","category":"mode","type":"select","currentValue":"default","options":[
+                    {"value":"default"},{"value":"auto"}
+                ]}]
+            }}),
+        )
+        .await;
+    });
+    let mut session_params = antigravity_params(None);
+    session_params.runtime_mode = RuntimeMode::ReadOnly;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let error = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &session_params,
+        "antigravity-default",
+        AcpFlavor::Antigravity,
+        None,
+        false,
+    )
+    .await
+    .err()
+    .expect("plan requis en lecture seule");
+    assert!(error.to_string().contains("plan"), "{error}");
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_antigravity_prefers_session_resume_without_replay() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result": antigravity_initialize_result()}),
+        )
+        .await;
+        let resume = read_json(&mut agent_lines).await;
+        assert_eq!(resume["method"], "session/resume");
+        assert_eq!(resume["params"]["sessionId"], "sess-ag-keep");
+        assert_eq!(resume["params"]["cwd"], "/tmp/projet-test");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":resume["id"],"result":{}}),
+        )
+        .await;
+        // Aucun set_config_option : une réponse sans `configOptions` est tolérée
+        // et ne provoque pas de repli sur une nouvelle session.
+        let cancel = read_json(&mut agent_lines).await;
+        assert_eq!(cancel["method"], "session/cancel");
+        assert_eq!(cancel["params"]["sessionId"], "sess-ag-keep");
+        let close = read_json(&mut agent_lines).await;
+        assert_eq!(close["method"], "session/close");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":close["id"],"result":{}}),
+        )
+        .await;
+    });
+    let mut session_params = antigravity_params(Some("sess-ag-keep"));
+    session_params.model_id = "gemini-pro".to_owned();
+    session_params.model_variant = Some("High".to_owned());
+    session_params.runtime_mode = RuntimeMode::Auto;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &session_params,
+        "antigravity-default",
+        AcpFlavor::Antigravity,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.resume_id().as_deref(), Some("sess-ag-keep"));
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_antigravity_load_missing_configoptions_keeps_resume_id() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{
+                "protocolVersion":1,
+                "agentCapabilities":{"loadSession":true}
+            }}),
+        )
+        .await;
+        let load = read_json(&mut agent_lines).await;
+        assert_eq!(load["method"], "session/load");
+        assert_eq!(load["params"]["sessionId"], "sess-ag-load");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":load["id"],"result":{}}),
+        )
+        .await;
+        let cancel = read_json(&mut agent_lines).await;
+        assert_eq!(cancel["method"], "session/cancel");
+        let close = read_json(&mut agent_lines).await;
+        assert_eq!(close["method"], "session/close");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":close["id"],"result":{}}),
+        )
+        .await;
+    });
+    let mut session_params = antigravity_params(Some("sess-ag-load"));
+    session_params.model_id = "gemini-pro".to_owned();
+    session_params.model_variant = Some("High".to_owned());
+    session_params.runtime_mode = RuntimeMode::Auto;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &session_params,
+        "antigravity-default",
+        AcpFlavor::Antigravity,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.resume_id().as_deref(), Some("sess-ag-load"));
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_antigravity_auth_required_is_actionable() {
+    for resume_id in [None, Some("sess-old")] {
+        let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+        let agent = tokio::spawn(async move {
+            let init = read_json(&mut agent_lines).await;
+            write_json(
+                &mut agent_out,
+                &json!({"jsonrpc":"2.0","id":init["id"],"result": antigravity_initialize_result()}),
+            )
+            .await;
+            let open = read_json(&mut agent_lines).await;
+            if resume_id.is_some() {
+                assert_eq!(open["method"], "session/resume");
+            } else {
+                assert_eq!(open["method"], "session/new");
+            }
+            write_json(
+                &mut agent_out,
+                &json!({
+                    "jsonrpc":"2.0","id":open["id"],
+                    "error":{"code":-32000,"message":"Authentication required"}
+                }),
+            )
+            .await;
+        });
+        let session_params = antigravity_params(resume_id);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let error = AcpSession::connect(
+            connection(client_stream),
+            None,
+            tx,
+            &session_params,
+            "antigravity-default",
+            AcpFlavor::Antigravity,
+            None,
+            false,
+        )
+        .await
+        .err()
+        .expect("authentification requise");
+        let message = error.to_string();
+        assert!(message.contains("agy login"), "{message}");
+        agent.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn fixture_antigravity_api_key_env_auth_retry() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result": antigravity_initialize_result()}),
+        )
+        .await;
+        let first_new = read_json(&mut agent_lines).await;
+        assert_eq!(first_new["method"], "session/new");
+        write_json(
+            &mut agent_out,
+            &json!({
+                "jsonrpc":"2.0","id":first_new["id"],
+                "error":{"code":-32000,"message":"Authentication required"}
+            }),
+        )
+        .await;
+        let auth = read_json(&mut agent_lines).await;
+        assert_eq!(auth["method"], "authenticate");
+        assert_eq!(auth["params"]["methodId"], "gemini-api-key");
+        assert!(
+            !auth["params"].to_string().contains("GEMINI_API_KEY"),
+            "la clé ne doit jamais transiter en JSON : {}",
+            auth["params"]
+        );
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":auth["id"],"result":{}}),
+        )
+        .await;
+        let second_new = read_json(&mut agent_lines).await;
+        assert_eq!(second_new["method"], "session/new");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":second_new["id"],"result":{
+                "sessionId":"sess-key",
+                "configOptions":[
+                    {"id":"model","category":"model","currentValue":"gemini-pro","options":[
+                        {"value":"gemini-pro"}
+                    ]},
+                    {"id":"mode","category":"mode","currentValue":"accept-edits","options":[
+                        {"value":"accept-edits"},{"value":"default"},{"value":"plan"}
+                    ]}
+                ]
+            }}),
+        )
+        .await;
+        let cancel = read_json(&mut agent_lines).await;
+        assert_eq!(cancel["method"], "session/cancel");
+        let close = read_json(&mut agent_lines).await;
+        assert_eq!(close["method"], "session/close");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":close["id"],"result":{}}),
+        )
+        .await;
+    });
+    let mut session_params = antigravity_params(None);
+    session_params.runtime_mode = RuntimeMode::AutoAcceptEdits;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &session_params,
+        "antigravity-default",
+        AcpFlavor::Antigravity,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.resume_id().as_deref(), Some("sess-key"));
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_antigravity_explicit_auth_method_precedes_session_new() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{
+                "protocolVersion":1,
+                "authMethods":[
+                    {"id":"oauth-personal","name":"Continue with Google"},
+                    {"id":"terminal-login","name":"Log in from the terminal","type":"terminal"}
+                ]
+            }}),
+        )
+        .await;
+        let auth = read_json(&mut agent_lines).await;
+        assert_eq!(auth["method"], "authenticate");
+        assert_eq!(auth["params"]["methodId"], "oauth-personal");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":auth["id"],"result":{}}),
+        )
+        .await;
+        let new = read_json(&mut agent_lines).await;
+        assert_eq!(new["method"], "session/new");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":new["id"],"result":{
+                "sessionId":"sess-oauth",
+                "configOptions":[{"id":"mode","category":"mode","currentValue":"accept-edits","options":[
+                    {"value":"accept-edits"},{"value":"default"},{"value":"plan"}
+                ]}]
+            }}),
+        )
+        .await;
+        let cancel = read_json(&mut agent_lines).await;
+        assert_eq!(cancel["method"], "session/cancel");
+        let close = read_json(&mut agent_lines).await;
+        assert_eq!(close["method"], "session/close");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":close["id"],"result":{}}),
+        )
+        .await;
+    });
+    let mut session_params = antigravity_params(None);
+    session_params.runtime_mode = RuntimeMode::AutoAcceptEdits;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &session_params,
+        "antigravity-default",
+        AcpFlavor::Antigravity,
+        Some("oauth-personal"),
+        false,
+    )
+    .await
+    .unwrap();
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+
+    // Une méthode `terminal` n'est jamais passée à `authenticate`.
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{
+                "protocolVersion":1,
+                "authMethods":[{"id":"terminal-login","name":"Terminal","type":"terminal"}]
+            }}),
+        )
+        .await;
+    });
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let error = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &antigravity_params(None),
+        "antigravity-default",
+        AcpFlavor::Antigravity,
+        Some("terminal-login"),
+        false,
+    )
+    .await
+    .err()
+    .expect("méthode terminal refusée");
+    assert!(error.to_string().contains("terminal"), "{error}");
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_antigravity_probe_catalog_models_and_thought_levels() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        assert_eq!(init["method"], "initialize");
+        assert!(
+            init["params"]["clientCapabilities"]
+                .get("subagents")
+                .is_none()
+        );
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result": antigravity_initialize_result()}),
+        )
+        .await;
+        let auth = read_json(&mut agent_lines).await;
+        assert_eq!(auth["method"], "authenticate");
+        assert_eq!(auth["params"]["methodId"], "gemini-api-key");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":auth["id"],"result":{}}),
+        )
+        .await;
+        let new = read_json(&mut agent_lines).await;
+        assert_eq!(new["method"], "session/new");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":new["id"],"result":{
+                "sessionId":"sess-probe-ag",
+                "configOptions":[
+                    {"id":"model","category":"model","currentValue":"gemini-flash","options":[
+                        {"group":"gemini","name":"Gemini","options":[
+                            {"value":"gemini-flash","name":"Gemini Flash"},
+                            {"value":"gemini-pro","name":"Gemini Pro"},
+                            {"value":"gemini-broken","name":"Gemini Broken"}
+                        ]}
+                    ]},
+                    {"id":"thought_level","currentValue":"Low","options":[
+                        {"value":"Low","name":"Low"},
+                        {"value":"High","name":"High"}
+                    ]}
+                ]
+            }}),
+        )
+        .await;
+
+        let set_pro = read_json(&mut agent_lines).await;
+        assert_eq!(set_pro["method"], "session/set_config_option");
+        assert_eq!(set_pro["params"]["configId"], "model");
+        assert_eq!(set_pro["params"]["value"], "gemini-pro");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_pro["id"],"result":{"configOptions":[
+                {"id":"model","category":"model","currentValue":"gemini-pro","options":[
+                    {"value":"gemini-flash"},{"value":"gemini-pro"},{"value":"gemini-broken"}
+                ]},
+                {"id":"thought_level","currentValue":"Max","options":[
+                    {"value":"Max","name":"Max"},
+                    {"value":"High","name":"High"}
+                ]}
+            ]}}),
+        )
+        .await;
+
+        let set_broken = read_json(&mut agent_lines).await;
+        assert_eq!(set_broken["params"]["value"], "gemini-broken");
+        write_json(
+            &mut agent_out,
+            &json!({
+                "jsonrpc":"2.0","id":set_broken["id"],
+                "error":{"code":-32602,"message":"model unavailable"}
+            }),
+        )
+        .await;
+    });
+    let RpcConnection {
+        client,
+        incoming: _incoming,
+    } = connection(client_stream);
+    let (models, session_id) = probe_catalog_session(
+        &client,
+        std::path::Path::new("/tmp/projet-test"),
+        AcpFlavor::Antigravity,
+        Some("gemini-api-key"),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(session_id.as_deref(), Some("sess-probe-ag"));
+    assert_eq!(models.len(), 3);
+    assert_eq!(models[0].id, "gemini-flash");
+    assert_eq!(
+        models[0]
+            .variants
+            .iter()
+            .map(|variant| variant.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Low", "High"]
+    );
+    assert_eq!(models[1].id, "gemini-pro");
+    assert_eq!(
+        models[1]
+            .variants
+            .iter()
+            .map(|variant| variant.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Max", "High"]
+    );
+    assert!(models[2].variants.is_empty());
     agent.await.unwrap();
 }
 
@@ -1155,6 +1974,316 @@ async fn probe_opencode_acp_catalog() {
     session.shutdown().await.unwrap();
 }
 
+fn antigravity_program() -> String {
+    match std::env::var("RUCHER_TEST_ANTIGRAVITY_COMMAND") {
+        Ok(command) if !command.trim().is_empty() && !command.eq_ignore_ascii_case("auto") => {
+            command
+        }
+        _ => {
+            crate::binary::resolve_antigravity_command(None)
+                .expect("agy introuvable")
+                .program
+        }
+    }
+}
+
+fn antigravity_args() -> Vec<String> {
+    match std::env::var("RUCHER_TEST_ANTIGRAVITY_ARGS") {
+        Ok(args) if !args.trim().is_empty() => args.split_whitespace().map(str::to_owned).collect(),
+        _ => Vec::new(),
+    }
+}
+
+async fn collect_antigravity_turn(
+    session: &dyn ProviderSession,
+    rx: &mut mpsc::UnboundedReceiver<ProviderEvent>,
+    timeout_secs: u64,
+) -> Vec<ProviderEvent> {
+    let mut events = Vec::new();
+    let result = timeout(Duration::from_secs(timeout_secs), async {
+        while let Some(event) = rx.recv().await {
+            eprintln!("antigravity event: {event:?}");
+            match &event {
+                ProviderEvent::PermissionRequested { id, .. } => {
+                    session
+                        .respond_permission(id, PermissionDecision::AllowOnce)
+                        .await
+                        .expect("respond_permission");
+                }
+                ProviderEvent::TurnCompleted { .. } | ProviderEvent::TurnFailed { .. } => {
+                    events.push(event);
+                    break;
+                }
+                _ => events.push(event),
+            }
+        }
+    })
+    .await;
+    result.expect("timeout tour Antigravity");
+    events
+}
+
+fn turn_text(events: &[ProviderEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::TextDelta(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "sonde réelle Antigravity CLI (agy acp, authentifié requis)"]
+async fn probe_antigravity_handshake() {
+    let provider = AcpProvider::antigravity(antigravity_program(), antigravity_args());
+    assert!(
+        provider.info().available,
+        "agy introuvable: {:?}",
+        provider.info().detail
+    );
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut session_params = antigravity_params(None);
+    session_params.cwd = dir.path().to_path_buf();
+    session_params.runtime_mode = RuntimeMode::AutoAcceptEdits;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = provider
+        .start_session(session_params, tx)
+        .await
+        .expect("handshake + session/new Antigravity");
+    assert!(session.resume_id().is_some());
+    session.shutdown().await.unwrap();
+
+    // `ReadOnly` doit être appliqué via le mode `plan` (jamais laissé permissif).
+    let mut readonly_params = antigravity_params(None);
+    readonly_params.cwd = dir.path().to_path_buf();
+    readonly_params.runtime_mode = RuntimeMode::ReadOnly;
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let readonly = provider
+        .start_session(readonly_params, tx2)
+        .await
+        .expect("session Antigravity en mode ReadOnly (plan)");
+    readonly.shutdown().await.unwrap();
+
+    // `Auto` → `auto` si proposé, sinon repli `default` averti (jamais bloquant).
+    let mut auto_params = antigravity_params(None);
+    auto_params.cwd = dir.path().to_path_buf();
+    auto_params.runtime_mode = RuntimeMode::Auto;
+    let (tx3, mut rx3) = mpsc::unbounded_channel();
+    let auto_session = provider
+        .start_session(auto_params, tx3)
+        .await
+        .expect("session Antigravity en mode Auto");
+    if let Ok(Some(ProviderEvent::Stderr(warning))) =
+        timeout(Duration::from_millis(200), rx3.recv()).await
+    {
+        eprintln!("avertissement mode Auto: {warning}");
+    }
+    auto_session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "sonde réelle Antigravity CLI (catalogue modèles/thought_level)"]
+async fn probe_antigravity_catalog() {
+    let provider = AcpProvider::antigravity(antigravity_program(), antigravity_args());
+    assert!(
+        provider.info().available,
+        "agy introuvable: {:?}",
+        provider.info().detail
+    );
+    let dir = tempfile::TempDir::new().unwrap();
+    let models = timeout(Duration::from_secs(90), provider.list_models(dir.path()))
+        .await
+        .expect("timeout catalogue Antigravity")
+        .expect("catalogue Antigravity");
+    assert_eq!(models[0].id, "antigravity-default");
+    assert!(models.len() > 1, "modèles: {models:?}");
+    for model in &models {
+        eprintln!(
+            "model={} name={} variants={:?}",
+            model.id,
+            model.name,
+            model
+                .variants
+                .iter()
+                .map(|variant| variant.id.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+    let selected = models
+        .iter()
+        .find(|model| model.id != "antigravity-default")
+        .expect("modèle Antigravity réel");
+    let mut session_params = antigravity_params(None);
+    session_params.cwd = dir.path().to_path_buf();
+    session_params.model_id = selected.id.clone();
+    session_params.model_variant = selected.variants.first().map(|variant| variant.id.clone());
+    session_params.runtime_mode = RuntimeMode::AutoAcceptEdits;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = provider
+        .start_session(session_params, tx)
+        .await
+        .expect("session Antigravity avec modèle + variant");
+    assert!(session.resume_id().is_some());
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "lance réellement Antigravity CLI (agy installé/authentifié requis)"]
+async fn real_antigravity_simple_turn() {
+    let provider = AcpProvider::antigravity(antigravity_program(), antigravity_args());
+    assert!(
+        provider.info().available,
+        "agy introuvable: {:?}",
+        provider.info().detail
+    );
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut session_params = antigravity_params(None);
+    session_params.cwd = dir.path().to_path_buf();
+    session_params.runtime_mode = RuntimeMode::AutoAcceptEdits;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = provider
+        .start_session(session_params, tx)
+        .await
+        .expect("start_session Antigravity réel");
+    session
+        .send_turn("Réponds uniquement par le mot OK.".to_owned())
+        .await
+        .expect("send_turn Antigravity");
+    let events = collect_antigravity_turn(&*session, &mut rx, 180).await;
+    let _ = session.shutdown().await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::TurnCompleted { .. })),
+        "aucun TurnCompleted Antigravity: {events:?}"
+    );
+    let text = turn_text(&events);
+    assert!(
+        text.to_uppercase().contains("OK"),
+        "texte Antigravity: {text:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "sonde réelle Antigravity CLI (reprise session/resume + mémoire inter-processus)"]
+async fn probe_antigravity_resume() {
+    let provider = AcpProvider::antigravity(antigravity_program(), antigravity_args());
+    assert!(
+        provider.info().available,
+        "agy introuvable: {:?}",
+        provider.info().detail
+    );
+    assert!(provider.info().capabilities.resume);
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut first = antigravity_params(None);
+    first.cwd = dir.path().to_path_buf();
+    first.runtime_mode = RuntimeMode::AutoAcceptEdits;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = provider
+        .start_session(first.clone(), tx)
+        .await
+        .expect("session Antigravity initiale");
+    let resume_id = session.resume_id().expect("resume_id Antigravity");
+    session
+        .send_turn("Mémorise le mot ZEBRA7. Réponds uniquement par le mot OK.".to_owned())
+        .await
+        .expect("send_turn Antigravity tour 1");
+    let events = collect_antigravity_turn(&*session, &mut rx, 180).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::TurnCompleted { .. })),
+        "tour 1 non terminé: {events:?}"
+    );
+    session.shutdown().await.unwrap();
+
+    // Nouveau processus `agy` : la reprise doit conserver le même identifiant de
+    // session (assertion stricte, contrairement au repli silencieux session/new).
+    let mut resumed_params = first.clone();
+    resumed_params.resume_id = Some(resume_id.clone());
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    let resumed = provider
+        .start_session(resumed_params, tx2)
+        .await
+        .expect("reprise Antigravity");
+    assert_eq!(resumed.resume_id().as_deref(), Some(resume_id.as_str()));
+    resumed
+        .send_turn(
+            "Quel mot t'ai-je demandé de mémoriser ? Réponds uniquement par ce mot.".to_owned(),
+        )
+        .await
+        .expect("send_turn Antigravity tour 2");
+    let events = collect_antigravity_turn(&*resumed, &mut rx2, 180).await;
+    let _ = resumed.shutdown().await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::TurnCompleted { .. })),
+        "tour 2 non terminé: {events:?}"
+    );
+    let text = turn_text(&events).to_uppercase();
+    assert!(
+        text.contains("ZEBRA7"),
+        "mémoire de session perdue après reprise (texte: {text:?})"
+    );
+}
+
+#[tokio::test]
+#[ignore = "lance réellement Antigravity CLI avec outil/permission"]
+async fn real_antigravity_tool_command_on_machine() {
+    let provider = AcpProvider::antigravity(antigravity_program(), antigravity_args());
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "fichier de test\n").unwrap();
+    let mut session_params = antigravity_params(None);
+    session_params.cwd = dir.path().to_path_buf();
+    session_params.runtime_mode = RuntimeMode::AutoAcceptEdits;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = provider
+        .start_session(session_params, tx)
+        .await
+        .expect("start_session Antigravity réel");
+    session
+        .send_turn(
+            "Dans le répertoire courant, crée le fichier antigravity_real_test.txt contenant exactement OK \
+             avec une commande shell, puis réponds DONE."
+                .to_owned(),
+        )
+        .await
+        .expect("send_turn Antigravity");
+    let mut approvals = 0usize;
+    let result = timeout(Duration::from_secs(180), async {
+        while let Some(event) = rx.recv().await {
+            eprintln!("antigravity tool event: {event:?}");
+            match &event {
+                ProviderEvent::PermissionRequested { id, .. } => {
+                    approvals += 1;
+                    session
+                        .respond_permission(id, PermissionDecision::AllowOnce)
+                        .await
+                        .expect("respond_permission");
+                }
+                ProviderEvent::TurnCompleted { .. } | ProviderEvent::TurnFailed { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    let _ = session.shutdown().await;
+    result.expect("timeout Antigravity outil");
+    let created = dir.path().join("antigravity_real_test.txt");
+    eprintln!(
+        "approvals={approvals}, file_exists={}, content={:?}",
+        created.exists(),
+        std::fs::read_to_string(&created).ok()
+    );
+    assert!(
+        created.exists(),
+        "Antigravity n'a pas créé le fichier via commande"
+    );
+    assert_eq!(std::fs::read_to_string(&created).unwrap().trim(), "OK");
+}
+
 #[test]
 fn missing_binary_marks_provider_unavailable() {
     let provider = AcpProvider::new("rucher-acp-binaire-inexistant-xyz", Vec::new());
@@ -1175,6 +2304,9 @@ async fn handshake_times_out_when_agent_never_answers() {
         tx,
         &params(None),
         "acp-default",
+        AcpFlavor::Generic,
+        None,
+        false,
     )
     .await;
     match result {

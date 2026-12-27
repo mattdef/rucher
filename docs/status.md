@@ -50,12 +50,13 @@ du README pour le garder lisible.
   `docs/ops.md`.
 - Onboarding : `rucher doctor` vérifie outils (`git`/`gh`), config TOML, providers
   disponibles, authentification (clé `MISTRAL_API_KEY` dans l'env ou `~/.vibe/.env`,
-  `~/.codex/auth.json`, `opencode auth list`), sonde `windowsSandbox/readiness` du Codex
-  sur Windows, détecte les agents installés non configurés, et affiche une section
-  « Suggestions » actionnable. `rucher doctor --json` expose le même rapport structuré
-  (scripting). `rucher setup [--dry-run] [--force]` détecte les agents installés et écrit
-  `config.toml` (sans écraser sans `--force`, écriture atomique), puis affiche les étapes
-  d'auth/sandbox restantes.
+  `~/.codex/auth.json`, `opencode auth list`, Antigravity : `GEMINI_API_KEY`, ADC
+  (`AGY_ADC_AUTH`/`GOOGLE_CLOUD_PROJECT`) puis `agy login --status` borné à 5 s), sonde
+  `windowsSandbox/readiness` du Codex sur Windows, détecte les agents installés non configurés,
+  et affiche une section « Suggestions » actionnable. `rucher doctor --json` expose le même
+  rapport structuré (scripting). `rucher setup [--dry-run] [--force]` détecte les agents
+  installés (Codex CLI, OpenCode, Mistral Vibe, Antigravity CLI) et écrit `config.toml` (sans
+  écraser sans `--force`, écriture atomique), puis affiche les étapes d'auth/sandbox restantes.
 - UX streaming : deltas `run.delta` bufferisés par run et appliqués au tick (120 ms) ;
   cache de rendu Markdown par run pour le message en cours.
 - UX TUI : aide contextuelle `?` selon le focus/panneau courant (touches effectives de
@@ -118,12 +119,46 @@ du README pour le garder lisible.
   (version la plus récente) > bundles macOS`, revalide si le chemin disparaît et retente
   après échec de spawn. `rucher doctor` affiche la source (`windows-store` sur cette
   machine).
+- **Google Antigravity** : provider `antigravity` (`agy acp`, ACP v1, serveur officiel
+  Antigravity CLI). Résolution `agy` : `config explicite > PATH > %LOCALAPPDATA%\agy\bin\agy.exe`
+  (Windows) / `~/.local/bin/agy` (macOS/Linux) — jamais `Antigravity.exe` (GUI) ni
+  `language_server.exe`/`agentapi.bat`. Catalogue dynamique (`configOptions` `model` et
+  `thought_level`, options groupées prises en charge, échec de variants par modèle non fatal) ;
+  modes en repli sûr (`ReadOnly → plan` exigé, `AutoAcceptEdits → accept-edits`, `Auto → auto`
+  sinon `default` avec avertissement, `FullAccess` opt-in via `--dangerously-skip-permissions`) ;
+  reprise `session/resume` (sans replay) → `session/load` → `session/new` sur session
+  introuvable uniquement, avec erreurs d'auth `-32000` actionnables (`agy login` /
+  `GEMINI_API_KEY` + `authenticate("gemini-api-key")` en repli si la clé est dans l'env) ;
+  `session/close` best-effort au shutdown ; `AGY_CLI_DISABLE_AUTO_UPDATE=true` posé par défaut ;
+  usage tokens mappé depuis la réponse `session/prompt`. Fixtures duplex (`configOptions`
+  groupées, `thought_level`, modes, reprise/fallback, auth, catalogue) + test processus réel
+  `rucher-supervise-helper acp` (args par défaut `["acp"]`, usage) en CI.
+  **Validations réelles (Windows, 27/12/2026, `agy` 1.6.4, connecté via Google OAuth)** :
+  `agy login --status` = `Signed in as … (Google OAuth)` (exit 0) ; `probe_antigravity_handshake`
+  OK (sessions `AutoAcceptEdits` → `accept-edits`, `ReadOnly` → `plan`, `Auto` → `auto` sur ce
+  poste Windows 11 26200, sans repli) ; `probe_antigravity_catalog` OK : modèles exposés
+  `gemini-helium` et `gemini-4-hydrogen`, variants `low`/`medium`/`high`/`xhigh` (modèle courant
+  = défaut Antigravity) ; `real_antigravity_simple_turn` OK (`TextDelta("OK")`,
+  `TurnCompleted` avec usage réel, ex. 12 385/24 tokens) ; `probe_antigravity_resume` OK
+  (reprise stricte `session/resume` entre deux processus `agy`, même `sessionId`, rappel du mot
+  mémorisé au tour 1) ; `real_antigravity_tool_command_on_machine` OK en `accept-edits` :
+  `ThinkingDelta`, `tool_call` `execute`, permission `AllowOnce`, fichier créé et relu par
+  PowerShell, `DONE` ; `crates/server/tests/real_antigravity.rs` OK (modèle `gemini-helium` +
+  variant `low` ; reprise de session multi-tours avec même `resumeId`). `rucher doctor` :
+  `provider antigravity : disponible source: user-install`, `auth: authentifié (agy login --status)` ;
+  `rucher setup` détecte `antigravity (user-install)` et écrit `[providers.antigravity]`.
 
 ## Limites connues
 
 - Le rollback de checkpoint conversationnel reste limité aux providers avec rollback
-  natif (Codex, fake) ; pour ACP, `thread.rewind` fonctionne par reconstruction de contexte
-  mais le rollback de checkpoint est refusé (`RollbackUnsupported`).
+  natif (Codex, fake) ; pour ACP (dont Antigravity), `thread.rewind` fonctionne par
+  reconstruction de contexte mais le rollback de checkpoint est refusé
+  (`RollbackUnsupported`). La capacité est vérifiée sur le provider courant du registre, y
+  compris après un changement de provider via `thread.update` (le booléen stocké à la
+  création du thread peut être obsolète).
+- Antigravity : conversations de l'App/IDE de bureau non rechargeables via `agy acp`
+  (`-32002`), quota partagé entre surfaces, pas d'élucidation formulaire ACP en v1 (questions
+  en clair dans le chat).
 - Voir [docs/tui.md](tui.md#limites-connues) pour les limites de la TUI (parité cœur hors
   périmètre, modes de permission, sous-agents, rendu Markdown).
 - `cargo audit` : deux avertissements « unmaintained » transitifs (bincode, yaml-rust via

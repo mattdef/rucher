@@ -5,8 +5,8 @@ Données : `~/.rucher` (surcharge : `RUCHER_HOME`), base SQLite `rucher.db`, wor
 
 ## Configuration automatique
 
-`rucher setup` détecte les agents installés (Codex CLI, OpenCode, Mistral Vibe) et écrit
-un `config.toml` minimal avec `enabled = true` pour chacun :
+`rucher setup` détecte les agents installés (Codex CLI, OpenCode, Mistral Vibe, Google
+Antigravity CLI) et écrit un `config.toml` minimal avec `enabled = true` pour chacun :
 - `--dry-run` affiche le chemin cible et le TOML sans rien écrire ;
 - sans `--force`, une configuration existante n'est jamais écrasée ;
 - les étapes suivantes (auth, sandbox Windows Codex, `rucher doctor`, lancement) sont
@@ -39,7 +39,8 @@ enabled = true
 args = ["app-server"]
 ```
 
-`rucher doctor` affiche la source retenue (`config`, `path`, `windows-alias`, `windows-store`, `macos-app`).
+`rucher doctor` affiche la source retenue (`config`, `path`, `windows-alias`, `windows-store`,
+`macos-app`, `npm`, `uv-tools`, `user-install`).
 Si le package Store est mis à jour, le chemin versionné change : en mode `auto`, Rucher relit le
 package au probe/au démarrage suivant (et retente une résolution si le binaire a disparu).
 
@@ -126,6 +127,97 @@ args = ["acp"]
 - **Rewind** : sans rewind natif ACP, `thread.rewind` invalide la session provider
   (`provider_session:<thread>`) ; la session suivante repart vierge et reçoit le contexte
   borné des messages restants (handoff, comme un fork ou un changement de provider).
+
+## Google Antigravity (ACP)
+
+Rucher pilote **Antigravity CLI** (`agy acp`, serveur ACP v1 sur stdio). L'application de
+bureau **Antigravity App / Antigravity IDE** n'est pas un serveur ACP : seules les surfaces
+partagent le compte et les réglages. Les conversations créées dans l'App/IDE de bureau ne sont
+pas accessibles depuis `agy acp` (erreur ACP `-32002`) ; les threads Rucher ont leurs propres
+sessions Antigravity CLI, reprises d'un tour à l'autre par Rucher.
+
+```toml
+[providers.antigravity]
+enabled = true
+# command absent ou "auto" : détection automatique de agy
+# ordre : command explicite > PATH (agy) > %LOCALAPPDATA%\agy\bin\agy.exe (Windows)
+#         > ~/.local/bin/agy (macOS/Linux)
+# command = "agy"
+# args omis = ["acp"] ; un args explicite remplace le défaut (commencer par "acp")
+# args = ["acp", "--sandbox"]
+# args = ["acp", "--process-per-session"]
+# args = ["acp", "--dangerously-skip-permissions"]   # fullAccess opt-in explicite
+```
+
+- **Installation** : `irm https://antigravity.google/cli/install.ps1 | iex` (Windows
+  PowerShell), `curl -fsSL https://antigravity.google/cli/install.cmd -o install.cmd && install.cmd && del install.cmd`
+  (CMD), `curl -fsSL https://antigravity.google/cli/install.sh | bash` (macOS/Linux). Le binaire
+  arrive dans `%LOCALAPPDATA%\agy\bin\agy.exe` ou `~/.local/bin/agy`. Vérifier que la version
+  inclut ACP : `agy acp --help` (≥ 1.5.0, validé avec la lignée 1.6.x).
+- **Détection** : `agy` dans le `PATH` puis l'installation utilisateur ci-dessus. Rucher
+  n'utilise **jamais** `Antigravity.exe` (GUI Electron), `language_server.exe`/`agentapi.bat`
+  (pont IDE, pas un serveur ACP) ni les copies internes des caches d'éditeurs tiers ; ces
+  chemins restent utilisables en `command` explicite si besoin.
+- **Authentification** : `agy` gère seul ses credentials (trousseau OS / Gestionnaire
+  d'identifiants Windows, stockage unifié Antigravity). Rucher ne lit ni ne stocke aucun jeton.
+  - Se connecter : `agy login` (navigateur), `agy login --no-browser` (coller le code), ou
+    `agy acp --login` ; vérifier avec `agy login --status` (code de sortie `0` = connecté) ;
+    se déconnecter avec `agy logout`. En SSH : `agy login --no-browser` ou `agy acp --login`.
+  - Clé API : `GEMINI_API_KEY` **dans l'environnement** du serveur `rucher` (héritée par `agy`).
+    `agy` ne lit ni `.env` ni `GOOGLE_API_KEY`. Si un appel de session échoue en `-32000
+    "Authentication required"` et que `GEMINI_API_KEY` est définie, Rucher appelle
+    `authenticate("gemini-api-key")` puis rejoue une fois (la clé ne transite jamais en JSON).
+    (Pour le TUI `agy` autonome hors ACP, `modelProvider = "gemini"` dans
+    `~/.gemini/antigravity-cli/settings.json` est requis en plus ; pas nécessaire via ACP.)
+  - Enterprise : `agent-platform` (ADC) avec `GOOGLE_CLOUD_PROJECT` / `GOOGLE_CLOUD_LOCATION`
+    et `AGY_ADC_AUTH=true` (ou `userSettings.enableAdc` dans `~/.gemini/config/config.json`).
+  - `RUCHER_ANTIGRAVITY_AUTH_METHOD` (variable d'environnement, optionnelle) force la méthode
+    `authenticate` après `initialize` (ex. `oauth-personal` pour ouvrir le navigateur au premier
+    usage, ou `gemini-api-key`). Les méthodes `type: "terminal"` ne sont jamais envoyées à
+    `authenticate` (Rucher n'annonce pas `clientCapabilities.auth.terminal`).
+  - En l'absence d'identifiants, un tour échoue avec un message actionnable (`agy login`,
+    `agy acp --login`, `GEMINI_API_KEY`) au lieu d'un repli silencieux.
+- **Modèles & variants** : `antigravity-default` conserve le modèle par défaut d'Antigravity.
+  Le catalogue `provider.models` est construit via une session éphémère (`configOptions` `model`
+  et `thought_level`, y compris options groupées) ; les niveaux de réflexion (`None`, `Low`,
+  `Medium`, `High`, `Extra`, `Max` selon le modèle) sont exposés comme variants. En OAuth
+  personnel, Antigravity n'expose typiquement que les modèles Gemini du plan aux clients ACP.
+  Un échec de sonde des variants sur un modèle n'invalide pas tout le catalogue.
+- **Modes (`RuntimeMode` → option ACP `mode`)** :
+
+  | Rucher | Antigravity | Comportement |
+  |---|---|---|
+  | `ReadOnly` | `plan` | Exigé : si `plan` n'est pas proposé (ou si `session/set_config_option` échoue), le démarrage échoue explicitement plutôt que de laisser un mode permissif. |
+  | `AutoAcceptEdits` | `accept-edits` (repli `default`) | Éditions approuvées, commandes shell demandées. |
+  | `Auto` | `auto` (repli `default` **averti**) | `auto` n'est proposé que si le sandbox terminal OS est disponible et le compte éligible (`mode auto` indisponible → repli `default` avec approbations, warning dans l'activité). |
+  | `FullAccess` | `default` + flag process | **Non proposé par défaut** ; exposé seulement si `args` contient `--dangerously-skip-permissions` (le bypass est porté par le flag, pas par `mode`). |
+
+  Sandbox terminal Antigravity : Windows 11 24H2+ (build 26100) avec la mise à jour d'août 2026
+  ou ultérieure, namespaces Linux, `sandbox-exec` macOS. Ce sandbox est distinct du modèle de
+  menace de Rucher (`docs/security.md`).
+- **Reprise** : `session/resume` (sans replay d'historique) quand `sessionCapabilities.resume`
+  est annoncé, sinon `session/load` (si `loadSession`), sinon `session/new`. Une session
+  introuvable (`-32002`) bascule sur une nouvelle session ; une authentification requise
+  (`-32000`) ou une connexion morte n'est jamais convertie en repli silencieux. Une réponse de
+  reprise sans `configOptions` est tolérée (config conservée côté Antigravity). Chaque tour
+  ouvre un processus `agy` supervisé et envoie `session/close` (best-effort) avant l'arrêt.
+- **Processus** : `AGY_CLI_DISABLE_AUTO_UPDATE=true` est posé sur les processus `agy` de Rucher
+  (sauf si la variable est déjà définie) pour éviter les conflits de verrou de l'auto-updater
+  (`~/.gemini/antigravity-cli/updater/update.lock`) ; mettre à jour `agy` manuellement entre
+  deux sessions. Logs ACP côté agent : `~/.gemini/antigravity-cli/log/acp-*.log`.
+- **Limites & conformité** :
+  - `conversation_rollback = false` : `thread.rewind` fonctionne par reconstruction de contexte
+    (handoff) ; le rollback conversationnel de checkpoint est refusé. Le handoff texte borné
+    et le changement de provider passent par l'action explicite de l'utilisateur.
+  - Pas d'élucidation de formulaire en v1 : une question posée par l'agent arrive dans le chat
+    et se poursuit au tour suivant.
+  - Conditions d'utilisation Antigravity (§6, MAJ 01/12/2026) : l'intégration ACP d'`agy` non
+    modifié dans une UI interactive supervisée par l'humain (le cas de Rucher) est permise en
+    `oauth-personal` ; interdits : extraire/proxifier les jetons OAuth, modifier le binaire,
+    usurper l'identité (`clientInfo`) d'un IDE officiel pour élargir les modèles, utiliser
+    Antigravity comme proxy de modèle brut pour une boucle externe. Rucher envoie
+    `clientInfo.name = "rucher"` et laisse Antigravity gérer son identité, ses outils et son
+    historique. Le quota du compte est partagé avec les autres surfaces Antigravity.
 
 ## Serveur
 

@@ -243,6 +243,7 @@ fn random_command(rng: &mut Rng, state: &ThreadState) -> Command {
         },
         13 => Command::Rollback {
             checkpoint_id: pick_checkpoint(rng, state),
+            conversation_rollback: rng.bool(),
         },
         14 => Command::RunStarted {
             run_id: pick_run(rng, state),
@@ -325,6 +326,7 @@ fn sensible_command(rng: &mut Rng, state: &ThreadState) -> Option<Command> {
             } else if let Some(checkpoint) = state.checkpoints.last() {
                 Some(Command::Rollback {
                     checkpoint_id: checkpoint.id,
+                    conversation_rollback: true,
                 })
             } else if let Some(message) = state.messages.last() {
                 Some(Command::RewindThread {

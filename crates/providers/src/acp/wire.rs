@@ -3,11 +3,14 @@
 use rucher_protocol::{ModelInfo, ModelVariant, PermissionDecision, RuntimeMode, SubagentStatus};
 use serde_json::{Value, json};
 
+use super::AcpFlavor;
 use crate::traits::ProviderEvent;
 
 pub const INITIALIZE: &str = "initialize";
+pub const AUTHENTICATE: &str = "authenticate";
 pub const SESSION_NEW: &str = "session/new";
 pub const SESSION_LOAD: &str = "session/load";
+pub const SESSION_RESUME: &str = "session/resume";
 pub const SESSION_CLOSE: &str = "session/close";
 pub const SESSION_PROMPT: &str = "session/prompt";
 pub const SESSION_CANCEL: &str = "session/cancel";
@@ -15,16 +18,25 @@ pub const SESSION_SET_CONFIG_OPTION: &str = "session/set_config_option";
 pub const SESSION_UPDATE: &str = "session/update";
 pub const REQUEST_PERMISSION: &str = "session/request_permission";
 
-pub fn initialize_params() -> Value {
+/// Paramètres `initialize` ACP ; `subagents_extension` contrôle l'extension
+/// non standard `clientCapabilities.subagents` (omise pour les agents stricts).
+pub fn initialize_params_with(subagents_extension: bool) -> Value {
+    let mut client_capabilities = json!({
+        "fs": { "readTextFile": false, "writeTextFile": false },
+        "terminal": false
+    });
+    if subagents_extension {
+        client_capabilities["subagents"] = json!({});
+    }
     json!({
         "protocolVersion": 1,
-        "clientCapabilities": {
-            "fs": { "readTextFile": false, "writeTextFile": false },
-            "terminal": false,
-            "subagents": {}
-        },
+        "clientCapabilities": client_capabilities,
         "clientInfo": { "name": "rucher", "version": env!("CARGO_PKG_VERSION") }
     })
+}
+
+pub fn authenticate_params(method_id: &str) -> Value {
+    json!({ "methodId": method_id })
 }
 
 pub fn session_new_params(cwd: &str) -> Value {
@@ -33,6 +45,55 @@ pub fn session_new_params(cwd: &str) -> Value {
 
 pub fn session_load_params(session_id: &str, cwd: &str) -> Value {
     json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": [] })
+}
+
+pub fn session_resume_params(session_id: &str, cwd: &str) -> Value {
+    json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": [] })
+}
+
+/// L'agent annonce-t-il `session/load` dans `agentCapabilities.loadSession` ?
+pub fn supports_load_session(init: &Value) -> bool {
+    init.pointer("/agentCapabilities/loadSession")
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+/// L'agent annonce-t-il `sessionCapabilities.resume` ?
+pub fn supports_session_resume(init: &Value) -> bool {
+    capability_present(init.pointer("/agentCapabilities/sessionCapabilities/resume"))
+}
+
+/// L'agent annonce-t-il `sessionCapabilities.close` ?
+pub fn supports_session_close(init: &Value) -> bool {
+    capability_present(init.pointer("/agentCapabilities/sessionCapabilities/close"))
+}
+
+fn capability_present(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Null) | None => false,
+        Some(_) => true,
+    }
+}
+
+/// Identifiants des méthodes d'authentification annoncées dans `authMethods`.
+///
+/// Si `agent_only` est vrai, exclut les méthodes interactives `type: "terminal"`
+/// (non supportées par Rucher sur stdio).
+pub fn auth_method_ids(init: &Value, agent_only: bool) -> Vec<String> {
+    let Some(methods) = init.get("authMethods").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    methods
+        .iter()
+        .filter(|method| {
+            if !agent_only {
+                return true;
+            }
+            !matches!(method.get("type").and_then(Value::as_str), Some("terminal"))
+        })
+        .filter_map(|method| method.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect()
 }
 
 pub fn prompt_params(session_id: &str, prompt: &str) -> Value {
@@ -67,13 +128,32 @@ pub fn model_option(result: &Value) -> Option<&Value> {
     config_option(result, "model", "model")
 }
 
-/// Option de variante / effort (`id = effort` ou `category = thought_level`).
+/// Option de variante / effort (`id = effort`/`thought_level`/`thinking` ou
+/// `category = thought_level`).
 pub fn effort_option(result: &Value) -> Option<&Value> {
-    config_option(result, "effort", "thought_level")
+    ["effort", "thought_level", "thinking"]
+        .into_iter()
+        .find_map(|id| config_option(result, id, "thought_level"))
 }
 
 pub fn config_option_id(option: &Value) -> Option<&str> {
     option.get("id").and_then(Value::as_str)
+}
+
+/// Valeurs d'une option `select` ACP, en aplatissant les groupes éventuels
+/// (`{ group, name, options: [...] }`).
+pub fn select_options(option: &Value) -> Vec<&Value> {
+    let mut entries = Vec::new();
+    let Some(options) = option.get("options").and_then(Value::as_array) else {
+        return entries;
+    };
+    for entry in options {
+        match entry.get("options").and_then(Value::as_array) {
+            Some(grouped) => entries.extend(grouped.iter()),
+            None => entries.push(entry),
+        }
+    }
+    entries
 }
 
 /// Extrait les modèles de l'option `model` des `configOptions`.
@@ -86,11 +166,8 @@ pub fn parse_models(result: &Value) -> Vec<ModelInfo> {
     };
     let current = option.get("currentValue").and_then(Value::as_str);
     let current_variants = parse_variants(result);
-    let Some(values) = option
-        .get("options")
-        .and_then(Value::as_array)
-        .filter(|values| !values.is_empty())
-    else {
+    let values = select_options(option);
+    if values.is_empty() {
         // Certains agents (ex. Vibe avec des modèles verrouillés par l'offre)
         // n'exposent aucune option mais annoncent un modèle courant.
         let Some(current) = current.filter(|id| !id.trim().is_empty()) else {
@@ -102,7 +179,7 @@ pub fn parse_models(result: &Value) -> Vec<ModelInfo> {
             description: None,
             variants: current_variants,
         }];
-    };
+    }
     let mut models = Vec::new();
     for entry in values {
         let Some(id) = entry.get("value").and_then(Value::as_str) else {
@@ -142,9 +219,7 @@ pub fn parse_variants(result: &Value) -> Vec<ModelVariant> {
     let Some(option) = effort_option(result) else {
         return Vec::new();
     };
-    let Some(values) = option.get("options").and_then(Value::as_array) else {
-        return Vec::new();
-    };
+    let values = select_options(option);
     let mut variants: Vec<ModelVariant> = Vec::new();
     for entry in values {
         let Some(id) = entry.get("value").and_then(Value::as_str) else {
@@ -205,10 +280,8 @@ pub fn select_mode_value(result: &Value, runtime_mode: RuntimeMode) -> Option<St
         .get("currentValue")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let values: Vec<&str> = mode_option
-        .get("options")
-        .and_then(Value::as_array)?
-        .iter()
+    let values: Vec<&str> = select_options(mode_option)
+        .into_iter()
         .filter_map(|option| option.get("value").and_then(Value::as_str))
         .collect();
     let preferred: &[&str] = match runtime_mode {
@@ -231,6 +304,98 @@ pub fn select_mode_value(result: &Value, runtime_mode: RuntimeMode) -> Option<St
         .filter(|mode| mode != current)
 }
 
+/// Résultat du choix de mode pour Antigravity (`configOptions` `mode`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeSelection {
+    /// `configId` réel de l'option `mode`.
+    pub config_id: String,
+    /// Valeur à envoyer via `session/set_config_option` (`None` = déjà courante).
+    pub value: Option<String>,
+    /// Avertissement à remonter à l'utilisateur (ex. repli `auto` → `default`).
+    pub warning: Option<String>,
+}
+
+/// Choisit le mode ACP d'Antigravity en repli sûr :
+/// - `ReadOnly` exige `plan` (erreur explicite sinon, jamais de mode permissif silencieux) ;
+/// - `AutoAcceptEdits` → `accept-edits` sinon `default` ;
+/// - `Auto` → `auto` sinon `default` (averti : approbations conservées) ;
+/// - `FullAccess` → `default` (le bypass passe par `--dangerously-skip-permissions`).
+pub fn select_antigravity_mode(
+    result: &Value,
+    runtime_mode: RuntimeMode,
+) -> Result<ModeSelection, String> {
+    let mode_option = result
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .and_then(|options| {
+            options.iter().find(|option| {
+                option.get("id").and_then(Value::as_str) == Some("mode")
+                    || option.get("category").and_then(Value::as_str) == Some("mode")
+            })
+        });
+    let Some(mode_option) = mode_option else {
+        if runtime_mode == RuntimeMode::ReadOnly {
+            return Err(
+                "Antigravity: option `mode` absente des configOptions ; impossible de garantir le mode lecture seule (plan)."
+                    .to_owned(),
+            );
+        }
+        return Ok(ModeSelection {
+            config_id: "mode".to_owned(),
+            value: None,
+            warning: None,
+        });
+    };
+    let config_id = config_option_id(mode_option).unwrap_or("mode").to_owned();
+    let current = mode_option
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let available: Vec<&str> = select_options(mode_option)
+        .into_iter()
+        .filter_map(|entry| entry.get("value").and_then(Value::as_str))
+        .collect();
+    let (preferred, fallback, fallback_warning): (&[&str], Option<&str>, Option<&str>) =
+        match runtime_mode {
+            RuntimeMode::ReadOnly => (&["plan"], None, None),
+            RuntimeMode::AutoAcceptEdits => (&["accept-edits"], Some("default"), None),
+            RuntimeMode::Auto => (
+                &["auto"],
+                Some("default"),
+                Some(
+                    "Antigravity: mode auto indisponible (sandbox terminal OS indisponible ou non proposé pour ce compte) ; repli sur default (approbations demandées).",
+                ),
+            ),
+            RuntimeMode::FullAccess => (&["default"], None, None),
+        };
+    let chosen = preferred
+        .iter()
+        .find(|candidate| available.contains(candidate))
+        .copied()
+        .or_else(|| fallback.filter(|candidate| available.contains(candidate)));
+    let Some(chosen) = chosen else {
+        if runtime_mode == RuntimeMode::ReadOnly {
+            return Err(
+                "Antigravity: mode `plan` (lecture seule) non proposé par l'agent.".to_owned(),
+            );
+        }
+        return Ok(ModeSelection {
+            config_id,
+            value: None,
+            warning: None,
+        });
+    };
+    let warning = (chosen != "auto")
+        .then_some(fallback_warning)
+        .flatten()
+        .map(str::to_owned);
+    Ok(ModeSelection {
+        config_id,
+        value: (chosen != current).then(|| chosen.to_owned()),
+        warning,
+    })
+}
+
 pub fn extract_session_id(result: &Value) -> Option<String> {
     string_at(result, &["sessionId"]).or_else(|| string_at(result, &["session_id"]))
 }
@@ -245,11 +410,18 @@ fn string_at(value: &Value, path: &[&str]) -> Option<String> {
 
 /// Traduit une mise à jour ACP en événement(s) provider ; les mises à jour
 /// inconnues sont ignorées silencieusement.
-pub fn map_session_update(update: &Value) -> Vec<ProviderEvent> {
+///
+/// Les particularités propres à un agent (ex. sessions enfants OpenCode) ne
+/// s'appliquent qu'au `flavor` correspondant.
+pub fn map_session_update(update: &Value, flavor: AcpFlavor) -> Vec<ProviderEvent> {
     let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
         return Vec::new();
     };
-    let child_session = opencode_child_session(update);
+    let child_session = if flavor == AcpFlavor::OpenCode {
+        opencode_child_session(update)
+    } else {
+        None
+    };
     // Les chunks texte d'une sous-session OpenCode ne doivent pas être
     // mélangés au message assistant parent.
     if child_session.is_some()
@@ -295,7 +467,7 @@ pub fn map_session_update(update: &Value) -> Vec<ProviderEvent> {
         "tool_call_update" | "toolCallUpdate" => {
             let status = update.get("status").and_then(Value::as_str);
             match status {
-                Some("completed") | Some("failed") => {
+                Some("completed") | Some("failed") | Some("cancelled") => {
                     let id = string_at(update, &["toolCallId"])
                         .or_else(|| string_at(update, &["id"]))
                         .unwrap_or_default();
@@ -389,18 +561,33 @@ pub fn subagent_status_for(
 fn content_text(content: Option<&Value>) -> Option<String> {
     match content? {
         Value::String(text) => Some(text.clone()),
-        Value::Object(map) => map
-            .get("text")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| {
-                map.get("content")
-                    .and_then(|inner| inner.get("text"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            }),
+        Value::Object(map) => content_object_text(map),
+        Value::Array(blocks) => {
+            let parts: Vec<String> = blocks
+                .iter()
+                .filter_map(|block| content_text(Some(block)))
+                .filter(|text| !text.trim().is_empty())
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
         _ => None,
     }
+}
+
+fn content_object_text(map: &serde_json::Map<String, Value>) -> Option<String> {
+    if let Some(text) = map.get("text").and_then(Value::as_str) {
+        return Some(text.to_owned());
+    }
+    if let Some(inner) = map.get("content")
+        && let Some(text) = content_text(Some(inner))
+    {
+        return Some(text);
+    }
+    // Bloc `diff` ACP (édition de fichier) : résumé lisible à défaut de texte.
+    map.get("path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.trim().is_empty())
+        .map(|path| format!("diff: {path}"))
 }
 
 /// Extrait (outil, détail lisible) d'une requête `session/request_permission`.
@@ -409,7 +596,11 @@ pub fn permission_tool_and_detail(params: &Value) -> (String, String) {
         .or_else(|| string_at(params, &["toolCall", "kind"]))
         .unwrap_or_else(|| "tool".to_owned());
     let detail = string_at(params, &["toolCall", "rawInput", "command"])
+        .or_else(|| string_at(params, &["toolCall", "rawInput", "commandLine"]))
+        .or_else(|| string_at(params, &["toolCall", "rawInput", "CommandLine"]))
         .or_else(|| content_text(params.pointer("/toolCall/content")))
+        .or_else(|| string_at(params, &["toolCall", "rawInput", "path"]))
+        .or_else(|| string_at(params, &["toolCall", "rawInput", "file_path"]))
         .or_else(|| string_at(params, &["toolCallId"]))
         .unwrap_or_else(|| "permission demandée".to_owned());
     (tool, detail)
@@ -458,26 +649,35 @@ mod tests {
     #[test]
     fn maps_known_updates_and_ignores_unknown() {
         assert_eq!(
-            map_session_update(&json!({
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": "Bonjour" }
-            })),
+            map_session_update(
+                &json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Bonjour" }
+                }),
+                AcpFlavor::Generic,
+            ),
             vec![ProviderEvent::TextDelta("Bonjour".to_owned())]
         );
         assert_eq!(
-            map_session_update(&json!({
-                "sessionUpdate": "agent_thought_chunk",
-                "content": { "type": "text", "text": "Réfléchit" }
-            })),
+            map_session_update(
+                &json!({
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": "Réfléchit" }
+                }),
+                AcpFlavor::Generic,
+            ),
             vec![ProviderEvent::ThinkingDelta("Réfléchit".to_owned())]
         );
         assert_eq!(
-            map_session_update(&json!({
-                "sessionUpdate": "tool_call",
-                "toolCallId": "call-1",
-                "title": "Lire README",
-                "kind": "read"
-            })),
+            map_session_update(
+                &json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-1",
+                    "title": "Lire README",
+                    "kind": "read"
+                }),
+                AcpFlavor::Generic,
+            ),
             vec![ProviderEvent::ToolCallStarted {
                 id: "call-1".to_owned(),
                 name: "read".to_owned(),
@@ -485,11 +685,14 @@ mod tests {
             }]
         );
         assert_eq!(
-            map_session_update(&json!({
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "call-1",
-                "status": "completed"
-            })),
+            map_session_update(
+                &json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-1",
+                    "status": "completed"
+                }),
+                AcpFlavor::Generic,
+            ),
             vec![ProviderEvent::ToolCallFinished {
                 id: "call-1".to_owned(),
                 ok: true,
@@ -497,14 +700,38 @@ mod tests {
             }]
         );
         assert!(
-            map_session_update(&json!({
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "call-1",
-                "status": "in_progress"
-            }))
+            map_session_update(
+                &json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-1",
+                    "status": "in_progress"
+                }),
+                AcpFlavor::Generic,
+            )
             .is_empty()
         );
-        assert!(map_session_update(&json!({"sessionUpdate": "futureUpdate"})).is_empty());
+        assert_eq!(
+            map_session_update(
+                &json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-1",
+                    "status": "cancelled"
+                }),
+                AcpFlavor::Generic,
+            ),
+            vec![ProviderEvent::ToolCallFinished {
+                id: "call-1".to_owned(),
+                ok: false,
+                summary: "cancelled".to_owned(),
+            }]
+        );
+        assert!(
+            map_session_update(
+                &json!({"sessionUpdate": "futureUpdate"}),
+                AcpFlavor::Generic
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -722,7 +949,7 @@ mod tests {
             opencode_child_session(&update),
             Some(("ses_child".to_owned(), "Explore the codebase".to_owned()))
         );
-        let events = map_session_update(&update);
+        let events = map_session_update(&update, AcpFlavor::OpenCode);
         assert_eq!(
             events,
             vec![
@@ -740,15 +967,233 @@ mod tests {
             ]
         );
         assert!(
-            map_session_update(&json!({
-                "sessionUpdate": "agent_message_chunk",
-                "content": {"type": "text", "text": "texte enfant"},
-                "_meta": {
-                    "opencode/child-session": {"id": "ses_child", "parentID": "ses_parent"}
-                }
-            }))
+            map_session_update(
+                &json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "texte enfant"},
+                    "_meta": {
+                        "opencode/child-session": {"id": "ses_child", "parentID": "ses_parent"}
+                    }
+                }),
+                AcpFlavor::OpenCode,
+            )
             .is_empty(),
             "le texte d'une sous-session ne doit pas polluer le parent"
         );
+        // Un autre provider ACP ne doit pas interpréter la métadonnée OpenCode.
+        assert!(
+            map_session_update(
+                &json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "texte"},
+                    "_meta": {
+                        "opencode/child-session": {"id": "ses_child", "parentID": "ses_parent"}
+                    }
+                }),
+                AcpFlavor::Antigravity,
+            )
+            .contains(&ProviderEvent::TextDelta("texte".to_owned()))
+        );
+    }
+
+    #[test]
+    fn antigravity_thought_level_id_and_grouped_options_are_supported() {
+        let result = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "m-b",
+                    "options": [
+                        {"group": "gemini", "name": "Gemini", "options": [
+                            {"value": "m-a", "name": "Modèle A"},
+                            {"value": "m-b", "name": "Modèle B"}
+                        ]},
+                        {"value": "m-c", "name": "Modèle C"}
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "currentValue": "Low",
+                    "options": [
+                        {"value": "None", "name": "None"},
+                        {"value": "Low", "name": "Low"},
+                        {"value": "High", "name": "High"}
+                    ]
+                }
+            ]
+        });
+        assert_eq!(
+            effort_option(&result).and_then(config_option_id),
+            Some("thought_level")
+        );
+        let models = parse_models(&result);
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m-a", "m-b", "m-c"]
+        );
+        assert!(models[0].variants.is_empty());
+        assert_eq!(
+            models[1]
+                .variants
+                .iter()
+                .map(|variant| variant.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["None", "Low", "High"]
+        );
+    }
+
+    #[test]
+    fn antigravity_mode_selection_uses_safe_fallback() {
+        let full = json!({
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "currentValue": "default",
+                "options": [
+                    {"value": "default", "name": "Default"},
+                    {"value": "accept-edits", "name": "Accept edits"},
+                    {"value": "auto", "name": "Auto"},
+                    {"value": "plan", "name": "Plan"}
+                ]
+            }]
+        });
+        assert_eq!(
+            select_antigravity_mode(&full, RuntimeMode::ReadOnly).unwrap(),
+            ModeSelection {
+                config_id: "mode".to_owned(),
+                value: Some("plan".to_owned()),
+                warning: None,
+            }
+        );
+        assert_eq!(
+            select_antigravity_mode(&full, RuntimeMode::AutoAcceptEdits).unwrap(),
+            ModeSelection {
+                config_id: "mode".to_owned(),
+                value: Some("accept-edits".to_owned()),
+                warning: None,
+            }
+        );
+        assert_eq!(
+            select_antigravity_mode(&full, RuntimeMode::Auto).unwrap(),
+            ModeSelection {
+                config_id: "mode".to_owned(),
+                value: Some("auto".to_owned()),
+                warning: None,
+            }
+        );
+
+        // Sandbox indisponible : `auto` absent → repli `default` avec avertissement.
+        let no_auto = json!({
+            "configOptions": [{
+                "id": "agent_mode",
+                "category": "mode",
+                "currentValue": "plan",
+                "options": [
+                    {"group": "base", "options": [
+                        {"value": "default", "name": "Default"},
+                        {"value": "accept-edits", "name": "Accept edits"},
+                        {"value": "plan", "name": "Plan"}
+                    ]}
+                ]
+            }]
+        });
+        let selection = select_antigravity_mode(&no_auto, RuntimeMode::Auto).unwrap();
+        assert_eq!(selection.config_id, "agent_mode");
+        assert_eq!(selection.value.as_deref(), Some("default"));
+        assert!(selection.warning.is_some());
+
+        // Déjà en `default` : pas de set_config_option mais l'avertissement reste.
+        let already_default = json!({
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "currentValue": "default",
+                "options": [{"value": "default"}, {"value": "plan"}]
+            }]
+        });
+        let selection = select_antigravity_mode(&already_default, RuntimeMode::Auto).unwrap();
+        assert_eq!(selection.value, None);
+        assert!(selection.warning.is_some());
+
+        // ReadOnly sans `plan` : erreur explicite, jamais de repli permissif.
+        let no_plan = json!({
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "currentValue": "default",
+                "options": [{"value": "default"}, {"value": "auto"}]
+            }]
+        });
+        assert!(select_antigravity_mode(&no_plan, RuntimeMode::ReadOnly).is_err());
+        assert!(select_antigravity_mode(&json!({}), RuntimeMode::ReadOnly).is_err());
+
+        // FullAccess : le bypass passe par les args, on s'assure juste de quitter `plan`.
+        assert_eq!(
+            select_antigravity_mode(&full, RuntimeMode::FullAccess)
+                .unwrap()
+                .value,
+            None,
+            "default est déjà courant"
+        );
+    }
+
+    #[test]
+    fn parses_capabilities_and_auth_methods() {
+        let init = json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": true,
+                "sessionCapabilities": {"resume": {}, "fork": {}, "close": null}
+            },
+            "authMethods": [
+                {"id": "oauth-personal", "name": "Continue with Google"},
+                {"id": "gemini-api-key", "name": "Gemini API key"},
+                {"id": "terminal-login", "name": "Log in from the terminal", "type": "terminal"}
+            ]
+        });
+        assert!(supports_load_session(&init));
+        assert!(supports_session_resume(&init));
+        assert!(!supports_session_close(&init));
+        assert_eq!(
+            auth_method_ids(&init, true),
+            vec!["oauth-personal".to_owned(), "gemini-api-key".to_owned()]
+        );
+        assert_eq!(auth_method_ids(&init, false).len(), 3);
+        assert!(!supports_load_session(&json!({"protocolVersion": 1})));
+        assert!(!supports_session_resume(
+            &json!({"agentCapabilities": {"loadSession": true}})
+        ));
+    }
+
+    #[test]
+    fn content_arrays_diffs_and_permission_raw_inputs_are_parsed() {
+        assert_eq!(
+            content_text(Some(&json!([
+                {"type": "content", "content": {"type": "text", "text": "ligne 1"}},
+                {"type": "diff", "path": "src/main.rs"},
+                {"type": "content", "content": {"type": "text", "text": "ligne 2"}}
+            ]))),
+            Some("ligne 1\ndiff: src/main.rs\nligne 2".to_owned())
+        );
+        let (tool, detail) = permission_tool_and_detail(&json!({
+            "toolCall": {
+                "toolCallId": "call-9",
+                "title": "Run command",
+                "rawInput": {"CommandLine": "dir"}
+            }
+        }));
+        assert_eq!(tool, "Run command");
+        assert_eq!(detail, "dir");
+        let (_, detail) = permission_tool_and_detail(&json!({
+            "toolCall": {
+                "title": "Edit file",
+                "content": [{"type": "diff", "path": "README.md"}]
+            }
+        }));
+        assert_eq!(detail, "diff: README.md");
     }
 }

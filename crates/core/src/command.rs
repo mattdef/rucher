@@ -57,6 +57,9 @@ pub enum Command {
     },
     Rollback {
         checkpoint_id: CheckpointId,
+        /// Capacité `conversation_rollback` du provider courant (fournie par
+        /// l'appelant qui interroge le registre : le domaine est pur).
+        conversation_rollback: bool,
     },
     // --- commandes internes (workers / providers) ---
     RunStarted {

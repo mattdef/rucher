@@ -60,7 +60,10 @@ pub fn decide(
             permission_id,
             decision,
         } => respond_permission(state, permission_id, decision, ctx),
-        Command::Rollback { checkpoint_id } => rollback(state, checkpoint_id, ctx),
+        Command::Rollback {
+            checkpoint_id,
+            conversation_rollback,
+        } => rollback(state, checkpoint_id, conversation_rollback, ctx),
         Command::RunStarted { run_id } => run_started(state, run_id, ctx),
         Command::ProviderTurnCompleted {
             run_id,
@@ -497,6 +500,7 @@ fn respond_permission(
 fn rollback(
     state: &ThreadState,
     checkpoint_id: rucher_protocol::CheckpointId,
+    conversation_rollback: bool,
     ctx: &CommandContext,
 ) -> Result<Vec<Event>, DomainError> {
     require_active(state)?;
@@ -504,8 +508,10 @@ fn rollback(
     if state.has_active_run() || !state.queue.is_empty() {
         return Err(DomainError::ThreadBusy);
     }
-    let config = state.config.as_ref().ok_or(DomainError::ThreadNotCreated)?;
-    if !config.conversation_rollback {
+    if state.config.is_none() {
+        return Err(DomainError::ThreadNotCreated);
+    }
+    if !conversation_rollback {
         return Err(DomainError::RollbackUnsupported);
     }
     let checkpoint = state

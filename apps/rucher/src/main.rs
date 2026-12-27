@@ -1,12 +1,12 @@
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::{CommandFactory, Parser, Subcommand};
 use rucher_protocol::{Project, ProjectId};
-use rucher_providers::{CodexProvider, ProviderRegistry, ProvidersConfig};
+use rucher_providers::{CodexProvider, ProviderConfig, ProviderRegistry, ProvidersConfig};
 use rucher_server::{
     AppState, AuthState, EffectWorker, InstanceLock, Orchestrator, ProviderRuntime, ServerInfo,
     VcsExecutor, WorkerConfig, now_ms, publish_stopping, read_server_info, serve_with_shutdown,
@@ -785,7 +785,10 @@ async fn build_doctor_report(config_path: &Path) -> Result<DoctorReport, Box<dyn
                                         info.detail.as_deref(),
                                     ));
                                 }
-                                let (auth, auth_suggestion) = diagnose_provider_auth(&info.id);
+                                let (auth, auth_suggestion) = diagnose_provider_auth(
+                                    &info.id,
+                                    providers_config.providers.get(&info.id),
+                                );
                                 report.auth = auth;
                                 if let Some(suggestion) = auth_suggestion {
                                     suggestions.push(suggestion);
@@ -841,7 +844,7 @@ async fn build_doctor_report(config_path: &Path) -> Result<DoctorReport, Box<dyn
         }
     } else {
         suggestions.push(format!(
-            "Créer {} avec au moins un provider, par exemple :\n       [providers.codex]\n       enabled = true\n       [providers.opencode]\n       enabled = true\n       [providers.vibe]\n       enabled = true",
+            "Créer {} avec au moins un provider, par exemple :\n       [providers.codex]\n       enabled = true\n       [providers.opencode]\n       enabled = true\n       [providers.vibe]\n       enabled = true\n       [providers.antigravity]\n       enabled = true",
             config_path.display()
         ));
     }
@@ -891,9 +894,24 @@ async fn build_doctor_report(config_path: &Path) -> Result<DoctorReport, Box<dyn
             suggestion,
         });
     }
+    if !providers_config.providers.contains_key("antigravity")
+        && let Ok(resolved) = rucher_providers::resolve_antigravity_command(None)
+    {
+        detected_any = true;
+        let suggestion =
+            "[providers.antigravity] enabled = true pour utiliser Google Antigravity détecté."
+                .to_owned();
+        suggestions.push(suggestion.clone());
+        detected_unconfigured.push(DetectedProviderReport {
+            id: "antigravity".to_owned(),
+            program: resolved.program,
+            source: resolved.source.to_owned(),
+            suggestion,
+        });
+    }
     if !detected_any {
         suggestions.push(
-            "Installer un agent (Codex CLI, OpenCode, Mistral Vibe) ou activer le provider fake avec RUCHER_FAKE_PROVIDER=1 pour essayer la TUI.".to_owned(),
+            "Installer un agent (Codex CLI, OpenCode, Mistral Vibe, Google Antigravity) ou activer le provider fake avec RUCHER_FAKE_PROVIDER=1 pour essayer la TUI.".to_owned(),
         );
     }
 
@@ -1013,6 +1031,9 @@ fn unavailable_provider_suggestion(id: &str, detail: Option<&str>) -> String {
         "vibe" => format!(
             "Mistral Vibe introuvable{suffix} : installer avec `uv tool install mistral-vibe` ou renseigner [providers.vibe] command."
         ),
+        "antigravity" => format!(
+            "Antigravity CLI (agy) introuvable{suffix} : installer avec `irm https://antigravity.google/cli/install.ps1 | iex` (Windows PowerShell) ou `curl -fsSL https://antigravity.google/cli/install.sh | bash` (macOS/Linux), rouvrir un terminal puis vérifier `agy acp --help` (ACP >= 1.5.0) ; ou renseigner [providers.antigravity] command."
+        ),
         "fake" => format!(
             "Provider fake indisponible{suffix} : vérifier [providers.fake] / RUCHER_FAKE_PROVIDER."
         ),
@@ -1022,7 +1043,10 @@ fn unavailable_provider_suggestion(id: &str, detail: Option<&str>) -> String {
     }
 }
 
-fn diagnose_provider_auth(id: &str) -> (Option<AuthReport>, Option<String>) {
+fn diagnose_provider_auth(
+    id: &str,
+    config: Option<&ProviderConfig>,
+) -> (Option<AuthReport>, Option<String>) {
     match id {
         "vibe" => {
             if vibe_api_key_available() {
@@ -1102,8 +1126,220 @@ fn diagnose_provider_auth(id: &str) -> (Option<AuthReport>, Option<String>) {
                 None,
             ),
         },
+        "antigravity" => antigravity_auth_status(config),
         _ => (None, None),
     }
+}
+
+/// Exécute une commande courte avec un délai borné (onboarding : sondes d'auth
+/// qui ne doivent jamais bloquer `rucher doctor`/`setup`).
+fn run_command_bounded(
+    program: &str,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    child.wait_with_output().ok()
+}
+
+/// `GEMINI_API_KEY` non vide dans l'environnement du processus (seule source
+/// lue par `agy` pour la méthode ACP `gemini-api-key` : ni `.env` ni `GOOGLE_API_KEY`).
+fn gemini_api_key_in_env() -> bool {
+    std::env::var("GEMINI_API_KEY").is_ok_and(|value| !value.trim().is_empty())
+}
+
+fn antigravity_adc_enabled() -> bool {
+    if std::env::var("AGY_ADC_AUTH")
+        .is_ok_and(|value| value.eq_ignore_ascii_case("true") || value == "1")
+    {
+        return true;
+    }
+    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
+        return false;
+    };
+    let path = PathBuf::from(home)
+        .join(".gemini")
+        .join("config")
+        .join("config.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| {
+            value
+                .pointer("/userSettings/enableAdc")
+                .and_then(Value::as_bool)
+        })
+        == Some(true)
+}
+
+/// Classifie les signaux d'authentification Antigravity (fonction pure, testée).
+///
+/// Un code de sortie `--status` inconnu (ex. 2 sur une version sans ce flag)
+/// n'est jamais classé « non authentifié » : il reste `unchecked`.
+fn classify_antigravity_auth(
+    gemini_key: bool,
+    adc_enabled: bool,
+    adc_project: bool,
+    program_found: bool,
+    login_exit: Option<i32>,
+) -> (AuthReport, Option<String>) {
+    if gemini_key {
+        return (
+            AuthReport {
+                status: "ok".to_owned(),
+                ok: Some(true),
+                detail: "GEMINI_API_KEY présente dans l'environnement".to_owned(),
+            },
+            None,
+        );
+    }
+    if adc_enabled && adc_project {
+        return (
+            AuthReport {
+                status: "ok".to_owned(),
+                ok: Some(true),
+                detail: "ADC Antigravity activée (AGY_ADC_AUTH / config.json)".to_owned(),
+            },
+            None,
+        );
+    }
+    if adc_enabled {
+        return (
+            AuthReport {
+                status: "unchecked".to_owned(),
+                ok: None,
+                detail: "ADC activée mais GOOGLE_CLOUD_PROJECT absent".to_owned(),
+            },
+            Some(
+                "Antigravity : définir GOOGLE_CLOUD_PROJECT (et GOOGLE_CLOUD_LOCATION) pour l'auth ADC."
+                    .to_owned(),
+            ),
+        );
+    }
+    if !program_found {
+        return (
+            AuthReport {
+                status: "unchecked".to_owned(),
+                ok: None,
+                detail: "non vérifiée (commande `agy` introuvable)".to_owned(),
+            },
+            None,
+        );
+    }
+    match login_exit {
+        Some(0) => (
+            AuthReport {
+                status: "ok".to_owned(),
+                ok: Some(true),
+                detail: "authentifié (agy login --status)".to_owned(),
+            },
+            None,
+        ),
+        Some(1) => (
+            AuthReport {
+                status: "missing".to_owned(),
+                ok: Some(false),
+                detail: "non authentifié (agy login --status)".to_owned(),
+            },
+            Some(
+                "Antigravity : exécuter `agy login` (ou `agy acp --login` / `agy login --no-browser` en SSH), ou définir GEMINI_API_KEY."
+                    .to_owned(),
+            ),
+        ),
+        Some(code) => (
+            AuthReport {
+                status: "unchecked".to_owned(),
+                ok: None,
+                detail: format!("statut non vérifié (agy login --status code {code})"),
+            },
+            Some(
+                "Antigravity : lancer `agy login` puis vérifier avec `rucher doctor` (ACP requiert agy >= 1.5.0)."
+                    .to_owned(),
+            ),
+        ),
+        None => (
+            AuthReport {
+                status: "unchecked".to_owned(),
+                ok: None,
+                detail: "statut non vérifié (`agy login --status` timeout ou erreur)".to_owned(),
+            },
+            Some(
+                "Antigravity : vérifier `agy --version` puis lancer `agy login` si nécessaire."
+                    .to_owned(),
+            ),
+        ),
+    }
+}
+
+fn antigravity_auth_status(
+    config: Option<&ProviderConfig>,
+) -> (Option<AuthReport>, Option<String>) {
+    let gemini_key = gemini_api_key_in_env();
+    let adc_enabled = antigravity_adc_enabled();
+    let adc_project =
+        std::env::var("GOOGLE_CLOUD_PROJECT").is_ok_and(|value| !value.trim().is_empty());
+    let configured = config
+        .and_then(|config| config.command.as_deref())
+        .map(str::trim)
+        .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
+    let resolved = rucher_providers::resolve_antigravity_command(configured);
+    let (program_found, program) = match resolved {
+        Ok(resolved) => (true, Some(resolved.program)),
+        Err(_) => (false, None),
+    };
+    let mut report =
+        classify_antigravity_auth(gemini_key, adc_enabled, adc_project, program_found, None);
+    // Sondage borné uniquement si aucun signal rapide ne conclut déjà.
+    if !gemini_key
+        && !adc_enabled
+        && program_found
+        && let Some(program) = program
+    {
+        let login_exit = run_command_bounded(
+            &program,
+            &["login", "--status"],
+            &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true")],
+            Duration::from_secs(5),
+        )
+        .and_then(|output| output.status.code());
+        report = classify_antigravity_auth(
+            gemini_key,
+            adc_enabled,
+            adc_project,
+            program_found,
+            login_exit,
+        );
+    }
+    (Some(report.0), report.1)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1143,6 +1379,13 @@ fn detect_setup_providers() -> Vec<SetupProvider> {
             source: resolved.source,
         });
     }
+    if let Ok(resolved) = rucher_providers::resolve_antigravity_command(None) {
+        detected.push(SetupProvider {
+            id: "antigravity",
+            program: resolved.program,
+            source: resolved.source,
+        });
+    }
     detected
 }
 
@@ -1158,6 +1401,7 @@ fn setup_config_toml(ids: &[&str]) -> String {
             "codex" => ("codex", "Codex CLI"),
             "opencode" => ("opencode", "OpenCode"),
             "vibe" => ("vibe", "Mistral Vibe (vibe-acp)"),
+            "antigravity" => ("antigravity", "Google Antigravity (agy acp)"),
             other => (other, other),
         };
         output.push_str(&format!(
@@ -1227,12 +1471,15 @@ fn write_config_atomic(path: &Path, content: &str) -> Result<(), Box<dyn Error>>
 fn cmd_setup(args: SetupArgs) -> Result<(), Box<dyn Error>> {
     let detected = detect_setup_providers();
     if detected.is_empty() {
-        println!("Aucun agent détecté (Codex CLI, OpenCode, Mistral Vibe).");
+        println!("Aucun agent détecté (Codex CLI, OpenCode, Mistral Vibe, Google Antigravity).");
         println!("Rien n'a été écrit.");
         println!("\nInstallez au moins un agent, puis relancez `rucher setup` :");
         println!("  - Codex CLI : installer Codex CLI (npm install -g @openai/codex)");
         println!("  - OpenCode : npm install -g @opencode/cli");
         println!("  - Mistral Vibe : uv tool install mistral-vibe");
+        println!(
+            "  - Google Antigravity : irm https://antigravity.google/cli/install.ps1 | iex (Windows) ou curl -fsSL https://antigravity.google/cli/install.sh | bash"
+        );
         return Ok(());
     }
     let config_path = resolve_config_path()?;
@@ -1299,10 +1546,35 @@ fn print_setup_next_steps(detected: &[SetupProvider]) {
                     );
                 }
             }
+            "antigravity" => {
+                let (auth, suggestion) = antigravity_auth_status(None);
+                match auth {
+                    Some(report) if report.status == "ok" => {
+                        println!("  - Google Antigravity : {}.", report.detail);
+                    }
+                    Some(report) => {
+                        println!("  - Google Antigravity : {}.", report.detail);
+                        if let Some(suggestion) = suggestion {
+                            println!("    {suggestion}");
+                        } else {
+                            println!(
+                                "    Se connecter avec `agy login` (ou définir GEMINI_API_KEY)."
+                            );
+                        }
+                    }
+                    None => println!("  - Google Antigravity : détecté."),
+                }
+                println!(
+                    "    Mode Auto : repli sur default (approbations demandées) si le sandbox OS n'est pas disponible ; FullAccess requiert args = [\"acp\", \"--dangerously-skip-permissions\"]."
+                );
+            }
             other => println!("  - {other} : détecté."),
         }
     }
     println!("  - Vérifier l'installation : `rucher doctor`");
+    println!(
+        "  - Relancer le serveur `rucher` s'il tournait déjà (la config est lue au démarrage)"
+    );
     println!("  - Lancer la TUI : `rucher`");
 }
 
@@ -1479,6 +1751,62 @@ mod tests {
             Some(true)
         );
         assert!(!parsed.providers.contains_key("opencode"));
+    }
+
+    #[test]
+    fn setup_toml_enables_antigravity_with_expected_label() {
+        let toml_text = setup_config_toml(&["codex", "antigravity"]);
+        assert!(toml_text.contains("# Google Antigravity (agy acp)"));
+        assert!(toml_text.contains("[providers.antigravity]\nenabled = true"));
+        let parsed = ProvidersConfig::from_toml_str(&toml_text).unwrap();
+        assert_eq!(
+            parsed
+                .providers
+                .get("antigravity")
+                .and_then(|cfg| cfg.enabled),
+            Some(true)
+        );
+        assert!(!parsed.providers.contains_key("vibe"));
+    }
+
+    #[test]
+    fn antigravity_auth_classification_covers_signals() {
+        let (report, suggestion) = classify_antigravity_auth(true, false, false, false, None);
+        assert_eq!(report.status, "ok");
+        assert_eq!(report.ok, Some(true));
+        assert!(suggestion.is_none());
+
+        let (report, _) = classify_antigravity_auth(false, true, true, false, None);
+        assert_eq!(report.status, "ok");
+        assert!(report.detail.contains("ADC"));
+
+        let (report, suggestion) = classify_antigravity_auth(false, true, false, false, None);
+        assert_eq!(report.status, "unchecked");
+        assert!(suggestion.unwrap().contains("GOOGLE_CLOUD_PROJECT"));
+
+        let (report, _) = classify_antigravity_auth(false, false, false, false, None);
+        assert_eq!(report.status, "unchecked");
+        assert!(report.detail.contains("introuvable"));
+
+        let (report, _) = classify_antigravity_auth(false, false, false, true, Some(0));
+        assert_eq!(report.status, "ok");
+        assert_eq!(report.ok, Some(true));
+
+        let (report, suggestion) = classify_antigravity_auth(false, false, false, true, Some(1));
+        assert_eq!(report.status, "missing");
+        assert_eq!(report.ok, Some(false));
+        assert!(suggestion.unwrap().contains("agy login"));
+
+        // Code inattendu (ex. 2 = flag --status inconnu) : jamais « missing ».
+        let (report, suggestion) = classify_antigravity_auth(false, false, false, true, Some(2));
+        assert_eq!(report.status, "unchecked");
+        assert!(report.ok.is_none());
+        assert!(report.detail.contains("code 2"));
+        assert!(suggestion.is_some());
+
+        let (report, _) = classify_antigravity_auth(false, false, false, true, None);
+        assert_eq!(report.status, "unchecked");
+        assert!(report.ok.is_none());
     }
 
     #[test]

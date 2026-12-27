@@ -138,9 +138,26 @@ impl SupervisedChild {
         cwd: Option<&Path>,
         stderr_sink: Option<mpsc::UnboundedSender<String>>,
     ) -> Result<(Self, ChildPipes), ProviderError> {
+        Self::spawn_with_stderr_sink_and_env(program, args, cwd, stderr_sink, &[]).await
+    }
+
+    /// Comme [`Self::spawn_with_stderr_sink`], avec variables d'environnement
+    /// additionnelles pour le processus enfant (surchargeant l'héritage).
+    pub async fn spawn_with_stderr_sink_and_env(
+        program: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+        stderr_sink: Option<mpsc::UnboundedSender<String>>,
+        extra_env: &[(String, String)],
+    ) -> Result<(Self, ChildPipes), ProviderError> {
         let mut command = Command::new(program);
         command
             .args(args)
+            .envs(
+                extra_env
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

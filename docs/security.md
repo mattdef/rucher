@@ -29,6 +29,26 @@ TLS intégré, OAuth/MCP, multi-utilisateur, isolation sandbox des agents, chiff
   demandé ; processus tués à la fermeture/archivage ; aucune séquence n'est exécutée par le
   serveur (le rendu VT est côté client) ; réponse automatique DSR ConPTY uniquement.
 - `thread.update` : changement de provider validé contre le registre ; mode de permission refusé
-  si le provider ne l'expose pas dans `capabilities.permission_modes`.
+  si le provider ne le déclare pas dans `capabilities.permission_modes`.
 - Recherche et réglages : scopes `read`/`operate` inchangés, aucun secret stocké dans les
   réglages par défaut ; les journaux n'incluent ni jetons ni contenu brut des fichiers.
+
+## Google Antigravity (`agy acp`)
+
+- Le provider `antigravity` lance le binaire officiel **Antigravity CLI** (`agy acp`) en ACP v1
+  sur stdio, avec les droits de l'utilisateur OS comme les autres agents (Rucher n'ajoute pas de
+  sandbox ; le sandbox terminal d'Antigravity est optionnel et dépend de l'OS/du compte).
+- **Pas de secret dans Rucher** : `agy` gère seul son authentification (keyring OS) ; Rucher ne
+  lit ni ne copie les jetons. `GEMINI_API_KEY` n'est utilisée que si elle est déjà présente dans
+  l'environnement du serveur (héritée par le processus enfant, jamais écrite dans les requêtes
+  JSON-RPC ni journalisée). `RUCHER_ANTIGRAVITY_AUTH_METHOD` ne contient qu'un identifiant de
+  méthode (`oauth-personal`, `gemini-api-key`…), jamais de secret.
+- **`--dangerously-skip-permissions`** (opt-in explicite dans `[providers.antigravity] args`)
+  désactive les demandes d'approbation d'Antigravity et expose `FullAccess` : à réserver à un
+  environnement jetable. Par défaut, `FullAccess` n'est pas proposé et `Auto` retombe sur
+  `default` (approbations demandées) si le sandbox OS n'est pas disponible.
+- Le processus enfant reçoit `AGY_CLI_DISABLE_AUTO_UPDATE=true` (surchargeable) pour éviter les
+  conflits de verrou de l'auto-updater ; les erreurs stderr restent bornées par l'anneau commun
+  (200 lignes, 512 caractères).
+- Une méthode d'authentification `type: "terminal"` n'est jamais passée à `authenticate` ;
+  Rucher n'annonce pas `clientCapabilities.auth.terminal`.

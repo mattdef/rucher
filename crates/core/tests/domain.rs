@@ -198,6 +198,7 @@ fn every_non_create_command_is_rejected_on_a_new_thread() {
         },
         Command::Rollback {
             checkpoint_id: CheckpointId::new(),
+            conversation_rollback: true,
         },
         Command::RunStarted { run_id },
         Command::ProviderTurnCompleted {
@@ -942,6 +943,7 @@ fn rollback_requires_idle_thread_capability_and_known_checkpoint() {
 
     let events = harness.execute(Command::Rollback {
         checkpoint_id: checkpoint.id,
+        conversation_rollback: true,
     });
     assert!(matches!(
         events.as_slice(),
@@ -963,6 +965,7 @@ fn rollback_requires_idle_thread_capability_and_known_checkpoint() {
         harness
             .try_execute(Command::Rollback {
                 checkpoint_id: unknown,
+                conversation_rollback: true,
             })
             .unwrap_err(),
         DomainError::CheckpointNotFound(unknown)
@@ -974,6 +977,7 @@ fn rollback_requires_idle_thread_capability_and_known_checkpoint() {
         harness
             .try_execute(Command::Rollback {
                 checkpoint_id: checkpoint.id,
+                conversation_rollback: true,
             })
             .unwrap_err(),
         DomainError::ThreadBusy
@@ -982,6 +986,7 @@ fn rollback_requires_idle_thread_capability_and_known_checkpoint() {
         harness
             .try_execute(Command::Rollback {
                 checkpoint_id: unknown,
+                conversation_rollback: true,
             })
             .unwrap_err(),
         DomainError::ThreadBusy
@@ -990,17 +995,19 @@ fn rollback_requires_idle_thread_capability_and_known_checkpoint() {
 
 #[test]
 fn rollback_is_refused_when_provider_lacks_conversation_rollback() {
-    let mut config = config();
-    config.conversation_rollback = false;
-    let mut harness = Harness::with_thread_config(config);
+    let mut harness = Harness::with_thread();
     let run1 = harness.send("Bonjour");
     harness.complete_run(run1, "Terminé");
     let checkpoint = harness.capture_checkpoint(run1);
 
+    // La capacité vient du provider courant (registre), pas du booléen stocké
+    // dans ThreadConfig : même un thread créé avec rollback=true la refuse si
+    // le provider courant ne la supporte plus.
     assert_eq!(
         harness
             .try_execute(Command::Rollback {
                 checkpoint_id: checkpoint.id,
+                conversation_rollback: false,
             })
             .unwrap_err(),
         DomainError::RollbackUnsupported
@@ -1010,6 +1017,7 @@ fn rollback_is_refused_when_provider_lacks_conversation_rollback() {
         harness
             .try_execute(Command::Rollback {
                 checkpoint_id: CheckpointId::new(),
+                conversation_rollback: false,
             })
             .unwrap_err(),
         DomainError::RollbackUnsupported
@@ -1083,6 +1091,7 @@ fn archive_thread_requires_idle_thread_and_blocks_future_commands() {
         },
         Command::Rollback {
             checkpoint_id: checkpoint.id,
+            conversation_rollback: true,
         },
         Command::RunStarted { run_id },
         Command::ProviderTurnCompleted {
@@ -1170,6 +1179,7 @@ fn full_lifecycle_keeps_domain_invariants() {
 
     harness.execute(Command::Rollback {
         checkpoint_id: checkpoint2.id,
+        conversation_rollback: true,
     });
     assert!(harness.state.check_invariants().is_ok());
     assert_eq!(harness.state.thread_status(), ThreadStatus::Idle);

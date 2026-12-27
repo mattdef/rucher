@@ -17,8 +17,8 @@ mod win_job;
 
 pub use acp::AcpProvider;
 pub use binary::{
-    ResolvedCommand, find_in_path, resolve_codex_command, resolve_opencode_command,
-    resolve_vibe_acp_command,
+    ResolvedCommand, antigravity_install_candidates, find_in_path, resolve_antigravity_command,
+    resolve_codex_command, resolve_opencode_command, resolve_vibe_acp_command,
 };
 pub use codex::CodexProvider;
 pub use error::ProviderError;

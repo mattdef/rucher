@@ -151,3 +151,63 @@ async fn graceful_wait_returns_when_child_exits_by_itself() {
         .expect("shutdown");
     assert!(started.elapsed() < Duration::from_secs(2));
 }
+
+#[tokio::test]
+async fn antigravity_provider_spawns_helper_with_default_acp_args_and_usage() {
+    use rucher_protocol::{RunId, RuntimeMode, ThreadId, Usage};
+    use rucher_providers::{AcpProvider, Provider as _, ProviderEvent, StartSessionParams};
+    use tokio::sync::mpsc;
+
+    let provider = AcpProvider::antigravity(HELPER, Vec::new());
+    let info = provider.info();
+    assert_eq!(info.id, "antigravity");
+    assert!(info.available, "{:?}", info.detail);
+    assert_eq!(info.capabilities.models[0].id, "antigravity-default");
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = provider
+        .start_session(
+            StartSessionParams {
+                thread_id: ThreadId::new(),
+                run_id: RunId::new(),
+                cwd: dir.path().to_path_buf(),
+                model_id: "antigravity-default".to_owned(),
+                model_variant: None,
+                runtime_mode: RuntimeMode::AutoAcceptEdits,
+                resume_id: None,
+            },
+            tx,
+        )
+        .await
+        .expect("start_session via helper ACP (args par défaut ['acp'])");
+    assert_eq!(session.resume_id().as_deref(), Some("helper-session"));
+    session.send_turn("ping".to_owned()).await.unwrap();
+
+    let mut deltas = Vec::new();
+    let mut completed = None;
+    let collect = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = rx.recv().await {
+            match event {
+                ProviderEvent::TextDelta(text) => deltas.push(text),
+                ProviderEvent::TurnCompleted { usage } => {
+                    completed = Some(usage);
+                    break;
+                }
+                ProviderEvent::TurnFailed { message } => panic!("tour échoué: {message}"),
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(collect.is_ok(), "timeout tour helper ACP");
+    assert_eq!(deltas, vec!["OK".to_owned()]);
+    assert_eq!(
+        completed,
+        Some(Some(Usage {
+            input_tokens: 3,
+            output_tokens: 1
+        }))
+    );
+    session.shutdown().await.unwrap();
+}

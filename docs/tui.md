@@ -32,7 +32,7 @@ caractère revient en édition.
 | `Échap` | En édition → navigation · En navigation → effacer le statut / fermer overlay |
 | `F4` puis `↑` / `↓`, `Entrée` | Choisir un thread dans la liste puis ouvrir le composer (`Ctrl+K` permet aussi de chercher un thread) |
 | Souris | Clic sur un thread pour l'ouvrir, clic sur une zone pour lui donner le focus, molette pour défiler le transcript ou la liste des threads |
-| `Ctrl+N` | Nouveau thread (projet courant par défaut, provider, modèle, variant, mode ReadOnly/Auto/FullAccess, worktree si dépôt Git) |
+| `Ctrl+N` | Nouveau thread (projet courant par défaut, provider, modèle, variant, mode ReadOnly/AutoAcceptEdits/Auto/FullAccess selon le provider, worktree si dépôt Git) |
 | `Ctrl+P` | Ajouter un projet (chemin d'un dépôt Git ou d'un répertoire local), depuis la TUI principale ou `Ctrl+N` |
 | `Ctrl+E` | Changer de projet courant (sélecteur de projets) |
 | `r` | Recharger projets, providers et threads (navigation) |
@@ -118,7 +118,9 @@ La TUI couvre le cœur du pilotage d'agents :
   workflows/schedules, multi-repo, side chats, `/goal`, revue de PR distante et intégrations
   issues restent hors périmètre (voir le plan `rucher-tui-parite-coeur`).
 - Les modes de permission sont limités aux modes réellement exposés par le provider
-  (`AutoAcceptEdits` est refusé si le provider ne le distingue pas).
+  (`AutoAcceptEdits` est refusé si le provider ne le distingue pas ; pour Antigravity,
+  `FullAccess` n'apparaît que si `args` contient `--dangerously-skip-permissions` et `Auto`
+  retombe sur `default` averti quand le sandbox OS rend `auto` indisponible).
 - Les sous-agents sont câblés pour `fake` (tests), ACP (`subagent_update` et sessions
   enfants OpenCode via `_meta["opencode/child-session"]`) et Codex (`collabAgentToolCall`
   et `subAgentActivity`) ; les sous-agents encore `running` passent en `completed` à la
@@ -130,9 +132,10 @@ La TUI couvre le cœur du pilotage d'agents :
 - Streaming throttlé : les deltas `run.delta` sont bufferisés et appliqués au tick TUI
   (120 ms), et le message en cours est mis en cache Markdown par run ; un burst de
   deltas ne déclenche plus un re-parsing complet par delta.
-- Rewind : pour les providers sans rewind natif (ACP : OpenCode, Vibe), `rewind` tronque
-  les messages côté domaine et invalide la session provider ; le tour suivant reçoit un
+- Rewind : pour les providers sans rewind natif (ACP : OpenCode, Vibe, Antigravity), `rewind`
+  tronque les messages côté domaine et invalide la session provider ; le tour suivant reçoit un
   contexte borné des messages restants. Le rollback de checkpoint conversationnel reste
-  limité aux providers avec rollback natif (Codex, fake).
+  limité aux providers avec rollback natif (Codex, fake) et la capacité est relue sur le
+  provider courant du registre après un changement de provider.
 - Panneau Fichiers : `o` ouvre le fichier sélectionné avec l'application système par
   défaut (preview externe images/PDF/HTML), `Entrée` l'affiche dans la TUI, `e` l'édite.

@@ -364,9 +364,20 @@ pub(super) async fn dispatch(
         Method::ThreadRollback => {
             check_scopes(scopes, Scopes::OPERATE)?;
             let params: ThreadRollbackParams = parse_params(request)?;
+            let detail = thread_detail(state, params.thread_id).await?;
+            // Capacité lue sur le provider courant du registre (le booléen stocké
+            // dans ThreadConfig peut être obsolète après un changement de provider).
+            let conversation_rollback = state
+                .registry
+                .get(&detail.summary.provider_id)
+                .is_some_and(|provider| provider.info().capabilities.conversation_rollback);
             state
                 .orchestrator
-                .rollback(params.thread_id, params.checkpoint_id)
+                .rollback(
+                    params.thread_id,
+                    params.checkpoint_id,
+                    conversation_rollback,
+                )
                 .await
                 .map_err(orchestrator_error)?;
             let detail = thread_detail(state, params.thread_id).await?;

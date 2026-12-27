@@ -472,6 +472,86 @@ fn registry_from_config_registers_opencode_with_explicit_binary() {
 }
 
 #[test]
+fn registry_from_config_registers_antigravity_with_explicit_binary() {
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let exe = dir
+        .path()
+        .join(if cfg!(windows) { "agy.exe" } else { "agy" });
+    std::fs::write(&exe, b"stub").unwrap();
+    let config = ProvidersConfig {
+        providers: BTreeMap::from([(
+            "antigravity".to_owned(),
+            ProviderConfig {
+                enabled: Some(true),
+                command: Some(exe.to_string_lossy().into_owned()),
+                args: Vec::new(),
+                scenario: None,
+            },
+        )]),
+    };
+    let registry = ProviderRegistry::from_config(&config).unwrap();
+    let infos = registry.list();
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].id, "antigravity");
+    assert_eq!(infos[0].name, "Google Antigravity");
+    assert!(infos[0].available);
+    assert_eq!(infos[0].detail.as_deref(), Some("source: config"));
+    assert!(infos[0].capabilities.resume);
+    assert!(!infos[0].capabilities.conversation_rollback);
+    assert_eq!(
+        infos[0].capabilities.permission_modes,
+        vec![
+            RuntimeMode::ReadOnly,
+            RuntimeMode::AutoAcceptEdits,
+            RuntimeMode::Auto
+        ]
+    );
+    assert_eq!(infos[0].capabilities.models[0].id, "antigravity-default");
+    let provider = registry.get("antigravity").unwrap();
+    assert_eq!(provider.info().id, "antigravity");
+
+    // `--dangerously-skip-permissions` explicite expose FullAccess.
+    let bypass = ProvidersConfig {
+        providers: BTreeMap::from([(
+            "antigravity".to_owned(),
+            ProviderConfig {
+                enabled: Some(true),
+                command: Some(exe.to_string_lossy().into_owned()),
+                args: vec![
+                    "acp".to_owned(),
+                    "--dangerously-skip-permissions".to_owned(),
+                ],
+                scenario: None,
+            },
+        )]),
+    };
+    let bypass_registry = ProviderRegistry::from_config(&bypass).unwrap();
+    assert_eq!(
+        bypass_registry.list()[0].capabilities.permission_modes,
+        vec![
+            RuntimeMode::ReadOnly,
+            RuntimeMode::AutoAcceptEdits,
+            RuntimeMode::Auto,
+            RuntimeMode::FullAccess
+        ]
+    );
+
+    // Désactivé explicitement : absent du registre.
+    let disabled = ProvidersConfig {
+        providers: BTreeMap::from([(
+            "antigravity".to_owned(),
+            ProviderConfig {
+                enabled: Some(false),
+                ..ProviderConfig::default()
+            },
+        )]),
+    };
+    assert!(ProviderRegistry::from_config(&disabled).unwrap().is_empty());
+}
+
+#[test]
 fn registry_from_config_registers_acp_and_codex() {
     use std::collections::BTreeMap;
 

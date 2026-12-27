@@ -1,10 +1,11 @@
-//! Résolution du binaire Codex : configuration explicite, `PATH`, alias Store,
-//! package Windows Store `OpenAI.Codex`, bundles macOS.
+//! Résolution des binaires des providers : configuration explicite, `PATH`,
+//! alias Store, package Windows Store `OpenAI.Codex`, bundles macOS, shims
+//! `uv`/npm et installation utilisateur d'Antigravity CLI (`agy`).
 
 use std::path::{Path, PathBuf};
 
 /// Commande résolue et sa provenance (`config`, `path`, `windows-alias`,
-/// `windows-store`, `macos-app`).
+/// `windows-store`, `macos-app`, `npm`, `uv-tools`, `user-install`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedCommand {
     pub program: String,
@@ -245,6 +246,112 @@ pub fn resolve_opencode_command(configured: Option<&str>) -> Result<ResolvedComm
     ))
 }
 
+/// Candidats d'installation standard d'Antigravity CLI (`agy`) hors `PATH`.
+///
+/// Windows : `%LOCALAPPDATA%\agy\bin\agy.exe` (repli
+/// `%USERPROFILE%\AppData\Local\agy\bin\agy.exe`). macOS/Linux : `~/.local/bin/agy`.
+///
+/// Exclut volontairement `Antigravity.exe` (application de bureau Electron),
+/// `language_server.exe`/`agentapi.bat` (pont IDE, pas un serveur ACP) et les
+/// copies internes des caches d'éditeurs tiers.
+pub fn antigravity_install_candidates(
+    home: Option<&Path>,
+    local_app_data: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(local) = local_app_data {
+            candidates.push(local.join("agy").join("bin").join("agy.exe"));
+        }
+        if let Some(home) = home {
+            let derived = home
+                .join("AppData")
+                .join("Local")
+                .join("agy")
+                .join("bin")
+                .join("agy.exe");
+            if !candidates.contains(&derived) {
+                candidates.push(derived);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = local_app_data;
+        if let Some(home) = home {
+            candidates.push(home.join(".local").join("bin").join("agy"));
+        }
+    }
+    candidates
+}
+
+/// Résout le binaire Antigravity CLI (`agy acp`).
+///
+/// `configured` : chemin/nom explicite, ou `None`/`"auto"` pour l'auto-détection.
+/// En mode auto : `agy` dans le `PATH` → installation utilisateur
+/// (`%LOCALAPPDATA%\agy\bin\agy.exe` sous Windows, `~/.local/bin/agy` sinon).
+///
+/// N'utilise jamais l'application de bureau (`Antigravity.exe`) ni le pont de
+/// langage `language_server.exe`/`agentapi.bat`, qui ne sont pas des serveurs ACP.
+pub fn resolve_antigravity_command(configured: Option<&str>) -> Result<ResolvedCommand, String> {
+    if let Some(command) = configured
+        .map(str::trim)
+        .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"))
+    {
+        let path = Path::new(command);
+        if command.contains('/') || command.contains('\\') || path.is_absolute() {
+            if path.is_file() {
+                return Ok(ResolvedCommand {
+                    program: command.to_owned(),
+                    source: "config",
+                });
+            }
+            return Err(format!(
+                "binaire Antigravity CLI (agy) introuvable: {command}"
+            ));
+        }
+        if let Some(found) = find_in_path(command) {
+            return Ok(ResolvedCommand {
+                program: found.to_string_lossy().into_owned(),
+                source: "config",
+            });
+        }
+        return Err(format!(
+            "binaire Antigravity CLI (agy) introuvable: {command}"
+        ));
+    }
+
+    let mut attempts: Vec<&str> = Vec::new();
+    if let Some(found) = find_in_path("agy") {
+        return Ok(ResolvedCommand {
+            program: found.to_string_lossy().into_owned(),
+            source: "path",
+        });
+    }
+    attempts.push("PATH (agy)");
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    for candidate in antigravity_install_candidates(home.as_deref(), local_app_data.as_deref()) {
+        if candidate.is_file() {
+            return Ok(ResolvedCommand {
+                program: candidate.to_string_lossy().into_owned(),
+                source: "user-install",
+            });
+        }
+    }
+    #[cfg(windows)]
+    attempts.push("%LOCALAPPDATA%\\agy\\bin\\agy.exe");
+    #[cfg(not(windows))]
+    attempts.push("~/.local/bin/agy");
+    Err(format!(
+        "binaire Antigravity CLI (agy) introuvable (essayé : {})",
+        attempts.join(", ")
+    ))
+}
+
 #[cfg(windows)]
 fn discover_opencode_npm_exe() -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
@@ -472,6 +579,58 @@ mod tests {
         assert_eq!(Path::new(&resolved.program), exe);
         let err = resolve_opencode_command(Some("opencode-inexistant-xyz")).unwrap_err();
         assert!(err.contains("introuvable"));
+    }
+
+    #[test]
+    fn antigravity_explicit_resolution_and_missing_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let exe = dir
+            .path()
+            .join(if cfg!(windows) { "agy.exe" } else { "agy" });
+        std::fs::write(&exe, b"stub").unwrap();
+        let resolved = resolve_antigravity_command(Some(&exe.to_string_lossy())).unwrap();
+        assert_eq!(resolved.source, "config");
+        assert_eq!(Path::new(&resolved.program), exe);
+        let err = resolve_antigravity_command(Some("agy-inexistant-xyz")).unwrap_err();
+        assert!(err.contains("introuvable"), "{err}");
+        assert!(err.contains("Antigravity"), "{err}");
+    }
+
+    #[test]
+    fn antigravity_install_candidates_match_platform_layout() {
+        let home = Path::new("/home/test");
+        let local = Path::new("/local");
+        let candidates = antigravity_install_candidates(Some(home), Some(local));
+        if cfg!(windows) {
+            assert_eq!(candidates[0], local.join("agy").join("bin").join("agy.exe"));
+            assert!(
+                candidates.contains(
+                    &home
+                        .join("AppData")
+                        .join("Local")
+                        .join("agy")
+                        .join("bin")
+                        .join("agy.exe")
+                )
+            );
+        } else {
+            assert_eq!(
+                candidates,
+                vec![home.join(".local").join("bin").join("agy")]
+            );
+        }
+        assert!(antigravity_install_candidates(None, None).is_empty());
+    }
+
+    #[test]
+    fn antigravity_auto_treats_empty_and_auto_as_detection() {
+        // Sans configuration explicite, la fonction ne retourne jamais une
+        // erreur de chemin "config" : seule l'absence d'installation échoue.
+        for configured in [None, Some(""), Some("  "), Some("auto"), Some("AUTO")] {
+            if let Err(err) = resolve_antigravity_command(configured) {
+                assert!(err.contains("essayé"), "{err}");
+            }
+        }
     }
 
     #[test]

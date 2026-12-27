@@ -267,9 +267,16 @@ impl Orchestrator {
         &self,
         thread_id: ThreadId,
         checkpoint_id: CheckpointId,
+        conversation_rollback: bool,
     ) -> Result<SubmitOutcome, OrchestratorError> {
-        self.submit(Some(thread_id), Command::Rollback { checkpoint_id })
-            .await
+        self.submit(
+            Some(thread_id),
+            Command::Rollback {
+                checkpoint_id,
+                conversation_rollback,
+            },
+        )
+        .await
     }
 
     /// Commande interne venue d'un worker ou d'un runtime provider.

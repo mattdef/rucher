@@ -193,7 +193,7 @@ async fn fake_run_captures_checkpoint_on_hidden_git_ref() {
     assert_eq!(stored.checkpoints[0].id, detail.checkpoints[0].id);
     // L'effet Rollback passe par la voie VCS.
     orchestrator
-        .rollback(thread_id, checkpoint.id)
+        .rollback(thread_id, checkpoint.id, true)
         .await
         .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

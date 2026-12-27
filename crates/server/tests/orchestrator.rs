@@ -619,7 +619,7 @@ async fn permission_effect_and_rollback_are_forwarded_to_outbox() {
     .await;
     let checkpoint_id = detail.checkpoints[0].id;
     orchestrator
-        .rollback(thread_id, checkpoint_id)
+        .rollback(thread_id, checkpoint_id, true)
         .await
         .unwrap();
     wait_until(5, || {

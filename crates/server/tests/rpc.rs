@@ -1635,6 +1635,139 @@ async fn rewind_without_native_rollback_rebuilds_context_from_remaining_messages
     assert!(last.ends_with("Troisième"));
 }
 
+#[tokio::test]
+async fn rollback_capability_uses_current_provider_after_switch() {
+    let context = Arc::new(ContextProvider::default());
+    let mut registry = ProviderRegistry::with_fake_echo();
+    registry.register(context);
+    let server = start_server_with_registry(registry).await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": 2}))
+        .await
+        .unwrap();
+    let project = ws
+        .call(
+            "project.add",
+            json!({"path": server.repo.path().to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+    let project_id = project["id"].as_str().unwrap().to_owned();
+
+    // 1) Thread créé sous fake (conversation_rollback=true), basculé sur context
+    // (false) : le rollback de checkpoint doit être refusé malgré le booléen
+    // stocké à la création.
+    let detail = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project_id,
+                "title": "Rollback switch",
+                "providerId": "fake",
+                "modelId": "fake-fast",
+                "runtimeMode": "auto",
+                "useWorktree": true
+            }),
+        )
+        .await
+        .unwrap();
+    let thread_id = detail["id"].as_str().unwrap().to_owned();
+    ws.call(
+        "thread.send",
+        json!({"threadId": thread_id, "content": "Bonjour"}),
+    )
+    .await
+    .unwrap();
+    ws.notification("run.completed", |params| {
+        params["thread"]["id"] == thread_id
+    })
+    .await;
+    let detail = wait_for_detail(&mut ws, &thread_id, |detail| {
+        !detail["checkpoints"].as_array().unwrap().is_empty()
+    })
+    .await;
+    let checkpoint_id = detail["checkpoints"][0]["id"].as_str().unwrap().to_owned();
+
+    ws.call(
+        "thread.update",
+        json!({
+            "threadId": thread_id,
+            "providerId": "context",
+            "modelId": "ctx-1",
+            "runtimeMode": "auto"
+        }),
+    )
+    .await
+    .unwrap();
+    let refused = ws
+        .call(
+            "thread.rollback",
+            json!({"threadId": thread_id, "checkpointId": checkpoint_id}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("rollback is not supported"),
+        "refus attendu: {refused}"
+    );
+
+    // 2) Thread créé sous context (false), basculé sur fake (true) : le rollback
+    // doit être accepté malgré le booléen stocké à la création. Deux threads du
+    // même dépôt créés à quelques millisecondes d'intervalle ont des UUID v7 au
+    // même préfixe temporel : leurs worktrees doivent rester distincts.
+    let detail = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project_id,
+                "title": "Rollback switch inverse",
+                "providerId": "context",
+                "modelId": "ctx-1",
+                "runtimeMode": "auto",
+                "useWorktree": true
+            }),
+        )
+        .await
+        .unwrap();
+    let reverse_id = detail["id"].as_str().unwrap().to_owned();
+    ws.call(
+        "thread.send",
+        json!({"threadId": reverse_id, "content": "Bonjour"}),
+    )
+    .await
+    .unwrap();
+    ws.notification("run.completed", |params| {
+        params["thread"]["id"] == reverse_id
+    })
+    .await;
+    let detail = wait_for_detail(&mut ws, &reverse_id, |detail| {
+        !detail["checkpoints"].as_array().unwrap().is_empty()
+    })
+    .await;
+    let reverse_checkpoint = detail["checkpoints"][0]["id"].as_str().unwrap().to_owned();
+
+    ws.call(
+        "thread.update",
+        json!({
+            "threadId": reverse_id,
+            "providerId": "fake",
+            "modelId": "fake-fast",
+            "runtimeMode": "auto"
+        }),
+    )
+    .await
+    .unwrap();
+    ws.call(
+        "thread.rollback",
+        json!({"threadId": reverse_id, "checkpointId": reverse_checkpoint}),
+    )
+    .await
+    .unwrap();
+}
+
 /// Provider lent pour vérifier que les requêtes WS ne bloquent pas la boucle.
 struct SlowProvider;
 

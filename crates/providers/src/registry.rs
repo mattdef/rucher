@@ -159,6 +159,32 @@ impl ProviderRegistry {
             };
             registry.register(Arc::new(AcpProvider::opencode(program, args)));
         }
+        if let Some(antigravity_config) = config.providers.get("antigravity")
+            && antigravity_config.enabled.unwrap_or(true)
+        {
+            let configured = antigravity_config
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
+            let resolved = crate::binary::resolve_antigravity_command(configured);
+            let program = match &resolved {
+                Ok(resolved) => resolved.program.clone(),
+                Err(_) => configured.unwrap_or("agy").to_owned(),
+            };
+            let args = if antigravity_config.args.is_empty() {
+                vec!["acp".to_owned()]
+            } else {
+                antigravity_config.args.clone()
+            };
+            let auth_method = std::env::var("RUCHER_ANTIGRAVITY_AUTH_METHOD").ok();
+            let mut provider =
+                AcpProvider::antigravity(program, args).with_auth_method(auth_method);
+            if let Ok(resolved) = resolved {
+                provider = provider.with_source(resolved.source);
+            }
+            registry.register(Arc::new(provider));
+        }
         Ok(registry)
     }
 }
