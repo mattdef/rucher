@@ -106,9 +106,25 @@ async fn http_post(
 struct WsClient {
     stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
     next_id: u64,
+    /// Notifications reçues avant la réponse à un `call` (course possible avec
+    /// une exécution très rapide) : conservées pour `wait_notification`.
+    buffered: Vec<Value>,
 }
 
 impl WsClient {
+    async fn read_message(&mut self, context: &str) -> Value {
+        let message = tokio::time::timeout(Duration::from_secs(5), self.stream.next())
+            .await
+            .expect(context)
+            .expect("WS fermé")
+            .expect("WS erreur");
+        let text = match message {
+            Message::Text(text) => text.to_string(),
+            other => panic!("message inattendu: {other:?}"),
+        };
+        serde_json::from_str(&text).unwrap()
+    }
+
     async fn call(&mut self, method: &str, params: Value) -> Result<Value, Value> {
         self.next_id += 1;
         let id = self.next_id;
@@ -118,40 +134,33 @@ impl WsClient {
             .await
             .unwrap();
         loop {
-            let message = tokio::time::timeout(Duration::from_secs(5), self.stream.next())
-                .await
-                .expect("timeout WS")
-                .expect("WS fermé")
-                .expect("WS erreur");
-            let text = match message {
-                Message::Text(text) => text.to_string(),
-                other => panic!("message inattendu: {other:?}"),
-            };
-            let message: Value = serde_json::from_str(&text).unwrap();
+            let message = self.read_message("timeout WS").await;
             if message.get("id").and_then(Value::as_u64) == Some(id) {
                 return match message.get("error") {
                     Some(error) => Err(error.clone()),
                     None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
                 };
             }
+            if message.get("method").is_some() {
+                self.buffered.push(message);
+            }
         }
     }
 
     async fn wait_notification(&mut self, method: &str) -> Value {
+        if let Some(position) = self
+            .buffered
+            .iter()
+            .position(|message| message["method"] == method)
+        {
+            return self.buffered.remove(position);
+        }
         loop {
-            let message = tokio::time::timeout(Duration::from_secs(5), self.stream.next())
-                .await
-                .expect("timeout notification")
-                .expect("WS fermé")
-                .expect("WS erreur");
-            let text = match message {
-                Message::Text(text) => text.to_string(),
-                other => panic!("message inattendu: {other:?}"),
-            };
-            let message: Value = serde_json::from_str(&text).unwrap();
+            let message = self.read_message("timeout notification").await;
             if message["method"] == method {
                 return message;
             }
+            self.buffered.push(message);
         }
     }
 }
@@ -165,7 +174,11 @@ async fn connect_ws(
         .headers_mut()
         .insert("Authorization", format!("Bearer {token}").parse().unwrap());
     let (stream, _) = connect_async(request).await?;
-    Ok(WsClient { stream, next_id: 0 })
+    Ok(WsClient {
+        stream,
+        next_id: 0,
+        buffered: Vec::new(),
+    })
 }
 
 #[tokio::test]
