@@ -4,13 +4,14 @@ use std::time::Instant;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use rucher_protocol::{
-    ActivityEntry, CheckpointId, DeltaKind, DiffScope, DiffSummary, FileContent, FileEntry,
-    MessageAttachment, ModelInfo, ModelVariant, PermissionRequest, Project, ProjectId,
+    ActivityEntry, ActivityKind, CheckpointId, DeltaKind, DiffScope, DiffSummary, FileContent,
+    FileEntry, MessageAttachment, ModelInfo, ModelVariant, PermissionRequest, Project, ProjectId,
     ProviderInfo, QueuedTurn, RunId, RuntimeMode, SettingsResult, SubagentInfo, TerminalInfo,
     ThreadDetail, ThreadId, ThreadSearchResult, ThreadSummary,
 };
 
 use crate::keymap::Keymap;
+use crate::selection::{RenderedTextArea, SelectionArea, TextSelection, selection_text};
 use crate::theme::Theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,13 +217,47 @@ impl ActivityFilter {
             Self::Errors => Self::All,
         }
     }
+
+    /// Vrai si une entrée de ce type est visible avec ce filtre.
+    pub fn matches(self, kind: ActivityKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Tools => kind == ActivityKind::Tool,
+            Self::Errors => kind == ActivityKind::Error,
+        }
+    }
 }
+
+/// Plafond d'entrées d'activité conservées côté TUI (aligné sur `ClientState`).
+pub const MAX_ACTIVITY_ENTRIES: usize = 500;
 
 #[derive(Debug, Clone, Default)]
 pub struct ActivityState {
     pub entries: Vec<ActivityEntry>,
     pub filter: ActivityFilter,
     pub selected: usize,
+}
+
+impl ActivityState {
+    /// Ajoute une entrée et conserve au plus `MAX_ACTIVITY_ENTRIES`.
+    pub fn push(&mut self, entry: ActivityEntry) {
+        self.entries.push(entry);
+        if self.entries.len() > MAX_ACTIVITY_ENTRIES {
+            let excess = self.entries.len() - MAX_ACTIVITY_ENTRIES;
+            self.entries.drain(..excess);
+            self.selected = self.selected.saturating_sub(excess);
+        }
+    }
+
+    /// Remplace les entrées (en gardant les plus récentes) et borne la sélection.
+    pub fn set_entries(&mut self, mut entries: Vec<ActivityEntry>) {
+        if entries.len() > MAX_ACTIVITY_ENTRIES {
+            let excess = entries.len() - MAX_ACTIVITY_ENTRIES;
+            entries.drain(..excess);
+        }
+        self.entries = entries;
+        self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -244,6 +279,8 @@ pub struct ComposerState {
     pub stash: Vec<String>,
     pub chips: Vec<MessageAttachment>,
     pub scroll: u16,
+    /// Index sélectionné dans le menu de suggestions de commandes slash.
+    pub slash_selected: usize,
 }
 
 impl Default for ComposerState {
@@ -256,6 +293,7 @@ impl Default for ComposerState {
             stash: Vec::new(),
             chips: Vec::new(),
             scroll: 0,
+            slash_selected: 0,
         }
     }
 }
@@ -273,6 +311,7 @@ impl ComposerState {
         self.cursor = self.text.len();
         self.history_index = None;
         self.scroll = 0;
+        self.slash_selected = 0;
     }
 
     pub fn clear(&mut self) {
@@ -280,6 +319,7 @@ impl ComposerState {
         self.cursor = 0;
         self.history_index = None;
         self.scroll = 0;
+        self.slash_selected = 0;
     }
 
     pub fn insert_char(&mut self, ch: char) {
@@ -287,6 +327,7 @@ impl ComposerState {
         self.text.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
         self.history_index = None;
+        self.slash_selected = 0;
     }
 
     pub fn insert_newline(&mut self) {
@@ -306,6 +347,7 @@ impl ComposerState {
         self.text.drain(prev..self.cursor);
         self.cursor = prev;
         self.history_index = None;
+        self.slash_selected = 0;
     }
 
     pub fn delete_forward(&mut self) {
@@ -320,6 +362,7 @@ impl ComposerState {
             .unwrap_or(0);
         self.text.drain(self.cursor..self.cursor + len);
         self.history_index = None;
+        self.slash_selected = 0;
     }
 
     pub fn move_left(&mut self) {
@@ -473,6 +516,7 @@ impl ComposerState {
         self.text.drain(pos..end);
         self.cursor = pos;
         self.history_index = None;
+        self.slash_selected = 0;
     }
 
     pub fn delete_to_line_start(&mut self) {
@@ -481,6 +525,7 @@ impl ComposerState {
         self.text.drain(start..self.cursor);
         self.cursor = start;
         self.history_index = None;
+        self.slash_selected = 0;
     }
 }
 
@@ -501,6 +546,8 @@ pub struct FileState {
     pub edit: Option<String>,
     pub dirty: bool,
     pub editing: bool,
+    /// Décalage vertical du contenu affiché dans le panneau Fichiers.
+    pub scroll: u16,
 }
 
 #[derive(Default)]
@@ -591,6 +638,16 @@ pub struct CatalogFetch {
     pub result: Result<Vec<ModelInfo>, String>,
 }
 
+/// Élément cliquable d'un panneau (calculé au dernier rendu).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelTarget {
+    DiffFile(usize),
+    DiffScope,
+    FilesEntry(usize),
+    ActivityTab(ActivityFilter),
+    ActivityEntry(usize),
+}
+
 /// Zones cliquables calculées au dernier rendu (pour la souris).
 #[derive(Debug, Clone, Default)]
 pub struct LayoutState {
@@ -602,6 +659,14 @@ pub struct LayoutState {
     pub transcript: Rect,
     pub composer: Rect,
     pub panel: Option<Rect>,
+    /// Contenu intérieur du panneau affiché (hors bordures).
+    pub panel_inner: Option<Rect>,
+    /// Cibles cliquables du panneau affiché, en coordonnées écran.
+    pub panel_targets: Vec<(Rect, PanelTarget)>,
+    /// Contenu affiché du transcript, utilisé pour la sélection et la copie.
+    pub transcript_text: RenderedTextArea,
+    /// Contenu affiché du composer, utilisé pour la sélection et la copie.
+    pub composer_text: RenderedTextArea,
 }
 
 impl LayoutState {
@@ -621,6 +686,19 @@ impl LayoutState {
         }
         let relative = (row - self.sidebar_inner.y) as usize + self.sidebar_offset;
         self.sidebar_rows.get(relative).copied().flatten()
+    }
+
+    /// Cible cliquable du panneau sous `(column, row)`, s'il y en a une.
+    pub fn panel_target_at(&self, column: u16, row: u16) -> Option<PanelTarget> {
+        if let Some(inner) = self.panel_inner
+            && !Self::rect_contains(inner, column, row)
+        {
+            return None;
+        }
+        self.panel_targets
+            .iter()
+            .find(|(rect, _)| Self::rect_contains(*rect, column, row))
+            .map(|(_, target)| *target)
     }
 }
 
@@ -689,6 +767,7 @@ pub struct App {
     pub show_thinking: bool,
     pub spinner_tick: usize,
     pub render_cache: HashMap<rucher_protocol::MessageId, (usize, Vec<Line<'static>>)>,
+    pub selection: Option<TextSelection>,
     pub layout: LayoutState,
 }
 
@@ -763,8 +842,27 @@ impl App {
             show_thinking: false,
             spinner_tick: 0,
             render_cache: HashMap::new(),
+            selection: None,
             layout: LayoutState::default(),
         }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    pub fn selection_area(&self, area: SelectionArea) -> &RenderedTextArea {
+        match area {
+            SelectionArea::Transcript => &self.layout.transcript_text,
+            SelectionArea::Composer => &self.layout.composer_text,
+        }
+    }
+
+    /// Texte de la sélection courante, s'il y en a un.
+    pub fn selected_text(&self) -> Option<String> {
+        let selection = self.selection?;
+        let text = selection_text(self.selection_area(selection.area), &selection);
+        (!text.is_empty()).then_some(text)
     }
 
     pub fn current_project(&self) -> Option<&Project> {
@@ -812,6 +910,7 @@ impl App {
         self.pending_thinking.clear();
         self.stream_render_cache.clear();
         self.render_cache.clear();
+        self.selection = None;
         self.undo = None;
         self.panel = Panel::None;
         if self.focus == Focus::Panel {

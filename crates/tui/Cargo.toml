@@ -12,7 +12,8 @@ description = "TUI ratatui/crossterm pour piloter les threads d'agents de Rucher
 workspace = true
 
 [dependencies]
-crossterm = { workspace = true, features = ["event-stream"] }
+arboard.workspace = true
+crossterm = { workspace = true, features = ["event-stream", "osc52"] }
 directories.workspace = true
 toml.workspace = true
 unicode-width.workspace = true

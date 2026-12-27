@@ -159,6 +159,68 @@ fn palette_lists_commands_and_filters() {
 }
 
 #[test]
+fn slash_command_catalog_filters_and_resolves_aliases() {
+    assert_eq!(commands::slash_query("/di"), Some("di"));
+    assert_eq!(commands::slash_query("/"), Some(""));
+    assert_eq!(commands::slash_query("/diff turn"), None);
+    assert_eq!(commands::slash_query("bonjour /diff"), None);
+
+    let all = commands::slash_suggestions("");
+    assert!(all.iter().any(|command| command.name == "help"));
+    let filtered = commands::slash_suggestions("di");
+    assert_eq!(filtered.first().map(|command| command.name), Some("diff"));
+    let thinking = commands::slash_suggestions("reflexion");
+    assert!(thinking.iter().any(|command| command.name == "thinking"));
+    assert!(commands::slash_suggestions("zzzz").is_empty());
+
+    assert_eq!(
+        commands::find_slash_command("projects").map(|command| command.name),
+        Some("projet")
+    );
+    assert_eq!(
+        commands::find_slash_command("réflexion").map(|command| command.name),
+        Some("thinking")
+    );
+    assert!(commands::find_slash_command("nope").is_none());
+}
+
+#[test]
+fn composer_slash_menu_overlay_appears_and_filters() {
+    let mut app = sample_app();
+    app.focus = Focus::Composer;
+    app.composer.set_text("/");
+    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    terminal
+        .draw(|frame| render::draw(frame, &mut app))
+        .unwrap();
+    let text = rendered_text(&terminal);
+    assert!(text.contains("Commandes ("), "snapshot:\n{text}");
+    assert!(text.contains("/help"), "snapshot:\n{text}");
+    assert!(text.contains("/diff"), "snapshot:\n{text}");
+    assert!(text.contains("Ouvrir le panneau Diff"), "snapshot:\n{text}");
+
+    app.composer.set_text("/di");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app))
+        .unwrap();
+    let text = rendered_text(&terminal);
+    assert!(text.contains("/diff"), "snapshot:\n{text}");
+    assert!(text.contains("/di"), "snapshot:\n{text}");
+    assert!(!text.contains("/help"), "snapshot:\n{text}");
+
+    app.composer.set_text("/diff turn");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app))
+        .unwrap();
+    let text = rendered_text(&terminal);
+    assert!(
+        !text.contains("Ouvrir le panneau Diff"),
+        "snapshot:\n{text}"
+    );
+    assert!(!text.contains("/help"), "snapshot:\n{text}");
+}
+
+#[test]
 fn palette_lists_projects_and_marks_current() {
     let mut app = sample_app();
     let other_id = ProjectId::new();
@@ -688,6 +750,362 @@ fn mouse_layout_maps_clicks_to_threads_and_regions() {
 }
 
 #[test]
+fn mouse_targets_diff_files_and_scope() {
+    use crate::state::PanelTarget;
+    use rucher_protocol::{FileDiff, FileStatus};
+
+    let mut app = rich_app();
+    app.diff.summary.as_mut().unwrap().files.push(FileDiff {
+        path: "src/main.rs".to_owned(),
+        old_path: None,
+        status: FileStatus::Added,
+        additions: 4,
+        deletions: 0,
+        binary: false,
+        patch: Some("@@ -0,0 +1,4 @@\n+fn main() {}".to_owned()),
+        truncated: false,
+    });
+    app.diff.selected_file = 0;
+    app.panel = Panel::Diff;
+    app.focus = Focus::Panel;
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    terminal
+        .draw(|frame| render::draw(frame, &mut app))
+        .unwrap();
+    let inner = app.layout.panel_inner.expect("panneau visible");
+    let rect_for = |app: &App, target: PanelTarget| {
+        app.layout
+            .panel_targets
+            .iter()
+            .find(|(_, candidate)| *candidate == target)
+            .map(|(rect, _)| *rect)
+            .expect("cible cliquable")
+    };
+
+    let second = rect_for(&app, PanelTarget::DiffFile(1));
+    assert!(second.y > inner.y);
+    assert_eq!(
+        app.layout.panel_target_at(second.x, second.y),
+        Some(PanelTarget::DiffFile(1))
+    );
+    let target = app.layout.panel_target_at(second.x, second.y).unwrap();
+    assert_eq!(
+        effects::apply_panel_target(&mut app, target),
+        effects::PanelMouseAction::None
+    );
+    assert_eq!(app.diff.selected_file, 1);
+
+    let scope = rect_for(&app, PanelTarget::DiffScope);
+    assert_eq!(scope.y, inner.y);
+    let target = app.layout.panel_target_at(scope.x, scope.y).unwrap();
+    assert_eq!(
+        effects::apply_panel_target(&mut app, target),
+        effects::PanelMouseAction::CycleDiffScope
+    );
+
+    assert!(
+        !app.layout
+            .panel_targets
+            .iter()
+            .any(|(rect, target)| *target == PanelTarget::DiffFile(0) && rect.height == 0)
+    );
+    effects::scroll_diff_by(&mut app, 4);
+    assert_eq!(app.diff.scroll, 4);
+    effects::scroll_diff_by(&mut app, -10);
+    assert_eq!(app.diff.scroll, 0);
+}
+
+#[test]
+fn mouse_targets_file_entries_and_scrolls_content() {
+    use crate::state::PanelTarget;
+    use rucher_protocol::{FileContent, FileEntry};
+
+    let mut app = rich_app();
+    app.files = Default::default();
+    app.files.entries = vec![
+        FileEntry {
+            name: "src".to_owned(),
+            path: "src".to_owned(),
+            is_dir: true,
+            size: 0,
+            ignored: false,
+        },
+        FileEntry {
+            name: "README.md".to_owned(),
+            path: "README.md".to_owned(),
+            is_dir: false,
+            size: 12,
+            ignored: false,
+        },
+    ];
+    app.panel = Panel::Files;
+    app.focus = Focus::Panel;
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    terminal
+        .draw(|frame| render::draw(frame, &mut app))
+        .unwrap();
+    let readme = app
+        .layout
+        .panel_targets
+        .iter()
+        .find(|(_, target)| *target == PanelTarget::FilesEntry(1))
+        .map(|(rect, _)| *rect)
+        .expect("cible du fichier README");
+    assert_eq!(
+        app.layout.panel_target_at(readme.x, readme.y),
+        Some(PanelTarget::FilesEntry(1))
+    );
+    let target = app.layout.panel_target_at(readme.x, readme.y).unwrap();
+    assert_eq!(
+        effects::apply_panel_target(&mut app, target),
+        effects::PanelMouseAction::OpenFile(1)
+    );
+    assert_eq!(app.files.selected, 1);
+
+    effects::handle_panel_scroll(&mut app, -3);
+    assert_eq!(app.files.selected, 0);
+    effects::handle_panel_scroll(&mut app, 3);
+    assert_eq!(app.files.selected, 1);
+
+    app.files.path = Some("README.md".to_owned());
+    app.files.content = Some(FileContent {
+        path: "README.md".to_owned(),
+        content: "ligne\n".repeat(60),
+        truncated: false,
+        binary: false,
+        hash: None,
+    });
+    app.files.edit = Some("ligne\n".repeat(60));
+    effects::handle_panel_scroll(&mut app, 3);
+    assert_eq!(app.files.scroll, 3);
+    effects::scroll_files_by(&mut app, -1);
+    assert_eq!(app.files.scroll, 2);
+    effects::handle_panel_scroll(&mut app, -10);
+    assert_eq!(app.files.scroll, 0);
+}
+
+#[test]
+fn mouse_targets_activity_tabs_and_entries() {
+    use crate::state::{ActivityFilter, PanelTarget};
+
+    let mut app = rich_app();
+    app.activity.entries[0].message = "outil très long ".repeat(40);
+    app.panel = Panel::Activity;
+    app.focus = Focus::Panel;
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    terminal
+        .draw(|frame| render::draw(frame, &mut app))
+        .unwrap();
+    let rect_for = |app: &App, target: PanelTarget| {
+        app.layout
+            .panel_targets
+            .iter()
+            .find(|(_, candidate)| *candidate == target)
+            .map(|(rect, _)| *rect)
+            .expect("cible cliquable")
+    };
+
+    for filter in [
+        ActivityFilter::All,
+        ActivityFilter::Tools,
+        ActivityFilter::Errors,
+    ] {
+        let rect = rect_for(&app, PanelTarget::ActivityTab(filter));
+        assert!(rect.width > 0);
+        assert_eq!(
+            app.layout.panel_target_at(rect.x, rect.y),
+            Some(PanelTarget::ActivityTab(filter))
+        );
+    }
+
+    let tools = rect_for(&app, PanelTarget::ActivityTab(ActivityFilter::Tools));
+    let target = app.layout.panel_target_at(tools.x, tools.y).unwrap();
+    assert_eq!(
+        effects::apply_panel_target(&mut app, target),
+        effects::PanelMouseAction::None
+    );
+    assert_eq!(app.activity.filter, ActivityFilter::Tools);
+    assert_eq!(app.activity.selected, 0);
+    // Seule l'entrée Tool reste visible avec ce filtre.
+    terminal
+        .draw(|frame| render::draw(frame, &mut app))
+        .unwrap();
+    let entry_targets: Vec<_> = app
+        .layout
+        .panel_targets
+        .iter()
+        .filter(|(_, target)| matches!(target, PanelTarget::ActivityEntry(_)))
+        .collect();
+    assert_eq!(entry_targets.len(), 1);
+    assert_eq!(entry_targets[0].1, PanelTarget::ActivityEntry(0));
+
+    let errors = rect_for(&app, PanelTarget::ActivityTab(ActivityFilter::Errors));
+    let target = app.layout.panel_target_at(errors.x, errors.y).unwrap();
+    effects::apply_panel_target(&mut app, target);
+    assert_eq!(app.activity.filter, ActivityFilter::Errors);
+    assert_eq!(app.activity.selected, 1);
+
+    // Retour à "Tout" : la ligne longue de l'entrée 0 occupe plusieurs lignes
+    // visuelles et les cibles des lignes suivantes restent alignées.
+    let all = rect_for(&app, PanelTarget::ActivityTab(ActivityFilter::All));
+    let target = app.layout.panel_target_at(all.x, all.y).unwrap();
+    effects::apply_panel_target(&mut app, target);
+    app.activity.selected = 0;
+    terminal
+        .draw(|frame| render::draw(frame, &mut app))
+        .unwrap();
+    let entry0 = rect_for(&app, PanelTarget::ActivityEntry(0));
+    let entry1 = rect_for(&app, PanelTarget::ActivityEntry(1));
+    assert!(entry0.height > 1, "le message long doit se replier");
+    assert_eq!(
+        app.layout.panel_target_at(entry0.x, entry0.y + 1),
+        Some(PanelTarget::ActivityEntry(0))
+    );
+    assert_eq!(entry1.y, entry0.y + entry0.height);
+    let target = app.layout.panel_target_at(entry1.x, entry1.y).unwrap();
+    assert_eq!(
+        effects::apply_panel_target(&mut app, target),
+        effects::PanelMouseAction::ActivateActivity(1)
+    );
+    assert_eq!(app.activity.selected, 1);
+
+    effects::handle_panel_scroll(&mut app, 3);
+    assert_eq!(app.activity.selected, 2);
+    effects::handle_panel_scroll(&mut app, -3);
+    assert_eq!(app.activity.selected, 1);
+}
+
+#[test]
+fn rendered_selection_extracts_transcript_and_composer_text() {
+    use crate::selection::{CellPos, SelectionArea, TextSelection};
+
+    let mut app = rich_app();
+    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    terminal
+        .draw(|frame| render::draw(frame, &mut app))
+        .unwrap();
+
+    let transcript = &app.layout.transcript_text;
+    let needle: Vec<char> = "Test ajouté.".chars().collect();
+    let (row_index, start_col) = transcript
+        .rows
+        .iter()
+        .enumerate()
+        .find_map(|(row_index, row)| {
+            row.chars
+                .windows(needle.len())
+                .position(|window| window == needle.as_slice())
+                .map(|col| (row_index, col))
+        })
+        .expect("ligne du message assistant");
+    app.selection = Some(TextSelection {
+        area: SelectionArea::Transcript,
+        anchor: CellPos {
+            row: row_index as u16,
+            col: start_col as u16,
+        },
+        cursor: CellPos {
+            row: row_index as u16,
+            col: (start_col + needle.len() - 1) as u16,
+        },
+    });
+    assert_eq!(app.selected_text().as_deref(), Some("Test ajouté."));
+    terminal
+        .draw(|frame| render::draw(frame, &mut app))
+        .unwrap();
+
+    app.composer.set_text("Bonjour\nle monde");
+    app.focus = Focus::Composer;
+    terminal
+        .draw(|frame| render::draw(frame, &mut app))
+        .unwrap();
+    let composer = &app.layout.composer_text;
+    assert!(composer.rows.len() >= 2);
+    assert_eq!(composer.rows[0].chars.iter().collect::<String>(), "Bonjour");
+    assert_eq!(
+        composer.rows[1].chars.iter().collect::<String>(),
+        "le monde"
+    );
+    app.selection = Some(TextSelection {
+        area: SelectionArea::Composer,
+        anchor: CellPos { row: 0, col: 0 },
+        cursor: CellPos {
+            row: 1,
+            col: composer.rows[1].display_width() - 1,
+        },
+    });
+    assert_eq!(app.selected_text().as_deref(), Some("Bonjour\nle monde"));
+}
+
+#[test]
+fn ctrl_c_copies_active_selection_instead_of_quitting() {
+    use crate::selection::{CellPos, RenderedRow, RenderedTextArea, SelectionArea, TextSelection};
+    use ratatui::layout::Rect;
+
+    let mut app = sample_app();
+    app.layout.transcript_text = RenderedTextArea {
+        rect: Rect::new(0, 0, 20, 1),
+        rows: vec![RenderedRow {
+            chars: "hello".chars().collect(),
+            prefix_cols: 0,
+            separator_before: String::new(),
+        }],
+    };
+    app.selection = Some(TextSelection {
+        area: SelectionArea::Transcript,
+        anchor: CellPos { row: 0, col: 0 },
+        cursor: CellPos { row: 0, col: 4 },
+    });
+    let effects = crate::update::reduce(
+        &mut app,
+        crate::update::Action::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+    );
+    assert!(!app.quit);
+    assert!(matches!(
+        effects.as_slice(),
+        [crate::update::Effect::CopyText(text)] if text == "hello"
+    ));
+
+    app.selection = None;
+    let effects = crate::update::reduce(
+        &mut app,
+        crate::update::Action::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+    );
+    assert!(app.quit);
+    assert!(effects.is_empty());
+}
+
+#[test]
+fn ctrl_c_with_click_without_selection_quits() {
+    use crate::selection::{CellPos, RenderedRow, RenderedTextArea, SelectionArea, TextSelection};
+    use ratatui::layout::Rect;
+
+    let mut app = sample_app();
+    app.layout.transcript_text = RenderedTextArea {
+        rect: Rect::new(0, 0, 20, 1),
+        rows: vec![RenderedRow {
+            chars: "hello".chars().collect(),
+            prefix_cols: 0,
+            separator_before: String::new(),
+        }],
+    };
+    app.selection = Some(TextSelection {
+        area: SelectionArea::Transcript,
+        anchor: CellPos { row: 0, col: 1 },
+        cursor: CellPos { row: 0, col: 1 },
+    });
+    let effects = crate::update::reduce(
+        &mut app,
+        crate::update::Action::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+    );
+    assert!(app.quit);
+    assert!(effects.is_empty());
+}
+
+#[test]
 fn mouse_wheel_scrolls_transcript_and_tracks_follow() {
     let mut app = sample_app();
     app.transcript.max_scroll = 40;
@@ -977,4 +1395,43 @@ fn external_open_rejects_traversal_and_absolute_paths() {
     assert!(effects::panels::safe_join(root, "../secret.txt").is_err());
     assert!(effects::panels::safe_join(root, "/etc/passwd").is_err());
     assert!(effects::panels::safe_join(root, "..\\secret.txt").is_err());
+}
+
+#[test]
+fn activity_state_caps_entries_and_keeps_the_newest() {
+    use crate::state::{ActivityState, MAX_ACTIVITY_ENTRIES};
+    use rucher_protocol::{ActivityEntry, ActivityKind};
+    let thread_id = ThreadId::new();
+    let mut state = ActivityState::default();
+    for index in 0..(MAX_ACTIVITY_ENTRIES + 25) {
+        state.push(ActivityEntry {
+            id: index as i64,
+            thread_id: Some(thread_id),
+            run_id: None,
+            kind: ActivityKind::Tool,
+            message: format!("entrée-{index}"),
+            created_at: index as i64,
+        });
+    }
+    assert_eq!(state.entries.len(), MAX_ACTIVITY_ENTRIES);
+    assert_eq!(state.entries.first().unwrap().message, "entrée-25");
+    assert_eq!(
+        state.entries.last().unwrap().message,
+        format!("entrée-{}", MAX_ACTIVITY_ENTRIES + 24)
+    );
+
+    state.set_entries(
+        (0..(MAX_ACTIVITY_ENTRIES + 7))
+            .map(|index| ActivityEntry {
+                id: index as i64,
+                thread_id: Some(thread_id),
+                run_id: None,
+                kind: ActivityKind::Tool,
+                message: format!("chargée-{index}"),
+                created_at: index as i64,
+            })
+            .collect(),
+    );
+    assert_eq!(state.entries.len(), MAX_ACTIVITY_ENTRIES);
+    assert_eq!(state.entries.first().unwrap().message, "chargée-7");
 }

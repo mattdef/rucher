@@ -21,7 +21,7 @@ expression: render_snapshot(&mut app)
 │                    ╭ Actions sur les messages ──────────────────────────────────────────────────╮                    │
 │                    │ ▎ Vous       Ajoute un test                                                │                    │
 │                    │   Assistant  Test ajouté.  ```rust assert!(true); ```                      │                    │
-│                    ╰ ↑↓ message  f fork  r/R rewind  c citer  Échap ────────────────────────────╯                    │
+│                    ╰ ↑↓ message  f fork  r/R rewind  c citer  y copier  Échap ──────────────────╯                    │
 │                            │ │                                                                                       │
 │                            │ │                                                                                       │
 │                            │ │                                                                                       │

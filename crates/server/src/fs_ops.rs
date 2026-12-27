@@ -113,7 +113,7 @@ pub fn list_entries(
     let base = root.canonicalize().map_err(|err| err.to_string())?;
     let mut entries = Vec::new();
     let mut stack = vec![dir];
-    while let Some(current) = stack.pop() {
+    'entries: while let Some(current) = stack.pop() {
         let Ok(read) = std::fs::read_dir(&current) else {
             continue;
         };
@@ -121,7 +121,7 @@ pub fn list_entries(
         children.sort_by_key(|entry| entry.file_name());
         for child in children {
             if entries.len() >= max_entries {
-                return Ok(entries);
+                break 'entries;
             }
             let path = child.path();
             let name = child.file_name().to_string_lossy().into_owned();
@@ -456,5 +456,25 @@ mod tests {
         assert!(entries.iter().any(|entry| entry.path == "sub/deep.txt"));
         let limited = list_entries(dir.path(), None, 1).unwrap();
         assert_eq!(limited.len(), 1);
+    }
+
+    #[test]
+    fn list_entries_sorts_even_when_truncated() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("a_dir")).unwrap();
+        std::fs::write(dir.path().join("a_dir/a.txt"), "x").unwrap();
+        std::fs::write(dir.path().join("a_dir/b.txt"), "x").unwrap();
+        std::fs::write(dir.path().join("z.txt"), "x").unwrap();
+        let limited = list_entries(dir.path(), None, 3).unwrap();
+        assert_eq!(limited.len(), 3);
+        let keys: Vec<(bool, &str)> = limited
+            .iter()
+            .map(|entry| (entry.is_dir, entry.path.as_str()))
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort_by(|(a_dir, a_path), (b_dir, b_path)| {
+            b_dir.cmp(a_dir).then_with(|| a_path.cmp(b_path))
+        });
+        assert_eq!(keys, sorted);
     }
 }

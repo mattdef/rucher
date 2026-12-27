@@ -1949,3 +1949,368 @@ async fn terminal_close_kills_descendant_processes() {
         marker.display()
     );
 }
+
+#[tokio::test]
+async fn archive_refuses_queued_turn_and_preserves_worktree() {
+    let registry = ProviderRegistry::with_fake(FakeScenario {
+        turns: vec![FakeTurn {
+            steps: vec![
+                FakeStep::TextDelta {
+                    text: "long".to_owned(),
+                    delay_ms: 3_000,
+                },
+                FakeStep::Complete {
+                    usage: None,
+                    delay_ms: 0,
+                },
+            ],
+        }],
+    });
+    let server = start_server_with_registry(registry).await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": 2}))
+        .await
+        .unwrap();
+    let project = ws
+        .call(
+            "project.add",
+            json!({"path": server.repo.path().to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+    let detail = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project["id"],
+                "title": "Archive busy",
+                "providerId": "fake",
+                "modelId": "fake-fast",
+                "runtimeMode": "auto",
+                "useWorktree": true
+            }),
+        )
+        .await
+        .unwrap();
+    let thread_id = detail["id"].as_str().unwrap().to_owned();
+    let worktree = detail["worktree"]["path"].as_str().unwrap().to_owned();
+
+    ws.call(
+        "thread.send",
+        json!({"threadId": thread_id, "content": "premier"}),
+    )
+    .await
+    .unwrap();
+    ws.notification("run.started", |params| params["thread"]["id"] == thread_id)
+        .await;
+    let queued = ws
+        .call(
+            "thread.send",
+            json!({"threadId": thread_id, "content": "en file"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(queued["queued"], true);
+
+    let err = ws
+        .call(
+            "thread.archive",
+            json!({"threadId": thread_id, "force": true}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err["message"].as_str().unwrap_or_default().contains("busy"),
+        "refus attendu pour thread occupé: {err}"
+    );
+    assert!(
+        std::path::Path::new(&worktree).is_dir(),
+        "le worktree doit être conservé quand l'archivage est refusé"
+    );
+    let detail = ws
+        .call("thread.get", json!({"threadId": thread_id}))
+        .await
+        .unwrap();
+    assert_eq!(detail["archived"], false);
+
+    ws.call("thread.stop", json!({"threadId": thread_id}))
+        .await
+        .unwrap();
+}
+
+#[derive(Clone, Default)]
+struct RollbackFailProvider;
+
+struct RollbackFailSession {
+    events: tokio::sync::mpsc::UnboundedSender<ProviderEvent>,
+}
+
+impl Provider for RollbackFailProvider {
+    fn info(&self) -> ProviderInfo {
+        ProviderInfo {
+            id: "rollbackfail".to_owned(),
+            name: "Rollback fail".to_owned(),
+            available: true,
+            detail: None,
+            capabilities: ProviderCapabilities {
+                models: vec![ModelInfo::new("rb-1", "Rollback fail")],
+                resume: true,
+                permission_modes: vec![RuntimeMode::Auto],
+                steering: false,
+                conversation_rollback: true,
+                subagents: false,
+            },
+        }
+    }
+
+    fn start_session(
+        &self,
+        _params: StartSessionParams,
+        events: tokio::sync::mpsc::UnboundedSender<ProviderEvent>,
+    ) -> ProviderFuture<'_, Result<Box<dyn ProviderSession>, ProviderError>> {
+        Box::pin(
+            async move { Ok(Box::new(RollbackFailSession { events }) as Box<dyn ProviderSession>) },
+        )
+    }
+
+    fn rollback_conversation(
+        &self,
+        _thread_id: rucher_protocol::ThreadId,
+        _resume_id: Option<String>,
+        _turns: usize,
+    ) -> ProviderFuture<'_, Result<(), ProviderError>> {
+        Box::pin(async {
+            Err(ProviderError::Protocol(
+                "rollback provider refusé".to_owned(),
+            ))
+        })
+    }
+}
+
+impl ProviderSession for RollbackFailSession {
+    fn send_turn(&self, _prompt: String) -> ProviderFuture<'_, Result<(), ProviderError>> {
+        Box::pin(async move {
+            let _ = self.events.send(ProviderEvent::TextDelta("ok".to_owned()));
+            let _ = self
+                .events
+                .send(ProviderEvent::TurnCompleted { usage: None });
+            Ok(())
+        })
+    }
+
+    fn respond_permission(
+        &self,
+        _request_id: &str,
+        _decision: rucher_protocol::PermissionDecision,
+    ) -> ProviderFuture<'_, Result<(), ProviderError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn cancel(&self) -> ProviderFuture<'_, Result<(), ProviderError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn shutdown(&self) -> ProviderFuture<'_, Result<(), ProviderError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn resume_id(&self) -> Option<String> {
+        Some("rollbackfail-session".to_owned())
+    }
+}
+
+#[tokio::test]
+async fn rewind_provider_failure_leaves_files_untouched() {
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(RollbackFailProvider));
+    let server = start_server_with_registry(registry).await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": 2}))
+        .await
+        .unwrap();
+    let project = ws
+        .call(
+            "project.add",
+            json!({"path": server.repo.path().to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+    let detail = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project["id"],
+                "title": "Rewind provider fail",
+                "providerId": "rollbackfail",
+                "modelId": "rb-1",
+                "runtimeMode": "auto",
+                "useWorktree": true
+            }),
+        )
+        .await
+        .unwrap();
+    let thread_id = detail["id"].as_str().unwrap().to_owned();
+    let worktree = detail["worktree"]["path"].as_str().unwrap().to_owned();
+    let readme = std::path::Path::new(&worktree).join("README.md");
+    std::fs::write(&readme, "etat-checkpoint\n").unwrap();
+
+    ws.call(
+        "thread.send",
+        json!({"threadId": thread_id, "content": "premier"}),
+    )
+    .await
+    .unwrap();
+    ws.notification("run.completed", |params| {
+        params["thread"]["id"] == thread_id
+    })
+    .await;
+    let detail = wait_for_detail(&mut ws, &thread_id, |detail| {
+        !detail["checkpoints"].as_array().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(detail["messages"].as_array().unwrap().len(), 2);
+
+    // Second tour : la cible du rewind (message utilisateur 2) a un checkpoint
+    // antérieur valide (celui du tour 1), donc la restauration serait effective
+    // si le provider n'échouait pas avant.
+    std::fs::write(&readme, "etat-avant-tour2\n").unwrap();
+    ws.call(
+        "thread.send",
+        json!({"threadId": thread_id, "content": "deuxième"}),
+    )
+    .await
+    .unwrap();
+    ws.notification("run.completed", |params| {
+        params["thread"]["id"] == thread_id
+    })
+    .await;
+    let detail = wait_for_detail(&mut ws, &thread_id, |detail| {
+        detail["messages"].as_array().unwrap().len() == 4
+            && detail["checkpoints"].as_array().unwrap().len() >= 2
+    })
+    .await;
+    let user_message_id = detail["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .nth(1)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let before_messages = detail["messages"].as_array().unwrap().len();
+
+    // Modification postérieure au dernier checkpoint : elle ne doit pas être
+    // écrasée puisque le rollback conversationnel provider échoue avant la
+    // restauration.
+    std::fs::write(&readme, "etat-courant\n").unwrap();
+    let err = ws
+        .call(
+            "thread.rewind",
+            json!({
+                "threadId": thread_id,
+                "fromMessageId": user_message_id,
+                "restoreFiles": true
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("rollback provider refusé"),
+        "erreur provider attendue: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&readme).unwrap(),
+        "etat-courant\n",
+        "les fichiers ne doivent pas être restaurés si le provider échoue"
+    );
+    let detail = ws
+        .call("thread.get", json!({"threadId": thread_id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        detail["messages"].as_array().unwrap().len(),
+        before_messages
+    );
+}
+
+#[tokio::test]
+async fn terminal_exited_reports_real_exit_code() {
+    let server = start_server().await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": 2}))
+        .await
+        .unwrap();
+    let project = ws
+        .call(
+            "project.add",
+            json!({"path": server.repo.path().to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+    let detail = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project["id"],
+                "title": "Terminal exit code",
+                "providerId": "fake",
+                "modelId": "fake-fast",
+                "runtimeMode": "auto",
+                "useWorktree": false
+            }),
+        )
+        .await
+        .unwrap();
+    let thread_id = detail["id"].as_str().unwrap().to_owned();
+    let terminal = ws
+        .call(
+            "terminal.create",
+            json!({"threadId": thread_id, "cols": 80, "rows": 24}),
+        )
+        .await
+        .unwrap();
+    let terminal_id = terminal["id"].as_str().unwrap().to_owned();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    ws.call(
+        "terminal.input",
+        json!({"threadId": thread_id, "terminalId": terminal_id, "data": "echo READY\r"}),
+    )
+    .await
+    .unwrap();
+    let mut collected = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while !collected.contains("READY") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sortie terminal non re\u{e7}ue: {collected:?}"
+        );
+        let output = ws
+            .notification("terminal.output", |params| {
+                params["terminalId"] == terminal_id
+            })
+            .await;
+        if let Some(data) = output["params"]["data"].as_str() {
+            collected.push_str(data);
+        }
+    }
+    ws.call(
+        "terminal.input",
+        json!({"threadId": thread_id, "terminalId": terminal_id, "data": "exit 7\r"}),
+    )
+    .await
+    .unwrap();
+    let exited = ws
+        .notification("terminal.exited", |params| {
+            params["terminalId"] == terminal_id
+        })
+        .await;
+    assert_eq!(
+        exited["params"]["code"], 7,
+        "code de sortie r\u{e9}el attendu: {exited}"
+    );
+}

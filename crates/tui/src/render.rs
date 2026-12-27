@@ -18,7 +18,7 @@ use crate::commands::palette_items;
 use crate::keymap::{ALL_ACTIONS, action_label, display_chord};
 use crate::markdown;
 use crate::state::{
-    ActivityFilter, App, Focus, LayoutState, Overlay, PaletteMode, Panel, ToastKind,
+    ActivityFilter, App, Focus, LayoutState, Overlay, PaletteMode, Panel, PanelTarget, ToastKind,
 };
 use crate::update::runtime_mode_label;
 
@@ -30,7 +30,7 @@ mod sidebar;
 mod status;
 mod transcript;
 
-use composer::{composer_height, draw_composer};
+use composer::{composer_height, draw_composer, draw_slash_menu};
 use header::draw_header;
 use overlays::{draw_overlay, draw_toasts};
 use panels::draw_panel;
@@ -119,6 +119,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_composer(frame, app, composer_area);
     draw_status(frame, app, status_area);
     draw_toasts(frame, app, main_area);
+    draw_slash_menu(frame, app, composer_area);
     if app.overlay != Overlay::None {
         draw_overlay(frame, app);
     }

@@ -121,13 +121,33 @@ pub fn wrap_ranges(
     rows
 }
 
+/// Ligne visuelle produite par [`virtualize_rows`], avec les métadonnées
+/// nécessaires à la sélection et à la copie de texte.
+#[derive(Debug, Clone)]
+pub struct VirtualRow {
+    pub line: Line<'static>,
+    /// Largeur en colonnes du décor de continuation (filet latéral / indentation).
+    pub prefix_cols: u16,
+    /// Texte à réinsérer avant cette ligne lors d'une copie multi-ligne :
+    /// `"\n"` entre lignes logiques, espace(s) supprimé(s) à un retour à la ligne.
+    pub separator_before: String,
+}
+
+fn line_separator(rows_empty: bool) -> String {
+    if rows_empty {
+        String::new()
+    } else {
+        "\n".to_owned()
+    }
+}
+
 /// Découpe les lignes stylées en lignes visuelles de largeur `width` maximum.
 ///
 /// Préserve les styles, remplace les tabulations par 4 espaces et conserve une
 /// indentation (ou un filet latéral `│`/`▎`) sur les lignes de continuation.
-pub fn virtualize(lines: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
+pub fn virtualize_rows(lines: &[Line<'static>], width: usize) -> Vec<VirtualRow> {
     let width = width.max(1);
-    let mut rows = Vec::with_capacity(lines.len());
+    let mut rows: Vec<VirtualRow> = Vec::with_capacity(lines.len());
     for line in lines {
         let mut chars: Vec<(char, Style)> = Vec::new();
         for span in &line.spans {
@@ -138,11 +158,19 @@ pub fn virtualize(lines: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
         let widths: Vec<usize> = chars.iter().map(|(ch, _)| char_width(*ch)).collect();
         let total: usize = widths.iter().sum();
         if total <= width && !line.spans.iter().any(|s| s.content.contains('\t')) {
-            rows.push(line.clone());
+            rows.push(VirtualRow {
+                line: line.clone(),
+                prefix_cols: 0,
+                separator_before: line_separator(rows.is_empty()),
+            });
             continue;
         }
         if chars.is_empty() {
-            rows.push(Line::default());
+            rows.push(VirtualRow {
+                line: Line::default(),
+                prefix_cols: 0,
+                separator_before: line_separator(rows.is_empty()),
+            });
             continue;
         }
 
@@ -180,6 +208,7 @@ pub fn virtualize(lines: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
         }
 
         let cont_indent: usize = cont_hang.iter().map(|(ch, _)| char_width(*ch)).sum();
+        let mut previous_end: Option<usize> = None;
         for (index, (start, end)) in wrap_ranges(&widths, &is_space, width, cont_indent)
             .into_iter()
             .enumerate()
@@ -189,13 +218,41 @@ pub fn virtualize(lines: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
                 row_chars.extend_from_slice(&cont_hang);
             }
             row_chars.extend_from_slice(&chars[start..end]);
-            rows.push(Line::from(coalesce(&row_chars)));
+            let separator_before = if index == 0 {
+                line_separator(rows.is_empty())
+            } else {
+                let gap_start = previous_end.unwrap_or(start).min(start);
+                chars[gap_start..start].iter().map(|(ch, _)| *ch).collect()
+            };
+            previous_end = Some(end);
+            rows.push(VirtualRow {
+                line: Line::from(coalesce(&row_chars)),
+                prefix_cols: if index > 0 {
+                    cont_indent.min(usize::from(u16::MAX)) as u16
+                } else {
+                    0
+                },
+                separator_before,
+            });
         }
     }
     rows
 }
 
+/// Découpe les lignes stylées en lignes visuelles de largeur `width` maximum.
+///
+/// Préserve les styles, remplace les tabulations par 4 espaces et conserve une
+/// indentation (ou un filet latéral `│`/`▎`) sur les lignes de continuation.
+#[cfg(test)]
+pub fn virtualize(lines: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
+    virtualize_rows(lines, width)
+        .into_iter()
+        .map(|row| row.line)
+        .collect()
+}
+
 /// Retourne uniquement les lignes visibles (virtualisation réelle).
+#[cfg(test)]
 pub fn window(rows: &[Line<'static>], scroll: usize, height: usize) -> Vec<Line<'static>> {
     rows.iter().skip(scroll).take(height).cloned().collect()
 }
@@ -280,5 +337,58 @@ mod tests {
         let rows = virtualize(&[Line::default(), Line::from("ok")], 20);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].width(), 0);
+    }
+
+    #[test]
+    fn virtualize_rows_tracks_continuation_prefix_and_copy_separators() {
+        let lines = vec![Line::from(
+            "│ un message utilisateur assez long pour dépasser la largeur",
+        )];
+        let rows = virtualize_rows(&lines, 24);
+        assert!(rows.len() > 1);
+        assert_eq!(rows[0].prefix_cols, 0);
+        assert_eq!(rows[0].separator_before, "");
+        for row in rows.iter().skip(1) {
+            assert_eq!(row.prefix_cols, 2);
+            assert!(!row.separator_before.is_empty());
+        }
+
+        let mut with_next = lines;
+        with_next.push(Line::from("ligne suivante"));
+        let rows = virtualize_rows(&with_next, 24);
+        assert_eq!(rows.last().expect("ligne suivante").separator_before, "\n");
+    }
+
+    #[test]
+    fn wrapped_rows_reconstruct_text_without_continuation_rail() {
+        use crate::selection::{
+            CellPos, RenderedRow, RenderedTextArea, SelectionArea, TextSelection, selection_text,
+        };
+        use ratatui::layout::Rect;
+
+        let source = "│ un message utilisateur assez long pour dépasser la largeur";
+        let width = 24usize;
+        let rows: Vec<RenderedRow> = virtualize_rows(&[Line::from(source)], width)
+            .into_iter()
+            .map(|row| {
+                RenderedRow::from_line(&row.line, row.prefix_cols, row.separator_before.clone())
+            })
+            .collect();
+        assert!(rows.len() > 1);
+        let last_row = rows.len() - 1;
+        let last_col = rows[last_row].display_width() - 1;
+        let area = RenderedTextArea {
+            rect: Rect::new(0, 0, width as u16, rows.len() as u16),
+            rows,
+        };
+        let selection = TextSelection {
+            area: SelectionArea::Transcript,
+            anchor: CellPos { row: 0, col: 0 },
+            cursor: CellPos {
+                row: last_row as u16,
+                col: last_col,
+            },
+        };
+        assert_eq!(selection_text(&area, &selection), source);
     }
 }

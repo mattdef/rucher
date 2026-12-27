@@ -1,6 +1,7 @@
 use super::*;
 
 use super::panels::load_commits_diff;
+use crate::commands::{SlashAction, find_slash_command};
 
 pub(super) async fn handle_composer_key(app: &mut App, key: KeyEvent, client: &Client) {
     if key.code == KeyCode::Enter
@@ -19,6 +20,7 @@ async fn send_composer(app: &mut App, client: &Client) {
     app.composer.cursor = 0;
     app.composer.scroll = 0;
     app.composer.history_index = None;
+    app.composer.slash_selected = 0;
     if content.trim().is_empty() && app.composer.chips.is_empty() {
         return;
     }
@@ -231,27 +233,23 @@ async fn execute_slash_command(app: &mut App, content: &str, client: &Client) {
     let mut parts = content.split_whitespace();
     let command = parts.next().unwrap_or("");
     let argument = parts.collect::<Vec<_>>().join(" ");
-    let mapped = match command {
-        "/help" => Some("help"),
-        "/new" => Some("new-thread"),
-        "/projet" | "/projects" => Some("projects"),
-        "/diff" => Some(match argument.as_str() {
-            "turn" => "diff-turn",
-            "branch" => "diff-branch",
-            "commits" => "diff-commits",
-            _ => "diff-uncommitted",
-        }),
-        "/files" => Some("files"),
-        "/activity" => Some("activity"),
-        "/terminal" => Some("terminal"),
-        "/settings" => Some("settings"),
-        "/model" | "/mode" => Some("thread-settings"),
-        "/stop" => Some("stop"),
-        "/queue" => Some("queue"),
-        "/fork" => Some("fork"),
-        "/rewind" => Some("rewind"),
-        "/rollback" => Some("rollback"),
-        "/search" => {
+    let name = command.strip_prefix('/').unwrap_or(command);
+    let Some(entry) = find_slash_command(name) else {
+        app.error(format!("Commande inconnue: {command}"));
+        return;
+    };
+    match entry.action {
+        SlashAction::Command(command_id) => execute_command(app, command_id, client).await,
+        SlashAction::Diff => {
+            let command_id = match argument.as_str() {
+                "turn" => "diff-turn",
+                "branch" => "diff-branch",
+                "commits" => "diff-commits",
+                _ => "diff-uncommitted",
+            };
+            execute_command(app, command_id, client).await;
+        }
+        SlashAction::Search => {
             app.overlay = Overlay::Palette;
             app.palette = crate::state::PaletteState {
                 mode: PaletteMode::Search,
@@ -259,17 +257,7 @@ async fn execute_slash_command(app: &mut App, content: &str, client: &Client) {
                 selected: 0,
             };
             app.search_result = None;
-            return;
         }
-        "/tools" => Some("toggle-tools"),
-        "/thinking" | "/reflexion" | "/réflexion" => Some("toggle-thinking"),
-        "/zen" => Some("toggle-zen"),
-        _ => None,
-    };
-    if let Some(command_id) = mapped {
-        execute_command(app, command_id, client).await;
-    } else {
-        app.error(format!("Commande inconnue: {command}"));
     }
 }
 
@@ -291,6 +279,8 @@ pub(super) async fn execute_command(app: &mut App, command: &str, client: &Clien
             app.overlay = Overlay::MessageActions;
             app.message_actions = MessageActionsState::default();
         }
+        "copy-response" => copy_last_response(app),
+        "copy-composer" => copy_composer(app),
         "fork" => {
             let Some(thread) = app.selected_thread() else {
                 app.error("Aucun thread sélectionné");

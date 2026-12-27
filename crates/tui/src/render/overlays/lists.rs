@@ -78,7 +78,11 @@ fn help_context_lines(app: &App) -> Vec<Line<'static>> {
             )));
             lines.push(Line::from(key_hints_spans(
                 app,
-                &[(fork.as_str(), "forker"), (rewind.as_str(), "rewind")],
+                &[
+                    (fork.as_str(), "forker"),
+                    (rewind.as_str(), "rewind"),
+                    ("y", "copier la réponse"),
+                ],
             )));
         }
         Focus::Composer => {
@@ -86,6 +90,7 @@ fn help_context_lines(app: &App) -> Vec<Line<'static>> {
             let send = display_chord(&app.keymap.describe(KeyAction::Send));
             let newline = display_chord(&app.keymap.describe(KeyAction::Newline));
             let palette = display_chord(&app.keymap.describe(KeyAction::Palette));
+            let copy_composer = display_chord(&app.keymap.describe(KeyAction::CopyComposer));
             lines.push(Line::from(key_hints_spans(
                 app,
                 &[
@@ -99,7 +104,8 @@ fn help_context_lines(app: &App) -> Vec<Line<'static>> {
                 &[
                     ("↑", "historique"),
                     (palette.as_str(), "palette"),
-                    ("@fichier", "mentionner un fichier"),
+                    (copy_composer.as_str(), "copier"),
+                    ("@fichier", "mentionner"),
                 ],
             )));
         }
@@ -147,7 +153,7 @@ pub(super) fn help_view(app: &mut App) -> OverlayView {
                 Span::raw(" "),
                 Span::styled("Souris", Style::default().fg(app.theme.accent)),
                 Span::styled(
-                    " : clic sur un thread ou une zone pour changer de focus, molette pour défiler.",
+                    " : clic pour le focus, glisser sur le transcript ou le composer pour sélectionner et copier, clic sur les fichiers/entrées/onglets des panneaux, molette pour défiler.",
                     app.theme.muted_style(),
                 ),
             ]),
@@ -452,6 +458,7 @@ pub(super) fn message_actions_view(app: &mut App) -> OverlayView {
                 ("f", "fork"),
                 ("r/R", "rewind"),
                 ("c", "citer"),
+                ("y", "copier"),
                 ("Échap", ""),
             ]),
             fixed_width: Some(78),

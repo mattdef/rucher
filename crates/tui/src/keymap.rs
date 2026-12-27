@@ -38,6 +38,7 @@ pub enum Action {
     Checkpoints,
     Settings,
     Stash,
+    CopyComposer,
     AttachFile,
     Rename,
     Pin,
@@ -101,6 +102,7 @@ impl Action {
             Self::Checkpoints => "checkpoints",
             Self::Settings => "settings",
             Self::Stash => "stash",
+            Self::CopyComposer => "copyComposer",
             Self::AttachFile => "attachFile",
             Self::Rename => "rename",
             Self::Pin => "pin",
@@ -171,6 +173,7 @@ pub const ALL_ACTIONS: &[Action] = &[
     Action::Checkpoints,
     Action::Settings,
     Action::Stash,
+    Action::CopyComposer,
     Action::AttachFile,
     Action::Rename,
     Action::Pin,
@@ -241,6 +244,7 @@ impl Keymap {
             (Action::Checkpoints, "k"),
             (Action::Settings, "s"),
             (Action::Stash, "ctrl+s"),
+            (Action::CopyComposer, "ctrl+y"),
             (Action::AttachFile, "ctrl+a"),
             (Action::Rename, "r"),
             (Action::Pin, "!"),
@@ -453,6 +457,7 @@ pub fn action_label(action: Action) -> &'static str {
         Action::Checkpoints => "Panneau Checkpoints",
         Action::Settings => "Panneau Paramètres",
         Action::Stash => "Stasher / restaurer le brouillon",
+        Action::CopyComposer => "Copier le message du composer",
         Action::AttachFile => "Joindre un fichier",
         Action::Rename => "Renommer (contexte threads)",
         Action::Pin => "Épingler (contexte threads)",
@@ -572,6 +577,26 @@ mod tests {
         );
         assert_eq!(display_chord("shift+enter"), "Maj+Entrée");
         assert_eq!(display_chord("ctrl+k"), "Ctrl+K");
+    }
+
+    #[test]
+    fn copy_composer_is_bound_to_ctrl_y_and_configurable() {
+        assert_eq!(Action::CopyComposer.name(), "copyComposer");
+        assert_eq!(
+            Action::from_name("copyComposer"),
+            Some(Action::CopyComposer)
+        );
+        assert_eq!(
+            ALL_ACTIONS
+                .iter()
+                .filter(|a| **a == Action::CopyComposer)
+                .count(),
+            1
+        );
+        assert!(Keymap::load_default().matches(
+            Action::CopyComposer,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)
+        ));
     }
 
     #[test]

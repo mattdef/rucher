@@ -110,6 +110,15 @@ impl Theme {
         }
     }
 
+    /// Style de surbrillance d'une sélection de texte (transcript / composer).
+    pub fn selection_style(&self) -> Style {
+        if self.no_color {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default().bg(self.accent).fg(self.surface)
+        }
+    }
+
     pub fn badge_style(&self, bg: Color) -> Style {
         if self.no_color {
             Style::default()

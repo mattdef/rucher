@@ -144,6 +144,7 @@ pub(super) async fn handle_transcript_key(app: &mut App, key: KeyEvent, client: 
         KeyCode::Char('c') => execute_command(app, "commit", client).await,
         KeyCode::Char('p') => execute_command(app, "push", client).await,
         KeyCode::Char('P') => execute_command(app, "pr", client).await,
+        KeyCode::Char('y') => copy_last_response(app),
         KeyCode::Char('r') => execute_command(app, "refresh", client).await,
         KeyCode::Char('?') => {
             app.overlay = Overlay::Help;
@@ -194,19 +195,7 @@ async fn handle_diff_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
         }
         KeyCode::PageUp => app.diff.scroll = app.diff.scroll.saturating_sub(10),
         KeyCode::PageDown => app.diff.scroll = app.diff.scroll.saturating_add(10),
-        KeyCode::Char('s') => {
-            let next = match app.diff.scope {
-                DiffScope::Uncommitted => DiffScope::Turn,
-                DiffScope::Turn => DiffScope::Branch,
-                DiffScope::Branch => DiffScope::Commit,
-                DiffScope::Commit => DiffScope::Uncommitted,
-            };
-            if next == DiffScope::Commit {
-                load_commits_diff(app, client).await;
-            } else {
-                load_diff(app, client, next).await;
-            }
-        }
+        KeyCode::Char('s') => cycle_diff_scope(app, client).await,
         KeyCode::Char('f') => {
             app.diff.find = Some(String::new());
             app.overlay = Overlay::DiffFind;
@@ -247,6 +236,21 @@ async fn handle_diff_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
     }
 }
 
+/// Passe au périmètre de diff suivant (souris ou touche `s`).
+pub(super) async fn cycle_diff_scope(app: &mut App, client: &Client) {
+    let next = match app.diff.scope {
+        DiffScope::Uncommitted => DiffScope::Turn,
+        DiffScope::Turn => DiffScope::Branch,
+        DiffScope::Branch => DiffScope::Commit,
+        DiffScope::Commit => DiffScope::Uncommitted,
+    };
+    if next == DiffScope::Commit {
+        load_commits_diff(app, client).await;
+    } else {
+        load_diff(app, client, next).await;
+    }
+}
+
 pub(super) async fn load_commits_diff(app: &mut App, client: &Client) {
     let Some(thread) = app.selected_thread() else {
         return;
@@ -282,6 +286,7 @@ pub(super) async fn load_commits_diff(app: &mut App, client: &Client) {
                         app.diff.summary = Some(diff);
                         app.diff.scope = DiffScope::Commit;
                         app.diff.selected_file = 0;
+                        app.diff.scroll = 0;
                         app.panel = Panel::Diff;
                         app.focus = Focus::Panel;
                     }
@@ -301,6 +306,7 @@ async fn handle_files_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
                 app.files.content = None;
                 app.files.edit = None;
                 app.files.editing = false;
+                app.files.scroll = 0;
             } else {
                 app.focus = Focus::Composer;
             }
@@ -311,15 +317,7 @@ async fn handle_files_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
                 app.files.selected += 1;
             }
         }
-        KeyCode::Enter => {
-            if let Some(entry) = app.files.entries.get(app.files.selected).cloned() {
-                if entry.is_dir {
-                    load_files(app, client, Some(entry.path)).await;
-                } else {
-                    open_file(app, client, entry.path).await;
-                }
-            }
-        }
+        KeyCode::Enter => activate_file_entry(app, client, app.files.selected).await,
         KeyCode::Char('e') => {
             if app.files.content.is_some() {
                 app.files.editing = true;
@@ -383,6 +381,19 @@ async fn handle_files_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
             load_files(app, client, None).await;
         }
         _ => {}
+    }
+}
+
+/// Sélectionne puis ouvre l'entrée de fichier `index` (fichier ou répertoire).
+pub(super) async fn activate_file_entry(app: &mut App, client: &Client, index: usize) {
+    let Some(entry) = app.files.entries.get(index).cloned() else {
+        return;
+    };
+    app.files.selected = index;
+    if entry.is_dir {
+        load_files(app, client, Some(entry.path)).await;
+    } else {
+        open_file(app, client, entry.path).await;
     }
 }
 
@@ -482,13 +493,12 @@ pub(super) async fn handle_file_edit_key(app: &mut App, key: KeyEvent, client: &
 async fn handle_activity_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
     match key.code {
         KeyCode::Esc => app.focus = Focus::Composer,
-        KeyCode::Up => app.activity.selected = app.activity.selected.saturating_sub(1),
-        KeyCode::Down => {
-            if app.activity.selected + 1 < app.activity.entries.len() {
-                app.activity.selected += 1;
-            }
+        KeyCode::Up => move_activity_selection(app, false),
+        KeyCode::Down => move_activity_selection(app, true),
+        KeyCode::Char('f') => {
+            app.activity.filter = app.activity.filter.next();
+            normalize_activity_selection(app);
         }
-        KeyCode::Char('f') => app.activity.filter = app.activity.filter.next(),
         KeyCode::Char('z') => {
             app.zen_mode = !app.zen_mode;
             app.info(if app.zen_mode {
@@ -502,21 +512,86 @@ async fn handle_activity_panel_key(app: &mut App, key: KeyEvent, client: &Client
                 load_activity(app, client, thread.id).await;
             }
         }
-        KeyCode::Enter => {
-            let tool_message = app
-                .activity
-                .entries
-                .get(app.activity.selected)
-                .filter(|entry| entry.kind == rucher_protocol::ActivityKind::Tool)
-                .map(|entry| entry.message.clone());
-            if let Some(message) = tool_message {
-                load_diff(app, client, DiffScope::Uncommitted).await;
-                if let Some(file) = extract_path_from_activity(&message) {
-                    app.diff.find = Some(file);
-                }
-            }
-        }
+        KeyCode::Enter => activate_activity_entry(app, client, app.activity.selected).await,
         _ => {}
+    }
+}
+
+/// Déplace la sélection d'activité parmi les entrées visibles du filtre courant.
+pub(super) fn move_activity_selection(app: &mut App, forward: bool) {
+    let visible: Vec<usize> = app
+        .activity
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| app.activity.filter.matches(entry.kind))
+        .map(|(index, _)| index)
+        .collect();
+    if visible.is_empty() {
+        return;
+    }
+    match visible
+        .iter()
+        .position(|index| *index == app.activity.selected)
+    {
+        Some(position) => {
+            let next = if forward {
+                (position + 1).min(visible.len() - 1)
+            } else {
+                position.saturating_sub(1)
+            };
+            app.activity.selected = visible[next];
+        }
+        None => {
+            app.activity.selected = if forward {
+                visible[0]
+            } else {
+                visible.last().copied().unwrap_or(0)
+            };
+        }
+    }
+}
+
+/// Ramène la sélection sur une entrée visible après un changement de filtre.
+pub(super) fn normalize_activity_selection(app: &mut App) {
+    let selected_visible = app
+        .activity
+        .entries
+        .get(app.activity.selected)
+        .is_some_and(|entry| app.activity.filter.matches(entry.kind));
+    if selected_visible {
+        return;
+    }
+    if let Some((index, _)) = app
+        .activity
+        .entries
+        .iter()
+        .enumerate()
+        .find(|(_, entry)| app.activity.filter.matches(entry.kind))
+    {
+        app.activity.selected = index;
+    } else {
+        app.activity.selected = 0;
+    }
+}
+
+/// Sélectionne puis ouvre le diff associé à l'entrée d'activité `index`.
+pub(super) async fn activate_activity_entry(app: &mut App, client: &Client, index: usize) {
+    if index >= app.activity.entries.len() {
+        return;
+    }
+    app.activity.selected = index;
+    let tool_message = app
+        .activity
+        .entries
+        .get(index)
+        .filter(|entry| entry.kind == rucher_protocol::ActivityKind::Tool)
+        .map(|entry| entry.message.clone());
+    if let Some(message) = tool_message {
+        load_diff(app, client, DiffScope::Uncommitted).await;
+        if let Some(file) = extract_path_from_activity(&message) {
+            app.diff.find = Some(file);
+        }
     }
 }
 

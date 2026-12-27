@@ -62,6 +62,9 @@ pub(super) async fn load_thread(
                     .detail
                     .as_ref()
                     .is_some_and(|current| current.summary.id == detail.summary.id);
+                if !same_thread {
+                    app.clear_selection();
+                }
                 app.pending_permission = detail.pending_permissions.first().cloned();
                 app.queue = detail.queue.clone();
                 app.checkpoints.selected = app
@@ -98,6 +101,7 @@ pub(super) async fn select_thread(app: &mut App, client: &Client, index: usize) 
     if index >= app.threads.len() {
         return;
     }
+    app.clear_selection();
     app.selected = index;
     app.composer.clear();
     app.composer.chips.clear();
@@ -124,11 +128,7 @@ pub(super) async fn load_activity(
     {
         Ok(value) => match serde_json::from_value::<ActivityListResult>(value) {
             Ok(list) => {
-                app.activity.entries = list.entries;
-                app.activity.selected = app
-                    .activity
-                    .selected
-                    .min(app.activity.entries.len().saturating_sub(1));
+                app.activity.set_entries(list.entries);
             }
             Err(err) => app.error(format!("Activité invalide: {err}")),
         },
@@ -178,6 +178,7 @@ pub(super) async fn load_files(app: &mut App, client: &Client, path: Option<Stri
             Ok(list) => {
                 app.files.entries = list.entries;
                 app.files.selected = 0;
+                app.files.scroll = 0;
                 app.panel = Panel::Files;
                 app.focus = Focus::Panel;
             }
@@ -203,6 +204,7 @@ pub(super) async fn open_file(app: &mut App, client: &Client, path: String) {
                 app.files.content = Some(content);
                 app.files.dirty = false;
                 app.files.editing = false;
+                app.files.scroll = 0;
             }
             Err(err) => app.error(format!("Fichier invalide: {err}")),
         },

@@ -4,12 +4,12 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use rucher_client::Client;
 use rucher_protocol::{
     ActivityEntry, ActivityListResult, DiffScope, DiffSummary, FileContent, FollowUpMode,
-    FsListParams, FsListResult, FsReadParams, FsWriteParams, MessageAttachment, Method,
-    Notification, NotificationMethod, PermissionDecision, PermissionRequest, PermissionResolved,
-    PermissionRespondParams, Project, ProjectId, ProviderListResult, ProviderModelsResult,
-    QueueUpdated, RunCompleted, RunDelta, RunStarted, RuntimeMode, SendMode, SettingsResult,
-    SettingsUpdateParams, SubagentUpdated, TerminalCreateParams, TerminalExited, TerminalInfo,
-    TerminalInputParams, TerminalListParams, TerminalListResult, TerminalOutput,
+    FsListParams, FsListResult, FsReadParams, FsWriteParams, MessageAttachment, MessageRole,
+    Method, Notification, NotificationMethod, PermissionDecision, PermissionRequest,
+    PermissionResolved, PermissionRespondParams, Project, ProjectId, ProviderListResult,
+    ProviderModelsResult, QueueUpdated, RunCompleted, RunDelta, RunStarted, RuntimeMode, SendMode,
+    SettingsResult, SettingsUpdateParams, SubagentUpdated, TerminalCreateParams, TerminalExited,
+    TerminalInfo, TerminalInputParams, TerminalListParams, TerminalListResult, TerminalOutput,
     ThreadCreateParams, ThreadDetail, ThreadDiffParams, ThreadForkParams, ThreadId,
     ThreadListParams, ThreadListResult, ThreadOrganizeParams, ThreadQueueEditParams,
     ThreadQueueResult, ThreadQueueRunParams, ThreadRewindParams, ThreadSearchParams,
@@ -43,7 +43,10 @@ pub use loaders::load_settings;
 pub use modes::{cycle_runtime_mode, cycle_runtime_mode_in, runtime_mode_label};
 pub use mouse::handle_mouse;
 #[cfg(test)]
-pub use mouse::{MouseRegion, mouse_region, scroll_transcript_by};
+pub use mouse::{
+    MouseRegion, PanelMouseAction, apply_panel_target, handle_panel_scroll, mouse_region,
+    scroll_diff_by, scroll_files_by, scroll_transcript_by,
+};
 
 use catalog::{apply_catalog, request_catalog};
 use composer::{execute_command, handle_composer_key};
@@ -252,6 +255,61 @@ pub async fn tick(app: &mut App, client: &Client) {
     }
 }
 
+/// Copie `text` dans le presse-papiers et affiche un retour à l'utilisateur.
+pub(crate) fn copy_to_clipboard(app: &mut App, text: &str, label: &str) {
+    if text.is_empty() {
+        app.info("Rien à copier");
+        return;
+    }
+    match crate::clipboard::copy_text(text) {
+        Ok(()) => {
+            app.clear_selection();
+            app.success(format!("{label} ({} caractères)", text.chars().count()));
+        }
+        Err(err) => app.error(format!("Copie impossible : {err}")),
+    }
+}
+
+/// Copie le brouillon complet du composer.
+pub(crate) fn copy_composer(app: &mut App) {
+    if app.composer.text.is_empty() {
+        app.info("Le composer est vide");
+        return;
+    }
+    let text = app.composer.text.clone();
+    copy_to_clipboard(app, &text, "Message copié");
+}
+
+/// Copie la dernière réponse de l'assistant (message final ou streaming actif).
+pub(crate) fn copy_last_response(app: &mut App) {
+    let content = app.detail.as_ref().and_then(|detail| {
+        detail
+            .runs
+            .iter()
+            .rev()
+            .find_map(|run| {
+                app.streaming
+                    .get(&run.id)
+                    .filter(|text| !text.is_empty())
+                    .cloned()
+            })
+            .or_else(|| {
+                detail
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| {
+                        message.role == MessageRole::Assistant && !message.content.is_empty()
+                    })
+                    .map(|message| message.content.clone())
+            })
+    });
+    match content {
+        Some(text) => copy_to_clipboard(app, &text, "Réponse copiée"),
+        None => app.info("Aucune réponse à copier"),
+    }
+}
+
 /// Exécute les effets produits par le reducer pur (`update::reduce`).
 pub async fn execute_effects(app: &mut App, effects: Vec<Effect>, client: &Client) {
     for effect in effects {
@@ -261,6 +319,7 @@ pub async fn execute_effects(app: &mut App, effects: Vec<Effect>, client: &Clien
                 handle_notification(app, client, notification).await
             }
             Effect::ApplyCatalog(fetch) => apply_catalog(app, fetch),
+            Effect::CopyText(text) => copy_to_clipboard(app, &text, "Sélection copiée"),
             Effect::Tick => tick(app, client).await,
         }
     }

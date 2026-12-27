@@ -83,6 +83,10 @@ pub(super) async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
         execute_command(app, "stash", client).await;
         return;
     }
+    if app.keymap.matches(Action::CopyComposer, key) {
+        copy_composer(app);
+        return;
+    }
     if app.keymap.matches(Action::AttachFile, key) {
         execute_command(app, "attach-file", client).await;
         return;

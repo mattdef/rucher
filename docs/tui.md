@@ -29,9 +29,11 @@ caractère revient en édition.
 | `Maj+Entrée` / `Ctrl+Entrée` (ou `Alt+Entrée`) | Nouvelle ligne dans le composer |
 | `←` / `→` / `Home` / `End` / `Ctrl+←` / `Ctrl+→` | Déplacer le curseur dans le composer (mot par mot avec `Ctrl`) |
 | `Ctrl+W` / `Ctrl+U` | Effacer le mot précédent / depuis le début de la ligne dans le composer |
+| `Ctrl+Y` | Copier tout le contenu du composer dans le presse-papiers |
+| `y` (transcript) | Copier la dernière réponse de l'assistant dans le presse-papiers |
 | `Échap` | En édition → navigation · En navigation → effacer le statut / fermer overlay |
 | `F4` puis `↑` / `↓`, `Entrée` | Choisir un thread dans la liste puis ouvrir le composer (`Ctrl+K` permet aussi de chercher un thread) |
-| Souris | Clic sur un thread pour l'ouvrir, clic sur une zone pour lui donner le focus, molette pour défiler le transcript ou la liste des threads |
+| Souris | Clic sur un thread pour l'ouvrir, clic sur une zone pour lui donner le focus, glisser dans le transcript ou le composer pour sélectionner et copier du texte, molette pour défiler le transcript ou la liste des threads. Panneaux Diff, Fichiers et Activité : clic sur un fichier, le périmètre de diff, une entrée ou un onglet de filtre ; molette pour défiler le diff / le fichier ouvert ou déplacer la sélection |
 | `Ctrl+N` | Nouveau thread (projet courant par défaut, provider, modèle, variant, mode ReadOnly/AutoAcceptEdits/Auto/FullAccess selon le provider, worktree si dépôt Git) |
 | `Ctrl+P` | Ajouter un projet (chemin d'un dépôt Git ou d'un répertoire local), depuis la TUI principale ou `Ctrl+N` |
 | `Ctrl+E` | Changer de projet courant (sélecteur de projets) |
@@ -46,7 +48,17 @@ caractère revient en édition.
 | `o` / `s` / `r` (modale permission) | Autoriser une fois / toujours pour la session / refuser |
 | `?` | Aide |
 | `Ctrl+T` | Terminal PTY local (ouvrir / revenir à la TUI) |
-| `Ctrl+C` | Quitter |
+| `Ctrl+C` | Quitter (ou copier la sélection active dans le transcript / composer) |
+
+### Menu des commandes slash
+
+Taper `/` en début de message dans le composer ouvre un menu overlay juste au-dessus
+du composer, listant les commandes slash disponibles avec leurs arguments, leur
+description et leurs alias. La liste se filtre au fur et à mesure de la saisie
+(`/di` ne garde que `/diff` par exemple) ; `↑`/`↓` naviguent dans les suggestions,
+`Tab` complète la commande sélectionnée et `Entrée` l'exécute (ou la complète
+d'abord si la commande tapée est encore incomplète). Le menu se ferme dès que la
+commande est suivie d'un argument (espace) ou avec `Échap`.
 
 ### Transcript
 
@@ -57,6 +69,28 @@ par défaut** pour garder la conversation lisible ; on peut les afficher à la d
 `F9` / `F10`, les commandes de la palette (`Ctrl+K`, `toggle-tools` / `toggle-thinking`),
 ou `/tools` / `/thinking` (ou `/réflexion`) dans le composer. Lorsqu'ils sont affichés,
 les appels d'outils sont regroupés dans le run auquel ils appartiennent.
+
+### Copie de texte
+
+Le texte du transcript et du composer peut être copié de plusieurs façons :
+
+- **Souris** : glisser sur le transcript ou le composer sélectionne le texte (surbrillance)
+  et le copie dans le presse-papiers au relâchement ; `Ctrl+C` copie aussi une sélection
+  active au lieu de quitter. Les retours à la ligne souples sont recollés sans casser les
+  mots et les décorations de continuation (`│`, indentation) ne sont pas copiées.
+- **Clavier** : `Ctrl+Y` copie tout le composer ; dans le transcript, `y` copie la dernière
+  réponse de l'assistant ; `Ctrl+O` puis `y` copie le message sélectionné (contenu brut).
+- La copie passe par le presse-papiers natif (`arboard`) et bascule sur OSC 52 si la session
+  n'y a pas accès (SSH/tmux/terminal distant).
+
+### Panneaux à la souris
+
+- **Diff** : clic sur un fichier pour afficher son patch, clic sur le périmètre en tête pour
+  passer au suivant, molette pour défiler.
+- **Fichiers** : clic sur une entrée pour ouvrir un fichier ou entrer dans un dossier ;
+  molette pour déplacer la sélection dans la liste ou défiler le fichier ouvert.
+- **Activité** : clic sur les onglets `Tout` / `Outils` / `Erreurs` pour filtrer, clic sur
+  une entrée outil pour ouvrir son diff, molette pour déplacer la sélection.
 
 ## Parité cœur avec T3 Code (browser/desktop)
 
@@ -70,10 +104,11 @@ La TUI couvre le cœur du pilotage d'agents :
   (`thread.update`, handoff texte borné si changement de provider) ; `Ctrl+Q` gère la file
   (éditer, supprimer, promouvoir) ; `Ctrl+O` fork/rewind/citation de message ; rollback par
   checkpoint depuis le panneau Checkpoints.
-- **Composer** : rappel du prompt (`↑` vide), stash (`Ctrl+S`), slash commands (`/help`,
-  `/new`, `/projet`, `/diff`, `/files`, `/activity`, `/terminal`, `/settings`, `/model`, `/mode`,
-  `/stop`, `/queue`, `/fork`, `/rewind`, `/rollback`, `/search <q>`), mentions `@fichier`,
-  pièces jointes et citations avec commentaire de revue.
+- **Composer** : rappel du prompt (`↑` vide), stash (`Ctrl+S`), slash commands avec menu
+  overlay filtrant en direct au-dessus du composer (`/help`, `/new`, `/projet`, `/diff`,
+  `/files`, `/activity`, `/terminal`, `/settings`, `/model`, `/mode`, `/stop`, `/queue`,
+  `/fork`, `/rewind`, `/rollback`, `/search <q>`, etc.), mentions `@fichier`, pièces
+  jointes et citations avec commentaire de revue.
 - **Revue** : diff par périmètre (`non commité`, `dernier tour`, `branche vs base`, `commit`),
   filtre de diff, commentaires inline, visualiseur/éditeur de fichiers (`fs.*`, conflit par
   hash, chemins validés) et checkpoints/rollback.
@@ -101,16 +136,18 @@ La TUI couvre le cœur du pilotage d'agents :
 | `Ctrl+E` | Changer de projet courant |
 | `Ctrl+M` | Modifier provider / modèle / variant / mode du thread |
 | `Ctrl+Q` | File de messages (éditer / supprimer / promouvoir) |
-| `Ctrl+O` | Actions sur les messages (fork, rewind, citer) |
+| `Ctrl+O` | Actions sur les messages (fork, rewind, citer, copier) |
+| `Ctrl+Y` | Copier le texte du composer |
 | `Ctrl+B` / `Ctrl+R` / `Ctrl+G` | Fork / rewind / rollback dernier checkpoint |
 | `Ctrl+X` / `Ctrl+Z` | Arrêter le run / annuler la dernière action |
+| `y` | Copier la dernière réponse (focus transcript) |
 | `F2` / `F3` | Ouvrir-fermer / onglet de panneau suivant |
 | `F4`–`F7` | Focus sidebar (threads) / transcript / composer / panneau |
 | `F9` / `F10` | Afficher / masquer les appels d'outils / la réflexion |
 | `d` / `e` / `a` / `t` / `k` / `s` | Panneaux Diff / Fichiers / Activité / Terminal / Checkpoints / Paramètres |
 | `c` / `p` / `P` | Commit / push / PR |
 | `?` | Aide (raccourcis effectifs) |
-| `Ctrl+C` | Quitter |
+| `Ctrl+C` | Quitter (ou copier la sélection active) |
 
 ## Limites connues
 

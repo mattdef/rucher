@@ -1,12 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rucher_core::{Command, DomainError, Effect, Event};
 use rucher_protocol::{
-    ActivityEntry, ActivityKind, DeltaKind, MessageId, MessageRole, Notification,
-    NotificationMethod, PermissionDecision, PermissionId, ProjectId, RunDelta, RunId, SubagentInfo,
-    SubagentUpdated, ThreadId,
+    ActivityEntry, ActivityKind, DeltaKind, Message, MessageId, MessageRole, Notification,
+    NotificationMethod, PermissionDecision, PermissionId, ProjectId, Run, RunDelta, RunId,
+    SubagentInfo, SubagentUpdated, ThreadId,
 };
 use rucher_providers::{ProviderEvent, ProviderRegistry, ProviderSession, StartSessionParams};
 use rucher_store::{NewActivity, Store};
@@ -53,11 +54,11 @@ impl ProviderRuntime {
     }
 
     async fn project_path(&self, project_id: ProjectId) -> Option<PathBuf> {
-        let projections = self.store.load_projections().await.ok()?;
-        projections
-            .projects
-            .into_iter()
-            .find(|project| project.id == project_id)
+        self.store
+            .get_project(project_id)
+            .await
+            .ok()
+            .flatten()
             .map(|project| PathBuf::from(project.path))
     }
 
@@ -166,11 +167,7 @@ impl ProviderRuntime {
                 content
             })
             .unwrap_or_default();
-        let prior_messages: Vec<&rucher_protocol::Message> = detail
-            .messages
-            .iter()
-            .filter(|message| message.run_id != Some(run_id))
-            .collect();
+        let prior_messages = prior_messages_for_handoff(&detail.messages, &detail.runs, run_id);
         let provider_id = detail.summary.provider_id.clone();
         let model_id = detail.summary.model_id.clone();
         let model_variant = detail.summary.model_variant.clone();
@@ -350,6 +347,41 @@ impl EffectExecutor for ProviderRuntime {
 /// Plafond d'entrées d'activité `providerStderr` enregistrées par run.
 const MAX_STDERR_ACTIVITIES_PER_RUN: usize = 100;
 
+/// Fenêtre de coalescence des deltas de streaming (`run.delta`) : les deltas
+/// consécutifs d'un même flux sont regroupés pour éviter de saturer le bus de
+/// notifications et les clients lents.
+const DELTA_COALESCE_MS: u64 = 40;
+
+fn flush_pending_deltas(
+    orchestrator: &Orchestrator,
+    thread_id: ThreadId,
+    run_id: RunId,
+    message_id: MessageId,
+    text: &mut String,
+    thinking: &mut String,
+) {
+    if !text.is_empty() {
+        publish_delta(
+            orchestrator,
+            thread_id,
+            run_id,
+            message_id,
+            DeltaKind::Text,
+            std::mem::take(text),
+        );
+    }
+    if !thinking.is_empty() {
+        publish_delta(
+            orchestrator,
+            thread_id,
+            run_id,
+            message_id,
+            DeltaKind::Thinking,
+            std::mem::take(thinking),
+        );
+    }
+}
+
 async fn run_event_loop(
     orchestrator: Orchestrator,
     store: Store,
@@ -362,30 +394,38 @@ async fn run_event_loop(
     let mut accumulated = String::new();
     let mut terminal = false;
     let mut stderr_recorded = 0usize;
+    let mut pending_text = String::new();
+    let mut pending_thinking = String::new();
+    let delta_flush = tokio::time::sleep(Duration::from_millis(DELTA_COALESCE_MS));
+    tokio::pin!(delta_flush);
 
-    while let Some(event) = events.recv().await {
+    'events: loop {
+        let event = tokio::select! {
+            event = events.recv() => event,
+            _ = &mut delta_flush, if !pending_text.is_empty() || !pending_thinking.is_empty() => {
+                flush_pending_deltas(
+                    &orchestrator,
+                    thread_id,
+                    run_id,
+                    active.stream_message_id,
+                    &mut pending_text,
+                    &mut pending_thinking,
+                );
+                delta_flush
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + Duration::from_millis(DELTA_COALESCE_MS));
+                continue 'events;
+            }
+        };
+        let Some(event) = event else { break };
         match event {
             ProviderEvent::TurnStarted => {}
             ProviderEvent::TextDelta(delta) => {
                 accumulated.push_str(&delta);
-                publish_delta(
-                    &orchestrator,
-                    thread_id,
-                    run_id,
-                    active.stream_message_id,
-                    DeltaKind::Text,
-                    delta,
-                );
+                pending_text.push_str(&delta);
             }
             ProviderEvent::ThinkingDelta(delta) => {
-                publish_delta(
-                    &orchestrator,
-                    thread_id,
-                    run_id,
-                    active.stream_message_id,
-                    DeltaKind::Thinking,
-                    delta,
-                );
+                pending_thinking.push_str(&delta);
             }
             ProviderEvent::ToolCallStarted { id, name, summary } => {
                 record_activity(
@@ -411,6 +451,14 @@ async fn run_event_loop(
                 .await;
             }
             ProviderEvent::PermissionRequested { id, tool, detail } => {
+                flush_pending_deltas(
+                    &orchestrator,
+                    thread_id,
+                    run_id,
+                    active.stream_message_id,
+                    &mut pending_text,
+                    &mut pending_thinking,
+                );
                 match orchestrator
                     .submit_internal(
                         thread_id,
@@ -466,6 +514,14 @@ async fn run_event_loop(
                 }
             }
             ProviderEvent::TurnCompleted { usage } => {
+                flush_pending_deltas(
+                    &orchestrator,
+                    thread_id,
+                    run_id,
+                    active.stream_message_id,
+                    &mut pending_text,
+                    &mut pending_thinking,
+                );
                 match store.complete_subagents(thread_id, run_id).await {
                     Ok(subagents) => {
                         for subagent in subagents {
@@ -497,9 +553,17 @@ async fn run_event_loop(
                     debug!(%thread_id, %run_id, error = %err, "TurnCompleted ignoré (run obsolète)");
                 }
                 terminal = true;
-                break;
+                break 'events;
             }
             ProviderEvent::TurnFailed { message } => {
+                flush_pending_deltas(
+                    &orchestrator,
+                    thread_id,
+                    run_id,
+                    active.stream_message_id,
+                    &mut pending_text,
+                    &mut pending_thinking,
+                );
                 if let Err(err) = orchestrator
                     .submit_internal(thread_id, Command::ProviderTurnFailed { run_id, message })
                     .await
@@ -507,7 +571,7 @@ async fn run_event_loop(
                     debug!(%thread_id, %run_id, error = %err, "TurnFailed ignoré (run obsolète)");
                 }
                 terminal = true;
-                break;
+                break 'events;
             }
             ProviderEvent::SubagentUpdated {
                 id,
@@ -540,6 +604,14 @@ async fn run_event_loop(
                 }
             }
             ProviderEvent::Exited { code } => {
+                flush_pending_deltas(
+                    &orchestrator,
+                    thread_id,
+                    run_id,
+                    active.stream_message_id,
+                    &mut pending_text,
+                    &mut pending_thinking,
+                );
                 if let Err(err) = orchestrator
                     .submit_internal(
                         thread_id,
@@ -553,10 +625,18 @@ async fn run_event_loop(
                     debug!(%thread_id, %run_id, error = %err, "Exited ignoré (run obsolète)");
                 }
                 terminal = true;
-                break;
+                break 'events;
             }
         }
     }
+    flush_pending_deltas(
+        &orchestrator,
+        thread_id,
+        run_id,
+        active.stream_message_id,
+        &mut pending_text,
+        &mut pending_thinking,
+    );
 
     if !terminal {
         // Flux fermé sans événement terminal : si le run est encore actif, il échoue.
@@ -622,22 +702,67 @@ fn truncate_on_char_boundary(text: &mut String, max_bytes: usize) {
     text.truncate(end);
 }
 
+/// Messages antérieurs au run `run_id` : seuls les runs déjà créés avant lui
+/// (ou hérités sans run, ex. fork) entrent dans le contexte de handoff ; les
+/// tours encore en file derrière `run_id` ne doivent pas fuiter.
+fn prior_messages_for_handoff<'a>(
+    messages: &'a [Message],
+    runs: &[Run],
+    run_id: RunId,
+) -> Vec<&'a Message> {
+    let mut prior_run_ids = HashSet::new();
+    for run in runs {
+        if run.id == run_id {
+            break;
+        }
+        prior_run_ids.insert(run.id);
+    }
+    messages
+        .iter()
+        .filter(|message| match message.run_id {
+            Some(id) => prior_run_ids.contains(&id),
+            None => true,
+        })
+        .collect()
+}
+
 /// Contexte borné des derniers messages, injecté quand aucune session provider
 /// n'est reprenable (changement de provider, fork, provider sans reprise).
+///
+/// Accumule les messages du plus récent au plus ancien dans le budget, puis
+/// rétablit l'ordre chronologique : les messages les plus récents et la
+/// balise de fin ne sont jamais tronqués au profit des plus anciens.
 fn handoff_context(prior_messages: &[&rucher_protocol::Message]) -> String {
-    let mut context = String::from("[Contexte des messages précédents]\n");
-    let start = prior_messages.len().saturating_sub(12);
-    for message in &prior_messages[start..] {
+    const HEADER: &str = "[Contexte des messages précédents]\n";
+    const FOOTER: &str = "[Fin du contexte]\n\n";
+    let mut budget = HANDOFF_MAX_BYTES.saturating_sub(HEADER.len() + FOOTER.len());
+    let mut lines: Vec<String> = Vec::new();
+    for message in prior_messages.iter().rev().take(12) {
+        if budget == 0 {
+            break;
+        }
         let role = match message.role {
             MessageRole::User => "Utilisateur",
             MessageRole::Assistant => "Assistant",
             MessageRole::System => "Système",
         };
         let snippet: String = message.content.chars().take(1200).collect();
-        context.push_str(&format!("{role}: {snippet}\n"));
+        let mut line = format!("{role}: {snippet}\n");
+        if line.len() > budget {
+            truncate_on_char_boundary(&mut line, budget);
+        }
+        budget = budget.saturating_sub(line.len());
+        if !line.is_empty() {
+            lines.push(line);
+        }
     }
-    context.push_str("[Fin du contexte]\n\n");
-    truncate_on_char_boundary(&mut context, HANDOFF_MAX_BYTES);
+    lines.reverse();
+    let mut context = String::with_capacity(HANDOFF_MAX_BYTES);
+    context.push_str(HEADER);
+    for line in &lines {
+        context.push_str(line);
+    }
+    context.push_str(FOOTER);
     context
 }
 
@@ -693,7 +818,6 @@ fn publish_activity(orchestrator: &Orchestrator, entry: &ActivityEntry) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rucher_protocol::{Message, ThreadId};
 
     fn message(content: String) -> Message {
         Message {
@@ -719,6 +843,21 @@ mod tests {
     }
 
     #[test]
+    fn handoff_context_keeps_most_recent_messages_and_footer() {
+        let messages: Vec<Message> = (0..14)
+            .map(|index| message(format!("message-{index:02} {}", "é".repeat(1200))))
+            .collect();
+        let refs: Vec<&Message> = messages.iter().collect();
+        let context = handoff_context(&refs);
+        assert!(context.len() <= HANDOFF_MAX_BYTES);
+        assert!(context.starts_with("[Contexte des messages précédents]\n"));
+        assert!(context.ends_with("[Fin du contexte]\n\n"));
+        assert!(context.contains("message-13"));
+        assert!(!context.contains("message-00"));
+        assert!(std::str::from_utf8(context.as_bytes()).is_ok());
+    }
+
+    #[test]
     fn handoff_context_is_bounded_and_valid_utf8() {
         let long = "é".repeat(7_000);
         let messages: Vec<Message> = (0..14).map(|_| message(long.clone())).collect();
@@ -727,7 +866,57 @@ mod tests {
         assert!(context.len() <= HANDOFF_MAX_BYTES);
         assert!(context.len() >= HANDOFF_MAX_BYTES - 4);
         assert!(context.starts_with("[Contexte des messages précédents]\n"));
+        assert!(context.ends_with("[Fin du contexte]\n\n"));
         // Le contenu reste du texte valide (aucune panique sur un caractère coupé).
         assert!(context.chars().count() >= 6_000);
+    }
+
+    fn run(id: RunId, created_at: i64) -> Run {
+        Run {
+            id,
+            thread_id: ThreadId::new(),
+            status: rucher_protocol::RunStatus::Queued,
+            error: None,
+            usage: None,
+            diff_stats: None,
+            created_at,
+            started_at: None,
+            finished_at: None,
+        }
+    }
+
+    #[test]
+    fn prior_messages_exclude_current_and_future_queued_runs() {
+        let thread_id = ThreadId::new();
+        let first_run = RunId::new();
+        let current_run = RunId::new();
+        let queued_run = RunId::new();
+        let runs = vec![
+            run(first_run, 10),
+            run(current_run, 20),
+            run(queued_run, 30),
+        ];
+        let message_for = |run_id: Option<RunId>, content: &str| Message {
+            id: MessageId::new(),
+            thread_id,
+            run_id,
+            role: MessageRole::User,
+            content: content.to_owned(),
+            usage: None,
+            attachments: Vec::new(),
+            created_at: 0,
+        };
+        let messages = vec![
+            message_for(None, "hérité"),
+            message_for(Some(first_run), "premier"),
+            message_for(Some(current_run), "courant"),
+            message_for(Some(queued_run), "file"),
+        ];
+        let prior = prior_messages_for_handoff(&messages, &runs, current_run);
+        let contents: Vec<&str> = prior
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(contents, vec!["hérité", "premier"]);
     }
 }

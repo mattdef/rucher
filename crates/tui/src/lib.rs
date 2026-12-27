@@ -2,11 +2,13 @@
 //! composer multi-ligne, permissions, diff, fichiers, activité, terminaux serveur,
 //! palette de commandes, recherche, organisation et paramètres.
 
+mod clipboard;
 mod commands;
 mod effects;
 mod keymap;
 mod markdown;
 mod render;
+mod selection;
 mod state;
 mod theme;
 mod transcript;
@@ -90,6 +92,9 @@ pub async fn run_attach(addr: &str, token: &str) -> Result<(), Box<dyn std::erro
                             }
                             Event::Mouse(mouse) => {
                                 effects::handle_mouse(&mut app, mouse, &client).await;
+                            }
+                            Event::Resize(_, _) => {
+                                app.clear_selection();
                             }
                             _ => {}
                         }

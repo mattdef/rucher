@@ -1,5 +1,39 @@
 use super::*;
 
+use std::collections::VecDeque;
+
+/// Cible cliquable exprimée en ligne logique et colonnes du contenu du panneau.
+#[derive(Debug, Clone, Copy)]
+struct PanelHit {
+    line: usize,
+    /// Plage de colonnes dans la ligne (`None` = toute la largeur du panneau).
+    cols: Option<(u16, u16)>,
+    target: PanelTarget,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PanelContent {
+    lines: Vec<Line<'static>>,
+    hits: Vec<PanelHit>,
+}
+
+impl PanelContent {
+    fn plain(lines: Vec<Line<'static>>) -> Self {
+        Self {
+            lines,
+            hits: Vec::new(),
+        }
+    }
+
+    fn push_line(&mut self, line: Line<'static>) {
+        self.lines.push(line);
+    }
+
+    fn push_hit(&mut self, line: usize, cols: Option<(u16, u16)>, target: PanelTarget) {
+        self.hits.push(PanelHit { line, cols, target });
+    }
+}
+
 pub(super) fn draw_panel(frame: &mut Frame, app: &mut App, area: Rect) {
     if app.panel == Panel::Terminal {
         app.terminal_desired = (
@@ -26,25 +60,160 @@ pub(super) fn draw_panel(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    let lines = match app.panel {
-        Panel::None => Vec::new(),
+    let content = match app.panel {
+        Panel::None => PanelContent::default(),
         Panel::Diff => diff_lines(app, inner.width as usize),
         Panel::Files => file_lines(app, inner.width as usize),
         Panel::Activity => activity_lines(app, inner.width as usize),
-        Panel::Terminal => terminal_lines(app),
-        Panel::Subagents => subagent_lines(app),
-        Panel::Checkpoints => checkpoint_lines(app, inner.width as usize),
-        Panel::Settings => settings_lines(app, inner.width as usize),
+        Panel::Terminal => PanelContent::plain(terminal_lines(app)),
+        Panel::Subagents => PanelContent::plain(subagent_lines(app)),
+        Panel::Checkpoints => PanelContent::plain(checkpoint_lines(app, inner.width as usize)),
+        Panel::Settings => PanelContent::plain(settings_lines(app, inner.width as usize)),
     };
     let scroll = match app.panel {
         Panel::Diff => app.diff.scroll,
+        Panel::Files => app.files.scroll,
         _ => 0,
     };
-    let mut paragraph = Paragraph::new(lines).scroll((scroll, 0));
+    app.layout.panel_inner = Some(inner);
+    app.layout.panel_targets = screen_targets(inner, &content.lines, &content.hits, scroll);
+    let mut paragraph = Paragraph::new(content.lines).scroll((scroll, 0));
     if app.panel != Panel::Terminal {
         paragraph = paragraph.wrap(Wrap { trim: false });
     }
     frame.render_widget(paragraph, inner);
+}
+
+/// Convertit les cibles logiques en rectangles écran, en tenant compte du
+/// retour à la ligne et du défilement du paragraphe.
+fn screen_targets(
+    inner: Rect,
+    lines: &[Line<'static>],
+    hits: &[PanelHit],
+    scroll: u16,
+) -> Vec<(Rect, PanelTarget)> {
+    if inner.width == 0 || inner.height == 0 || hits.is_empty() {
+        return Vec::new();
+    }
+    let mut tops = Vec::with_capacity(lines.len());
+    let mut heights = Vec::with_capacity(lines.len());
+    let mut acc: i32 = 0;
+    for line in lines {
+        let height = wrapped_line_count(line, inner.width) as i32;
+        tops.push(acc);
+        heights.push(height);
+        acc += height;
+    }
+    let scroll_i = i32::from(scroll);
+    let max_height = i32::from(inner.height);
+    let mut targets = Vec::with_capacity(hits.len());
+    for hit in hits {
+        let Some(&top) = tops.get(hit.line) else {
+            continue;
+        };
+        let top = top - scroll_i;
+        let bottom = top + heights[hit.line];
+        let visible_top = top.max(0);
+        let visible_bottom = bottom.min(max_height);
+        if visible_bottom <= visible_top {
+            continue;
+        }
+        let (x_offset, width) = match hit.cols {
+            Some((start, end)) => {
+                if start >= inner.width {
+                    continue;
+                }
+                let end = end.min(inner.width);
+                if end <= start {
+                    continue;
+                }
+                (start, end - start)
+            }
+            None => (0, inner.width),
+        };
+        let rect = Rect::new(
+            inner.x + x_offset,
+            inner.y + visible_top as u16,
+            width,
+            (visible_bottom - visible_top) as u16,
+        );
+        targets.push((rect, hit.target));
+    }
+    targets
+}
+
+/// Nombre de lignes visuelles occupées par `line` avec `Wrap { trim: false }`
+/// dans une largeur donnée (même algorithme que `ratatui::widgets::WordWrapper`).
+fn wrapped_line_count(line: &Line<'_>, max_width: u16) -> usize {
+    if max_width == 0 {
+        return 0;
+    }
+    let max = u32::from(max_width);
+    let mut wrapped = 0usize;
+    let mut pending_line_len = 0usize;
+    let mut line_width = 0u32;
+    let mut word_width = 0u32;
+    let mut whitespace_width = 0u32;
+    let mut pending_word_len = 0usize;
+    let mut pending_whitespace: VecDeque<u16> = VecDeque::new();
+    let mut non_whitespace_previous = false;
+    for span in &line.spans {
+        for ch in span.content.chars() {
+            let is_whitespace = ch.is_whitespace();
+            let symbol_width = UnicodeWidthChar::width(ch).unwrap_or(0) as u32;
+            if symbol_width > max {
+                continue;
+            }
+            let word_found = non_whitespace_previous && is_whitespace;
+            let untrimmed_overflow =
+                pending_line_len == 0 && word_width + whitespace_width + symbol_width > max;
+            if word_found || untrimmed_overflow {
+                pending_line_len += pending_whitespace.len();
+                line_width += whitespace_width;
+                pending_line_len += pending_word_len;
+                line_width += word_width;
+                pending_whitespace.clear();
+                whitespace_width = 0;
+                word_width = 0;
+                pending_word_len = 0;
+            }
+            let line_full = line_width >= max;
+            let pending_word_overflow =
+                symbol_width > 0 && line_width + whitespace_width + word_width >= max;
+            if line_full || pending_word_overflow {
+                let mut remaining_width = max.saturating_sub(line_width);
+                wrapped += 1;
+                pending_line_len = 0;
+                line_width = 0;
+                while let Some(front) = pending_whitespace.front().copied() {
+                    let width = u32::from(front);
+                    if width > remaining_width {
+                        break;
+                    }
+                    whitespace_width -= width;
+                    remaining_width -= width;
+                    pending_whitespace.pop_front();
+                }
+                if is_whitespace && pending_whitespace.is_empty() {
+                    continue;
+                }
+            }
+            if is_whitespace {
+                whitespace_width += symbol_width;
+                pending_whitespace.push_back(symbol_width as u16);
+            } else {
+                word_width += symbol_width;
+                pending_word_len += 1;
+            }
+            non_whitespace_previous = !is_whitespace;
+        }
+    }
+    pending_line_len += pending_whitespace.len();
+    pending_line_len += pending_word_len;
+    if pending_line_len != 0 {
+        wrapped += 1;
+    }
+    wrapped.max(1)
 }
 
 pub(super) fn panel_hint_pairs(panel: Panel) -> &'static [(&'static str, &'static str)] {
@@ -84,9 +253,9 @@ fn panel_hints(app: &App) -> Vec<Span<'static>> {
     key_hints_spans(app, panel_hint_pairs(app.panel))
 }
 
-fn diff_lines(app: &App, inner_width: usize) -> Vec<Line<'static>> {
+fn diff_lines(app: &App, inner_width: usize) -> PanelContent {
     let Some(diff) = &app.diff.summary else {
-        return vec![
+        return PanelContent::plain(vec![
             Line::from(""),
             Line::from(Span::styled(
                 "  Aucun diff chargé",
@@ -98,7 +267,7 @@ fn diff_lines(app: &App, inner_width: usize) -> Vec<Line<'static>> {
                 "  Ouvrez un thread Git puis appuyez sur d ou r.",
                 app.theme.muted_style(),
             )),
-        ];
+        ]);
     };
     let scope = match app.diff.scope {
         DiffScope::Uncommitted => "non commité",
@@ -106,7 +275,9 @@ fn diff_lines(app: &App, inner_width: usize) -> Vec<Line<'static>> {
         DiffScope::Branch => "branche vs base",
         DiffScope::Commit => "commit",
     };
-    let mut lines = vec![Line::from(vec![
+    let scope_width = UnicodeWidthStr::width(scope) as u16;
+    let mut content = PanelContent::default();
+    content.push_line(Line::from(vec![
         Span::raw(" "),
         Span::styled(scope, Style::default().fg(app.theme.accent)),
         Span::styled(
@@ -122,11 +293,12 @@ fn diff_lines(app: &App, inner_width: usize) -> Vec<Line<'static>> {
             format!("-{}", diff.total_deletions),
             Style::default().fg(app.theme.error),
         ),
-    ])];
+    ]));
+    content.push_hit(0, Some((1, 1 + scope_width)), PanelTarget::DiffScope);
     if let Some(find) = &app.diff.find
         && !find.is_empty()
     {
-        lines.push(Line::from(vec![
+        content.push_line(Line::from(vec![
             Span::raw(" "),
             Span::styled(
                 format!("filtre: {find}"),
@@ -134,7 +306,7 @@ fn diff_lines(app: &App, inner_width: usize) -> Vec<Line<'static>> {
             ),
         ]));
     }
-    lines.push(Line::from(""));
+    content.push_line(Line::from(""));
 
     let filter = app.diff.find.clone().unwrap_or_default().to_lowercase();
     let files: Vec<(usize, &FileDiff)> = diff
@@ -179,12 +351,14 @@ fn diff_lines(app: &App, inner_width: usize) -> Vec<Line<'static>> {
                 app.theme.muted_style(),
             ),
         ];
-        lines.push(styled_selection_line(app, spans, inner_width, selected));
+        let line_index = content.lines.len();
+        content.push_line(styled_selection_line(app, spans, inner_width, selected));
+        content.push_hit(line_index, None, PanelTarget::DiffFile(*index));
     }
     if let Some(file) = diff.files.get(app.diff.selected_file) {
-        lines.push(Line::from(""));
+        content.push_line(Line::from(""));
         if file.binary {
-            lines.push(Line::from(Span::styled(
+            content.push_line(Line::from(Span::styled(
                 " (fichier binaire)",
                 app.theme.muted_style(),
             )));
@@ -201,16 +375,16 @@ fn diff_lines(app: &App, inner_width: usize) -> Vec<Line<'static>> {
                 } else {
                     app.theme.muted_style()
                 };
-                lines.push(Line::from(Span::styled(line.to_owned(), style)));
+                content.push_line(Line::from(Span::styled(line.to_owned(), style)));
             }
         }
     }
-    lines
+    content
 }
 
-fn file_lines(app: &App, inner_width: usize) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    if let Some(content) = &app.files.content {
+fn file_lines(app: &App, inner_width: usize) -> PanelContent {
+    let mut content = PanelContent::default();
+    if let Some(content_view) = &app.files.content {
         let path = app.files.path.clone().unwrap_or_default();
         let mut header = vec![Span::styled(
             path,
@@ -230,30 +404,30 @@ fn file_lines(app: &App, inner_width: usize) -> Vec<Line<'static>> {
                 app.theme.badge_style(app.theme.warning),
             ));
         }
-        lines.push(Line::from(header));
-        lines.push(Line::from(""));
-        if content.binary {
-            lines.push(Line::from(Span::styled(
+        content.push_line(Line::from(header));
+        content.push_line(Line::from(""));
+        if content_view.binary {
+            content.push_line(Line::from(Span::styled(
                 "(fichier binaire)",
                 app.theme.muted_style(),
             )));
         } else if let Some(edit) = &app.files.edit {
             for (index, line) in edit.lines().take(500).enumerate() {
-                lines.push(Line::from(vec![
+                content.push_line(Line::from(vec![
                     Span::styled(format!("{:>4} │ ", index + 1), app.theme.muted_style()),
                     Span::raw(line.to_owned()),
                 ]));
             }
         }
         if app.files.editing {
-            lines.push(Line::from(Span::styled(
+            content.push_line(Line::from(Span::styled(
                 "Ctrl+S enregistrer · Échap quitter l'édition",
                 Style::default().fg(app.theme.warning),
             )));
         } else {
             let _ = inner_width;
         }
-        return lines;
+        return content;
     }
     for (index, entry) in app.files.entries.iter().enumerate() {
         let selected = index == app.files.selected;
@@ -266,18 +440,20 @@ fn file_lines(app: &App, inner_width: usize) -> Vec<Line<'static>> {
             Style::default()
         };
         let spans = vec![Span::styled(format!("{}{suffix}", entry.path), style)];
-        lines.push(styled_selection_line(app, spans, inner_width, selected));
+        let line_index = content.lines.len();
+        content.push_line(styled_selection_line(app, spans, inner_width, selected));
+        content.push_hit(line_index, None, PanelTarget::FilesEntry(index));
     }
     if app.files.entries.is_empty() {
-        lines.push(Line::from(Span::styled(
+        content.push_line(Line::from(Span::styled(
             " Aucun fichier (r recharger)",
             app.theme.muted_style(),
         )));
     }
-    lines
+    content
 }
 
-fn activity_lines(app: &App, inner_width: usize) -> Vec<Line<'static>> {
+fn activity_lines(app: &App, inner_width: usize) -> PanelContent {
     let tab = |filter: ActivityFilter, label: &str| {
         if app.activity.filter == filter {
             Span::styled(
@@ -291,27 +467,41 @@ fn activity_lines(app: &App, inner_width: usize) -> Vec<Line<'static>> {
             Span::styled(format!(" {label} "), app.theme.muted_style())
         }
     };
-    let mut lines = vec![
-        Line::from(vec![
-            tab(ActivityFilter::All, "Tout"),
-            Span::raw(" "),
-            tab(ActivityFilter::Tools, "Outils"),
-            Span::raw(" "),
-            tab(ActivityFilter::Errors, "Erreurs"),
-            Span::styled(
-                format!("  {}", app.activity.entries.len()),
-                app.theme.muted_style(),
-            ),
-        ]),
-        Line::from(""),
-    ];
-    for (index, entry) in app.activity.entries.iter().enumerate() {
-        if app.activity.filter == ActivityFilter::Tools && entry.kind != ActivityKind::Tool {
-            continue;
+    let mut content = PanelContent::default();
+    content.push_line(Line::from(vec![
+        tab(ActivityFilter::All, "Tout"),
+        Span::raw(" "),
+        tab(ActivityFilter::Tools, "Outils"),
+        Span::raw(" "),
+        tab(ActivityFilter::Errors, "Erreurs"),
+        Span::styled(
+            format!("  {}", app.activity.entries.len()),
+            app.theme.muted_style(),
+        ),
+    ]));
+    let mut col: u16 = 0;
+    for (index, (filter, label)) in [
+        (ActivityFilter::All, "Tout"),
+        (ActivityFilter::Tools, "Outils"),
+        (ActivityFilter::Errors, "Erreurs"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if index > 0 {
+            col += 1; // espace entre les onglets
         }
-        if app.activity.filter == ActivityFilter::Errors
-            && !matches!(entry.kind, ActivityKind::Error)
-        {
+        let width = UnicodeWidthStr::width(label) as u16 + 2;
+        content.push_hit(
+            0,
+            Some((col, col + width)),
+            PanelTarget::ActivityTab(filter),
+        );
+        col += width;
+    }
+    content.push_line(Line::from(""));
+    for (index, entry) in app.activity.entries.iter().enumerate() {
+        if !app.activity.filter.matches(entry.kind) {
             continue;
         }
         let (label, color) = match entry.kind {
@@ -328,20 +518,22 @@ fn activity_lines(app: &App, inner_width: usize) -> Vec<Line<'static>> {
             Span::styled(format!("{label:<11}  "), Style::default().fg(color)),
             Span::raw(entry.message.clone()),
         ];
-        lines.push(styled_selection_line(
+        let line_index = content.lines.len();
+        content.push_line(styled_selection_line(
             app,
             spans,
             inner_width,
             index == app.activity.selected,
         ));
+        content.push_hit(line_index, None, PanelTarget::ActivityEntry(index));
     }
-    if lines.len() <= 2 {
-        lines.push(Line::from(Span::styled(
+    if content.lines.len() <= 2 {
+        content.push_line(Line::from(Span::styled(
             " Aucune entrée pour ce filtre",
             app.theme.muted_style(),
         )));
     }
-    lines
+    content
 }
 
 fn terminal_lines(app: &App) -> Vec<Line<'static>> {

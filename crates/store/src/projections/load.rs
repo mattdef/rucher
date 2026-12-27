@@ -16,7 +16,7 @@ pub(crate) fn load_projections(conn: &Connection) -> Result<Projections, StoreEr
     })
 }
 
-pub(super) fn load_projects(conn: &Connection) -> Result<Vec<Project>, StoreError> {
+pub(crate) fn load_projects(conn: &Connection) -> Result<Vec<Project>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT id, name, path, created_at, is_git FROM projects ORDER BY created_at, rowid",
     )?;

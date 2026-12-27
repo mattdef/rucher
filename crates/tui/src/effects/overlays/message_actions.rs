@@ -91,6 +91,17 @@ pub(super) async fn handle_message_actions_key(app: &mut App, key: KeyEvent, cli
                 app.success("Message cité dans le composer");
             }
         }
+        KeyCode::Char('y') => {
+            if let Some(message) = app
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.messages.get(app.message_actions.selected))
+                .cloned()
+            {
+                app.overlay = Overlay::None;
+                crate::effects::copy_to_clipboard(app, &message.content, "Message copié");
+            }
+        }
         _ => {}
     }
 }

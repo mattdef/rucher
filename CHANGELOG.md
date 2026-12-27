@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- TUI : actions à la souris dans les panneaux Diff, Fichiers et Activité (clic sur un
+  fichier, le périmètre de diff, une entrée de fichier ou d'activité, les onglets de
+  filtre ; molette pour défiler le diff / le fichier ouvert ou déplacer la sélection).
+- TUI : copie de texte depuis le transcript et le composer (glisser à la souris avec
+  surbrillance et copie au relâchement, `Ctrl+C` sur une sélection active, `Ctrl+Y` pour
+  copier le composer, `y` dans le transcript pour copier la dernière réponse, `y` dans
+  les actions de message, commandes palette `copy-composer` / `copy-response`) via le
+  presse-papiers natif (`arboard`) avec repli OSC 52.
+- Fiabilité : `thread.rewind` et `thread.archive` valident l'état du thread et le
+  provider avant toute mutation disque (le worktree n'est plus supprimé sur un thread
+  refusé, les fichiers ne sont plus restaurés si le rollback provider échoue),
+  `handoff_context` conserve les messages les plus récents et la balise de fin en
+  excluant les tours encore en file, deltas et sorties PTY coalescés (bus de
+  notifications élargi), décodage UTF-8 incrémental et code de sortie réel des
+  terminaux, jetons appairés hachés persistés dans SQLite, client HTTP CLI borné
+  (timeout, taille de réponse, chunked), activité TUI plafonnée à 500 entrées et
+  sorties terminal filtrées sur le thread courant, `list_projects`/`get_project`
+  ciblés, tri `fs.list` conservé à la troncature, modules `acp/` et CLI découpés,
+  `Swatinem/rust-cache` et `macos-15-intel` dans `release.yml`.
 - Provider `antigravity` (`[providers.antigravity]`) : pilotage d'Antigravity CLI via
   `agy acp` (ACP v1 sur stdio). Résolution `agy` (`config > PATH > %LOCALAPPDATA%\agy\bin\agy.exe`
   ou `~/.local/bin/agy`), args par défaut `["acp"]`, `AGY_CLI_DISABLE_AUTO_UPDATE=true` posé sur

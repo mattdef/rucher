@@ -1,5 +1,13 @@
 use super::*;
 
+use crate::selection::{SelectionArea, TextSelection, selection_text};
+use crate::state::PanelTarget;
+
+use super::panels::{
+    activate_activity_entry, activate_file_entry, cycle_diff_scope, move_activity_selection,
+    normalize_activity_selection,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseRegion {
     Sidebar,
@@ -60,14 +68,110 @@ pub fn scroll_transcript_by(app: &mut App, delta: i32) {
     }
 }
 
-/// Gère les clics et la molette : sélection de thread, focus de zone, défilement.
+/// Action de panneau déclenchée par un clic (partie sans I/O).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelMouseAction {
+    None,
+    CycleDiffScope,
+    OpenFile(usize),
+    ActivateActivity(usize),
+}
+
+/// Applique les changements d'état immédiats d'un clic sur une cible de panneau.
+pub fn apply_panel_target(app: &mut App, target: PanelTarget) -> PanelMouseAction {
+    match target {
+        PanelTarget::DiffFile(index) => {
+            app.diff.selected_file = index;
+            PanelMouseAction::None
+        }
+        PanelTarget::DiffScope => PanelMouseAction::CycleDiffScope,
+        PanelTarget::FilesEntry(index) => {
+            app.files.selected = index;
+            PanelMouseAction::OpenFile(index)
+        }
+        PanelTarget::ActivityTab(filter) => {
+            app.activity.filter = filter;
+            normalize_activity_selection(app);
+            PanelMouseAction::None
+        }
+        PanelTarget::ActivityEntry(index) => {
+            app.activity.selected = index;
+            PanelMouseAction::ActivateActivity(index)
+        }
+    }
+}
+
+async fn run_panel_action(app: &mut App, action: PanelMouseAction, client: &Client) {
+    match action {
+        PanelMouseAction::None => {}
+        PanelMouseAction::CycleDiffScope => cycle_diff_scope(app, client).await,
+        PanelMouseAction::OpenFile(index) => activate_file_entry(app, client, index).await,
+        PanelMouseAction::ActivateActivity(index) => {
+            activate_activity_entry(app, client, index).await
+        }
+    }
+}
+
+fn scroll_offset_by(offset: &mut u16, delta: i32) {
+    if delta < 0 {
+        let step = delta.unsigned_abs().min(u16::MAX as u32) as u16;
+        *offset = offset.saturating_sub(step);
+    } else if delta > 0 {
+        let step = delta.min(u16::MAX as i32) as u16;
+        *offset = offset.saturating_add(step);
+    }
+}
+
+/// Fait défiler le contenu du panneau Diff de `delta` lignes.
+pub fn scroll_diff_by(app: &mut App, delta: i32) {
+    scroll_offset_by(&mut app.diff.scroll, delta);
+}
+
+/// Fait défiler le contenu ouvert du panneau Fichiers de `delta` lignes.
+pub fn scroll_files_by(app: &mut App, delta: i32) {
+    scroll_offset_by(&mut app.files.scroll, delta);
+}
+
+fn focus_panel_for_scroll(app: &mut App) {
+    app.focus = Focus::Panel;
+    app.composer.focused = false;
+    app.terminals.input_focus = false;
+}
+
+pub fn handle_panel_scroll(app: &mut App, delta: i32) {
+    match app.panel {
+        Panel::Diff => {
+            focus_panel_for_scroll(app);
+            scroll_diff_by(app, delta);
+        }
+        Panel::Files => {
+            focus_panel_for_scroll(app);
+            if app.files.content.is_some() {
+                scroll_files_by(app, delta);
+            } else if delta < 0 {
+                app.files.selected = app.files.selected.saturating_sub(1);
+            } else if delta > 0 && app.files.selected + 1 < app.files.entries.len() {
+                app.files.selected += 1;
+            }
+        }
+        Panel::Activity => {
+            focus_panel_for_scroll(app);
+            move_activity_selection(app, delta > 0);
+        }
+        _ => {}
+    }
+}
+
+/// Gère les clics, la sélection de texte, la molette : sélection de thread,
+/// focus de zone, copie, défilement, actions des panneaux Diff/Fichiers/Activité.
 pub async fn handle_mouse(app: &mut App, mouse: MouseEvent, client: &Client) {
     if app.overlay != Overlay::None {
         return;
     }
-    let region = mouse_region(app, mouse.column, mouse.row);
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
+            let region = mouse_region(app, mouse.column, mouse.row);
+            app.clear_selection();
             if region != MouseRegion::Panel {
                 app.terminals.input_focus = false;
             }
@@ -84,44 +188,96 @@ pub async fn handle_mouse(app: &mut App, mouse: MouseEvent, client: &Client) {
                 MouseRegion::Transcript => {
                     app.focus = Focus::Transcript;
                     app.composer.focused = false;
+                    if let Some(pos) = app.layout.transcript_text.cell_at(mouse.column, mouse.row) {
+                        app.selection = Some(TextSelection::new(SelectionArea::Transcript, pos));
+                    }
                 }
                 MouseRegion::Composer => {
                     app.focus = Focus::Composer;
                     app.composer.focused = true;
+                    if let Some(pos) = app.layout.composer_text.cell_at(mouse.column, mouse.row) {
+                        app.selection = Some(TextSelection::new(SelectionArea::Composer, pos));
+                    }
                 }
                 MouseRegion::Panel => {
                     app.focus = Focus::Panel;
                     app.composer.focused = false;
+                    if let Some(target) = app.layout.panel_target_at(mouse.column, mouse.row) {
+                        let action = apply_panel_target(app, target);
+                        run_panel_action(app, action, client).await;
+                    }
                 }
                 MouseRegion::None => {}
             }
         }
-        MouseEventKind::ScrollUp => match region {
-            MouseRegion::Transcript => scroll_transcript_by(app, -3),
-            MouseRegion::Sidebar => {
-                app.focus = Focus::Sidebar;
-                app.composer.focused = false;
-                app.terminals.input_focus = false;
-                if app.selected > 0 {
-                    let index = app.selected - 1;
-                    select_thread(app, client, index).await;
-                }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            let Some(mut selection) = app.selection else {
+                return;
+            };
+            if let Some(pos) = app
+                .selection_area(selection.area)
+                .clamp_cell(mouse.column, mouse.row)
+            {
+                selection.cursor = pos;
+                app.selection = Some(selection);
             }
-            _ => {}
-        },
-        MouseEventKind::ScrollDown => match region {
-            MouseRegion::Transcript => scroll_transcript_by(app, 3),
-            MouseRegion::Sidebar => {
-                app.focus = Focus::Sidebar;
-                app.composer.focused = false;
-                app.terminals.input_focus = false;
-                if app.selected + 1 < app.threads.len() {
-                    let index = app.selected + 1;
-                    select_thread(app, client, index).await;
-                }
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            let Some(mut selection) = app.selection.take() else {
+                return;
+            };
+            if let Some(pos) = app
+                .selection_area(selection.area)
+                .clamp_cell(mouse.column, mouse.row)
+            {
+                selection.cursor = pos;
             }
-            _ => {}
-        },
+            if selection.is_click() {
+                return;
+            }
+            let text = selection_text(app.selection_area(selection.area), &selection);
+            if text.is_empty() {
+                return;
+            }
+            app.selection = Some(selection);
+            copy_to_clipboard(app, &text, "Sélection copiée");
+        }
+        MouseEventKind::ScrollUp => {
+            let region = mouse_region(app, mouse.column, mouse.row);
+            app.clear_selection();
+            match region {
+                MouseRegion::Transcript => scroll_transcript_by(app, -3),
+                MouseRegion::Sidebar => {
+                    app.focus = Focus::Sidebar;
+                    app.composer.focused = false;
+                    app.terminals.input_focus = false;
+                    if app.selected > 0 {
+                        let index = app.selected - 1;
+                        select_thread(app, client, index).await;
+                    }
+                }
+                MouseRegion::Panel => handle_panel_scroll(app, -3),
+                _ => {}
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            let region = mouse_region(app, mouse.column, mouse.row);
+            app.clear_selection();
+            match region {
+                MouseRegion::Transcript => scroll_transcript_by(app, 3),
+                MouseRegion::Sidebar => {
+                    app.focus = Focus::Sidebar;
+                    app.composer.focused = false;
+                    app.terminals.input_focus = false;
+                    if app.selected + 1 < app.threads.len() {
+                        let index = app.selected + 1;
+                        select_thread(app, client, index).await;
+                    }
+                }
+                MouseRegion::Panel => handle_panel_scroll(app, 3),
+                _ => {}
+            }
+        }
         _ => {}
     }
 }

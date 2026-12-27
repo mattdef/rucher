@@ -137,30 +137,33 @@ pub(super) async fn dispatch(
                 .iter()
                 .find(|message| message.id == params.from_message_id)
                 .ok_or_else(|| protocol_error(ErrorCode::NotFound, "message introuvable"))?;
-            if params.restore_files {
-                let Some(worktree) = detail.summary.worktree.as_ref() else {
-                    return Err(protocol_error(
-                        ErrorCode::InvalidState,
-                        "thread sans worktree Git",
-                    ));
-                };
+            // 1) Validation pure, avant toute mutation (provider ou
+            //    filesystem) : miroir de `decide::rewind_thread` (thread
+            //    actif et au repos ; le message cible est déjà résolu).
+            ensure_thread_idle(&detail)?;
+            // Résolution du checkpoint à restaurer (lecture seule).
+            let restore_target: Option<(PathBuf, String)> = if params.restore_files {
+                let worktree = detail.summary.worktree.as_ref().ok_or_else(|| {
+                    protocol_error(ErrorCode::InvalidState, "thread sans worktree Git")
+                })?;
                 let checkpoint = detail
                     .checkpoints
                     .iter()
                     .filter(|checkpoint| checkpoint.created_at <= target.created_at)
-                    .max_by_key(|checkpoint| checkpoint.created_at);
-                let Some(checkpoint) = checkpoint else {
-                    return Err(protocol_error(
-                        ErrorCode::InvalidState,
-                        "aucun checkpoint antérieur au message",
-                    ));
-                };
-                state
-                    .vcs
-                    .restore_checkpoint(Path::new(&worktree.path), &checkpoint.commit)
-                    .await
-                    .map_err(vcs_error)?;
-            }
+                    .max_by_key(|checkpoint| checkpoint.created_at)
+                    .ok_or_else(|| {
+                        protocol_error(
+                            ErrorCode::InvalidState,
+                            "aucun checkpoint antérieur au message",
+                        )
+                    })?;
+                Some((PathBuf::from(&worktree.path), checkpoint.commit.clone()))
+            } else {
+                None
+            };
+            // 2) Rollback conversationnel provider AVANT la restauration des
+            //    fichiers (même ordre que `VcsExecutor::rollback`) : son
+            //    échec ne doit pas laisser les fichiers déjà restaurés.
             let native_rollback = state
                 .registry
                 .get(&detail.summary.provider_id)
@@ -196,6 +199,15 @@ pub(super) async fn dispatch(
                         .map_err(|err| protocol_error(ErrorCode::ProviderError, err.to_string()))?;
                 }
             }
+            // 3) Restauration des fichiers, une fois le provider validé.
+            if let Some((path, commit)) = &restore_target {
+                state
+                    .vcs
+                    .restore_checkpoint(path, commit)
+                    .await
+                    .map_err(vcs_error)?;
+            }
+            // 4) Commit de domaine (revalidation par l'acteur).
             state
                 .orchestrator
                 .rewind_thread(

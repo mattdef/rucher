@@ -665,6 +665,37 @@ pub(crate) fn find_project_by_path(
     .transpose()
 }
 
+pub(crate) fn get_project(
+    conn: &Connection,
+    project_id: ProjectId,
+) -> Result<Option<Project>, StoreError> {
+    let raw = conn
+        .query_row(
+            "SELECT id, name, path, created_at, is_git FROM projects WHERE id = ?1",
+            params![project_id.to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    raw.map(|(id, name, path, created_at, is_git)| {
+        Ok(Project {
+            id: parse_id(&id)?,
+            name,
+            path,
+            created_at,
+            is_git: is_git != 0,
+        })
+    })
+    .transpose()
+}
+
 pub(crate) fn cancel_subagents(
     conn: &Connection,
     thread_id: ThreadId,

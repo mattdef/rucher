@@ -13,7 +13,8 @@ du README pour le garder lisible.
   (Job Objects Windows / groupe de process Unix) ; test automatisé des descendants tués.
 - `rucher` sans sous-commande démarre serveur + TUI dans le même process ; `attach --pair`
   mémorise le jeton dans `~/.rucher/tokens.json` (0600 Unix, DACL propriétaire + SYSTEM
-  sur Windows).
+  sur Windows) ; côté serveur, les jetons appairés sont persistés hachés dans SQLite
+  (`meta` `auth:tokens`) et restent valides après un redémarrage.
 - Reprise provider : identifiant de conversation (fake/ACP/Codex) persisté par thread dans
   `meta`, repassé en `resume_id` au run suivant ; si `session/load` échoue côté ACP
   (session disparue ou non matérialisée, ex. Vibe avant le premier message), repli sur

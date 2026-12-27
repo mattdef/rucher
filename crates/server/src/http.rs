@@ -138,7 +138,11 @@ async fn pair_redeem(
     State(state): State<Arc<AppState>>,
     Json(body): Json<RedeemBody>,
 ) -> AxumResponse {
-    match state.auth.redeem_pairing_code(&body.code, now_ms()) {
+    match state
+        .auth
+        .redeem_pairing_code_persisted(&body.code, now_ms())
+        .await
+    {
         Ok(token) => (
             StatusCode::OK,
             Json(json!({ "token": token, "scopes": ["read", "operate"] })),
@@ -485,6 +489,26 @@ async fn thread_detail(state: &AppState, thread_id: ThreadId) -> Result<ThreadDe
         })
 }
 
+/// Garde pure (aucune mutation) miroir de `decide` pour les handlers qui
+/// mutent provider/filesystem avant la commande de domaine
+/// (`thread.archive`, `thread.rewind`) : le thread doit être actif, sans
+/// run actif ni file en attente.
+fn ensure_thread_idle(detail: &ThreadDetail) -> Result<(), RpcError> {
+    if detail.summary.archived {
+        return Err(protocol_error(
+            ErrorCode::InvalidState,
+            DomainError::ThreadArchived.to_string(),
+        ));
+    }
+    if detail.summary.active_run.is_some() || !detail.queue.is_empty() {
+        return Err(protocol_error(
+            ErrorCode::InvalidState,
+            DomainError::ThreadBusy.to_string(),
+        ));
+    }
+    Ok(())
+}
+
 async fn thread_worktree(
     state: &AppState,
     thread_id: ThreadId,
@@ -509,21 +533,21 @@ async fn thread_workspace(state: &AppState, thread_id: ThreadId) -> Result<PathB
     if let Some(worktree) = &detail.summary.worktree {
         return Ok(PathBuf::from(&worktree.path));
     }
-    let projections = state.store.load_projections().await.map_err(store_error)?;
-    projections
-        .projects
-        .into_iter()
-        .find(|project| project.id == detail.summary.project_id)
-        .map(|project| PathBuf::from(project.path))
-        .ok_or_else(|| protocol_error(ErrorCode::NotFound, "projet du thread introuvable"))
+    let project = state
+        .store
+        .get_project(detail.summary.project_id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(|| protocol_error(ErrorCode::NotFound, "projet du thread introuvable"))?;
+    Ok(PathBuf::from(project.path))
 }
 
 async fn project_for_thread(state: &AppState, detail: &ThreadDetail) -> Result<Project, RpcError> {
-    let projections = state.store.load_projections().await.map_err(store_error)?;
-    projections
-        .projects
-        .into_iter()
-        .find(|project| project.id == detail.summary.project_id)
+    state
+        .store
+        .get_project(detail.summary.project_id)
+        .await
+        .map_err(store_error)?
         .ok_or_else(|| protocol_error(ErrorCode::NotFound, "projet du thread introuvable"))
 }
 

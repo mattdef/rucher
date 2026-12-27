@@ -1,6 +1,4 @@
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use rucher_core::{Effect, Event, ThreadState};
 use rucher_protocol::{
@@ -47,6 +45,13 @@ enum Request {
     },
     FindProjectByPath {
         path: String,
+        reply: Reply<Option<Project>>,
+    },
+    ListProjects {
+        reply: Reply<Vec<Project>>,
+    },
+    GetProject {
+        project_id: ProjectId,
         reply: Reply<Option<Project>>,
     },
     LoadProjections {
@@ -139,14 +144,16 @@ enum Request {
     PurgeOutbox {
         reply: Reply<usize>,
     },
+    #[cfg(test)]
+    FailNextCommit {
+        reply: Reply<()>,
+    },
 }
 
 /// Poignée clonable vers l'acteur écrivain unique propriétaire de SQLite.
 #[derive(Debug, Clone)]
 pub struct Store {
     tx: mpsc::Sender<Request>,
-    #[allow(dead_code)]
-    fail_next_commit: Arc<AtomicBool>,
 }
 
 impl Store {
@@ -169,8 +176,6 @@ impl Store {
 
         let (request_tx, request_rx) = mpsc::channel::<Request>(256);
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), StoreError>>(1);
-        let fail_flag = Arc::new(AtomicBool::new(false));
-        let fail_for_thread = Arc::clone(&fail_flag);
 
         std::thread::Builder::new()
             .name("rucher-store".to_owned())
@@ -185,15 +190,12 @@ impl Store {
                         return;
                     }
                 };
-                run_writer(&mut conn, request_rx, &options, &fail_for_thread);
+                run_writer(&mut conn, request_rx, &options);
             })
             .map_err(StoreError::Io)?;
 
         match init_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                tx: request_tx,
-                fail_next_commit: fail_flag,
-            }),
+            Ok(Ok(())) => Ok(Self { tx: request_tx }),
             Ok(Err(err)) => Err(err),
             Err(_) => Err(StoreError::Closed),
         }
@@ -221,6 +223,17 @@ impl Store {
 
     pub async fn find_project_by_path(&self, path: String) -> Result<Option<Project>, StoreError> {
         self.request(|reply| Request::FindProjectByPath { path, reply })
+            .await
+    }
+
+    /// Liste tous les projets enregistrés (ordre de création).
+    pub async fn list_projects(&self) -> Result<Vec<Project>, StoreError> {
+        self.request(|reply| Request::ListProjects { reply }).await
+    }
+
+    /// Retourne un projet par identifiant, sans charger tout le reste des projections.
+    pub async fn get_project(&self, project_id: ProjectId) -> Result<Option<Project>, StoreError> {
+        self.request(|reply| Request::GetProject { project_id, reply })
             .await
     }
 
@@ -417,19 +430,17 @@ impl Store {
 
     /// Test uniquement : fait échouer le prochain commit avant toute écriture.
     #[cfg(test)]
-    pub(crate) fn fail_next_commit(&self) {
-        self.fail_next_commit.store(true, Ordering::SeqCst);
+    pub(crate) async fn fail_next_commit(&self) {
+        let _ = self
+            .request(|reply| Request::FailNextCommit { reply })
+            .await;
     }
 }
 
-fn run_writer(
-    conn: &mut Connection,
-    mut rx: mpsc::Receiver<Request>,
-    options: &StoreOptions,
-    fail_flag: &AtomicBool,
-) {
+fn run_writer(conn: &mut Connection, mut rx: mpsc::Receiver<Request>, options: &StoreOptions) {
+    let mut fail_next_commit = false;
     while let Some(request) = rx.blocking_recv() {
-        handle_request(conn, request, options, fail_flag);
+        handle_request(conn, request, options, &mut fail_next_commit);
     }
 }
 
@@ -437,17 +448,23 @@ fn handle_request(
     conn: &mut Connection,
     request: Request,
     options: &StoreOptions,
-    fail_flag: &AtomicBool,
+    fail_next_commit: &mut bool,
 ) {
     match request {
         Request::Commit { batch, reply } => {
-            let _ = reply.send(handle_commit(conn, batch, options, fail_flag));
+            let _ = reply.send(handle_commit(conn, batch, options, fail_next_commit));
         }
         Request::InsertProject { project, reply } => {
             let _ = reply.send(projections::insert_project(conn, &project));
         }
         Request::FindProjectByPath { path, reply } => {
             let _ = reply.send(projections::find_project_by_path(conn, &path));
+        }
+        Request::ListProjects { reply } => {
+            let _ = reply.send(projections::load_projects(conn));
+        }
+        Request::GetProject { project_id, reply } => {
+            let _ = reply.send(projections::get_project(conn, project_id));
         }
         Request::LoadProjections { reply } => {
             let _ = reply.send(projections::load_projections(conn));
@@ -584,6 +601,11 @@ fn handle_request(
         Request::PurgeOutbox { reply } => {
             let _ = reply.send(outbox::purge_finished(conn));
         }
+        #[cfg(test)]
+        Request::FailNextCommit { reply } => {
+            *fail_next_commit = true;
+            let _ = reply.send(Ok(()));
+        }
     }
 }
 
@@ -591,9 +613,9 @@ fn handle_commit(
     conn: &mut Connection,
     batch: CommitBatch,
     options: &StoreOptions,
-    fail_flag: &AtomicBool,
+    fail_next_commit: &mut bool,
 ) -> Result<(), StoreError> {
-    if fail_flag.swap(false, Ordering::SeqCst) {
+    if std::mem::take(fail_next_commit) {
         return Err(StoreError::InjectedFailure);
     }
 

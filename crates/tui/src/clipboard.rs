@@ -1,0 +1,33 @@
+//! Copie dans le presse-papiers : presse-papiers natif via `arboard`, puis
+//! OSC 52 en secours (terminaux distants / SSH / tmux sans accès au presse-papiers
+//! local).
+
+use std::io::{self, Write};
+
+/// Copie `text` dans le presse-papiers système.
+pub fn copy_text(text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Err("texte vide".to_owned());
+    }
+    let native =
+        arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text.to_owned()));
+    if native.is_ok() {
+        return Ok(());
+    }
+    let native_error = native
+        .err()
+        .map(|err| err.to_string())
+        .unwrap_or_else(|| "erreur inconnue".to_owned());
+    write_osc52(text).map_err(|osc_error| {
+        format!("presse-papiers natif : {native_error} ; OSC 52 : {osc_error}")
+    })
+}
+
+fn write_osc52(text: &str) -> io::Result<()> {
+    let mut stdout = io::stdout();
+    crossterm::execute!(
+        stdout,
+        crossterm::clipboard::CopyToClipboard::to_clipboard_from(text)
+    )?;
+    stdout.flush()
+}

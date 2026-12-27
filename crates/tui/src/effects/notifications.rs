@@ -95,7 +95,7 @@ pub(super) async fn handle_notification(
             if let Ok(entry) = notification.params_as::<ActivityEntry>()
                 && entry.thread_id == app.selected_thread().map(|thread| thread.id)
             {
-                app.activity.entries.push(entry);
+                app.activity.push(entry);
             }
         }
         NotificationMethod::QueueUpdated => {
@@ -109,7 +109,11 @@ pub(super) async fn handle_notification(
             }
         }
         NotificationMethod::TerminalOutput => {
-            if let Ok(payload) = notification.params_as::<TerminalOutput>() {
+            if let Ok(payload) = notification.params_as::<TerminalOutput>()
+                && app
+                    .selected_thread()
+                    .is_some_and(|thread| thread.id == payload.thread_id)
+            {
                 let parser = app
                     .terminals
                     .parsers
@@ -125,7 +129,11 @@ pub(super) async fn handle_notification(
             }
         }
         NotificationMethod::TerminalExited => {
-            if let Ok(payload) = notification.params_as::<TerminalExited>() {
+            if let Ok(payload) = notification.params_as::<TerminalExited>()
+                && app
+                    .selected_thread()
+                    .is_some_and(|thread| thread.id == payload.thread_id)
+            {
                 if let Some(terminal) = app
                     .terminals
                     .terminals

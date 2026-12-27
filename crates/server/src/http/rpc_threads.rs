@@ -49,11 +49,11 @@ pub(super) async fn dispatch(
         Method::ProviderModels => {
             check_scopes(scopes, Scopes::READ)?;
             let params: ProviderModelsParams = parse_params(request)?;
-            let projections = state.store.load_projections().await.map_err(store_error)?;
-            let project = projections
-                .projects
-                .into_iter()
-                .find(|project| project.id == params.project_id)
+            let project = state
+                .store
+                .get_project(params.project_id)
+                .await
+                .map_err(store_error)?
                 .ok_or_else(|| {
                     protocol_error(
                         ErrorCode::NotFound,
@@ -87,10 +87,8 @@ pub(super) async fn dispatch(
         }
         Method::ProjectList => {
             check_scopes(scopes, Scopes::READ)?;
-            let projections = state.store.load_projections().await.map_err(store_error)?;
-            to_value(&ProjectListResult {
-                projects: projections.projects,
-            })
+            let projects = state.store.list_projects().await.map_err(store_error)?;
+            to_value(&ProjectListResult { projects })
         }
         Method::ProjectAdd => {
             check_scopes(scopes, Scopes::OPERATE)?;
@@ -140,11 +138,11 @@ pub(super) async fn dispatch(
         Method::ThreadCreate => {
             check_scopes(scopes, Scopes::OPERATE)?;
             let params: ThreadCreateParams = parse_params(request)?;
-            let projections = state.store.load_projections().await.map_err(store_error)?;
-            let project = projections
-                .projects
-                .into_iter()
-                .find(|project| project.id == params.project_id)
+            let project = state
+                .store
+                .get_project(params.project_id)
+                .await
+                .map_err(store_error)?
                 .ok_or_else(|| {
                     protocol_error(
                         ErrorCode::NotFound,
@@ -387,18 +385,16 @@ pub(super) async fn dispatch(
             check_scopes(scopes, Scopes::OPERATE)?;
             let params: rucher_protocol::ThreadArchiveParams = parse_params(request)?;
             let detail = thread_detail(state, params.thread_id).await?;
-            if detail.summary.active_run.is_some() {
-                return Err(protocol_error(
-                    ErrorCode::InvalidState,
-                    "thread occupé par un run actif",
-                ));
-            }
-            if let Some(worktree) = &detail.summary.worktree {
-                let projections = state.store.load_projections().await.map_err(store_error)?;
-                let project = projections
-                    .projects
-                    .into_iter()
-                    .find(|project| project.id == detail.summary.project_id)
+            // Valider avant toute mutation filesystem : `decide` refuse
+            // aussi les threads déjà archivés ou avec une file en attente,
+            // pas seulement ceux avec un run actif.
+            ensure_thread_idle(&detail)?;
+            if detail.summary.worktree.is_some() {
+                let project = state
+                    .store
+                    .get_project(detail.summary.project_id)
+                    .await
+                    .map_err(store_error)?
                     .ok_or_else(|| {
                         protocol_error(ErrorCode::NotFound, "projet du thread introuvable")
                     })?;
@@ -407,7 +403,6 @@ pub(super) async fn dispatch(
                     .remove_worktree(&project, params.thread_id, params.force)
                     .await
                     .map_err(vcs_error)?;
-                let _ = worktree;
             }
             state
                 .orchestrator

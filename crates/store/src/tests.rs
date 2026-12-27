@@ -455,7 +455,7 @@ async fn failed_commit_is_atomic_and_leaves_no_partial_write() {
         .with_events(events)
         .with_effects(effects);
 
-    store.fail_next_commit();
+    store.fail_next_commit().await;
     let err = store.commit(batch.clone()).await.unwrap_err();
     assert!(matches!(err, StoreError::InjectedFailure));
 
@@ -566,6 +566,24 @@ async fn projects_are_unique_by_path() {
     );
     let projections = store.load_projections().await.unwrap();
     assert!(projections.projects.contains(&local));
+}
+
+#[tokio::test]
+async fn projects_can_be_listed_and_fetched_by_id() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(db_path(&dir)).unwrap();
+    let first = new_project("/repos/first");
+    let second = new_project("/repos/second");
+    store.insert_project(first.clone()).await.unwrap();
+    store.insert_project(second.clone()).await.unwrap();
+
+    let listed = store.list_projects().await.unwrap();
+    assert_eq!(listed, vec![first.clone(), second.clone()]);
+    assert_eq!(
+        store.get_project(first.id).await.unwrap(),
+        Some(first.clone())
+    );
+    assert_eq!(store.get_project(ProjectId::new()).await.unwrap(), None);
 }
 
 async fn setup_thread(store: &Store) -> ThreadId {

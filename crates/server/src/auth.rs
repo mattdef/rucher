@@ -1,10 +1,15 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use rucher_store::Store;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// Clé `meta` SQLite contenant les jetons appairés hachés.
+const TOKENS_META_KEY: &str = "auth:tokens";
+
 /// Scopes simples portés par un jeton.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Scopes {
     pub read: bool,
     pub operate: bool,
@@ -65,16 +70,28 @@ struct PairingEntry {
     used: bool,
 }
 
-/// État d'authentification en mémoire : jetons hachés, codes de pairing hachés.
+/// État d'authentification : jetons hachés, codes de pairing hachés.
+///
+/// Les jetons appairés (hors jeton admin local, régénéré à chaque démarrage)
+/// sont persistés hachés dans `meta` SQLite lorsque l'état est construit avec
+/// un store, afin que les clients `rucher attach` survivent à un redémarrage.
 pub struct AuthState {
     secret: [u8; 32],
     tokens: Mutex<HashMap<String, TokenInfo>>,
     pairing: Mutex<Vec<PairingEntry>>,
     redeem_attempts: Mutex<std::collections::VecDeque<i64>>,
+    store: Option<Store>,
+    persist_lock: tokio::sync::Mutex<()>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedToken {
+    hash: String,
+    scopes: Scopes,
 }
 
 impl AuthState {
-    /// Crée l'état et retourne `(état, jeton admin local en clair)`.
+    /// Crée l'état en mémoire et retourne `(état, jeton admin local en clair)`.
     pub fn new() -> Result<(Self, String), AuthError> {
         let mut secret = [0u8; 32];
         fill_random(&mut secret)?;
@@ -83,15 +100,56 @@ impl AuthState {
             tokens: Mutex::new(HashMap::new()),
             pairing: Mutex::new(Vec::new()),
             redeem_attempts: Mutex::new(std::collections::VecDeque::new()),
+            store: None,
+            persist_lock: tokio::sync::Mutex::new(()),
         };
         let admin_token = state.issue_token(Scopes::ADMIN)?;
         Ok((state, admin_token))
     }
 
-    fn hash(&self, purpose: &str, value: &str) -> String {
+    /// Crée l'état adossé au store : recharge les jetons appairés persistés
+    /// (hachés) puis émet un nouveau jeton admin local.
+    pub async fn new_persistent(store: Store) -> Result<(Self, String), AuthError> {
+        let mut tokens: HashMap<String, TokenInfo> = HashMap::new();
+        if let Ok(Some(raw)) = store.get_meta(TOKENS_META_KEY.to_owned()).await
+            && let Ok(persisted) = serde_json::from_str::<Vec<PersistedToken>>(&raw)
+        {
+            for token in persisted {
+                tokens.insert(
+                    token.hash,
+                    TokenInfo {
+                        scopes: token.scopes,
+                    },
+                );
+            }
+        }
+        let mut secret = [0u8; 32];
+        fill_random(&mut secret)?;
+        let state = Self {
+            secret,
+            tokens: Mutex::new(tokens),
+            pairing: Mutex::new(Vec::new()),
+            redeem_attempts: Mutex::new(std::collections::VecDeque::new()),
+            store: Some(store),
+            persist_lock: tokio::sync::Mutex::new(()),
+        };
+        let admin_token = state.issue_token(Scopes::ADMIN)?;
+        Ok((state, admin_token))
+    }
+
+    fn hash_pairing(&self, value: &str) -> String {
         let mut hasher = Sha256::new();
         hasher.update(self.secret);
-        hasher.update(purpose.as_bytes());
+        hasher.update(b"pair");
+        hasher.update(value.as_bytes());
+        hex::encode(hasher.finalize())
+    }
+
+    fn hash_token(value: &str) -> String {
+        // Hash stable entre redémarrages : le jeton lui-même porte 256 bits
+        // d'entropie, le sel par-processus n'apporterait rien au stockage.
+        let mut hasher = Sha256::new();
+        hasher.update(b"rucher-token:");
         hasher.update(value.as_bytes());
         hex::encode(hasher.finalize())
     }
@@ -101,7 +159,7 @@ impl AuthState {
         let mut bytes = [0u8; 32];
         fill_random(&mut bytes)?;
         let token = hex::encode(bytes);
-        let hash = self.hash("token", &token);
+        let hash = Self::hash_token(&token);
         crate::lock_mutex(&self.tokens).insert(hash, TokenInfo { scopes });
         Ok(token)
     }
@@ -111,7 +169,7 @@ impl AuthState {
         if token.is_empty() {
             return None;
         }
-        let candidate = self.hash("token", token);
+        let candidate = Self::hash_token(token);
         let tokens = crate::lock_mutex(&self.tokens);
         for (stored, info) in tokens.iter() {
             if constant_time_eq(stored.as_bytes(), candidate.as_bytes()) {
@@ -129,7 +187,7 @@ impl AuthState {
             .iter()
             .map(|byte| CROCKFORD[(byte & 31) as usize] as char)
             .collect();
-        let hash = self.hash("pair", &code);
+        let hash = self.hash_pairing(&code);
         let mut pairing = crate::lock_mutex(&self.pairing);
         pairing.retain(|entry| !entry.used && entry.expires_at > now);
         pairing.push(PairingEntry {
@@ -160,7 +218,7 @@ impl AuthState {
             .filter(|c| !c.is_whitespace() && *c != '-')
             .map(|c| c.to_ascii_uppercase())
             .collect();
-        let candidate = self.hash("pair", &normalized);
+        let candidate = self.hash_pairing(&normalized);
         let mut pairing = crate::lock_mutex(&self.pairing);
         for entry in pairing.iter_mut() {
             if entry.used || entry.expires_at <= now {
@@ -173,6 +231,47 @@ impl AuthState {
             }
         }
         Err(AuthError::InvalidPairingCode)
+    }
+
+    /// Variante utilisée par le serveur HTTP : échange le code puis persiste
+    /// les jetons appairés hachés dans SQLite (sérialisé pour éviter les
+    /// écrasements concurrents).
+    pub async fn redeem_pairing_code_persisted(
+        &self,
+        code: &str,
+        now: i64,
+    ) -> Result<String, AuthError> {
+        let _guard = self.persist_lock.lock().await;
+        let token = self.redeem_pairing_code(code, now)?;
+        self.persist_tokens().await;
+        Ok(token)
+    }
+
+    async fn persist_tokens(&self) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let entries: Vec<PersistedToken> = {
+            let tokens = crate::lock_mutex(&self.tokens);
+            tokens
+                .iter()
+                .filter(|(_, info)| !info.scopes.admin)
+                .map(|(hash, info)| PersistedToken {
+                    hash: hash.clone(),
+                    scopes: info.scopes,
+                })
+                .collect()
+        };
+        match serde_json::to_string(&entries) {
+            Ok(json) => {
+                if let Err(err) = store.set_meta(TOKENS_META_KEY.to_owned(), json).await {
+                    tracing::warn!(error = %err, "échec de persistance des jetons appairés");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "échec de sérialisation des jetons appairés");
+            }
+        }
     }
 }
 
@@ -231,6 +330,29 @@ mod tests {
         let code2 = auth.create_pairing_code(20_000).unwrap();
         let formatted = format!("{}-{}", code2[..4].to_ascii_lowercase(), &code2[4..]);
         assert!(auth.redeem_pairing_code(&formatted, 20_000).is_ok());
+    }
+
+    #[tokio::test]
+    async fn paired_tokens_survive_a_server_restart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("rucher.db");
+        let store = Store::open(&path).unwrap();
+        let (auth, admin) = AuthState::new_persistent(store.clone()).await.unwrap();
+        let code = auth.create_pairing_code(1_000).unwrap();
+        let token = auth
+            .redeem_pairing_code_persisted(&code, 1_000)
+            .await
+            .unwrap();
+        assert!(auth.authenticate(&token).unwrap().can(Scopes::OPERATE));
+        drop(auth);
+
+        // Redémarrage simulé : nouveau secret, nouvel admin, ancien jeton conservé.
+        let reopened = Store::open(&path).unwrap();
+        let (restarted, new_admin) = AuthState::new_persistent(reopened).await.unwrap();
+        assert_ne!(admin, new_admin);
+        assert_eq!(restarted.authenticate(&token), Some(Scopes::PAIRING));
+        assert_eq!(restarted.authenticate(&admin), None);
+        assert_eq!(restarted.authenticate(&new_admin), Some(Scopes::ADMIN));
     }
 
     #[test]

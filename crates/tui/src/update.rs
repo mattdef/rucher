@@ -6,7 +6,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rucher_protocol::{MessageAttachment, Notification};
 
-use crate::commands::palette_items;
+use crate::commands::{SlashCommand, palette_items, slash_menu_query, slash_suggestions};
 use crate::keymap::{Action as KeyAction, Keymap, is_text_input};
 use crate::state::{App, CatalogFetch, Focus, Overlay, PaletteMode};
 
@@ -27,6 +27,7 @@ pub enum Effect {
     DelegateKey(KeyEvent),
     DelegateNotification(Notification),
     ApplyCatalog(CatalogFetch),
+    CopyText(String),
     Tick,
 }
 
@@ -49,8 +50,15 @@ pub fn reduce(app: &mut App, action: Action) -> Vec<Effect> {
 
 fn reduce_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     if app.keymap.matches(KeyAction::Quit, key) {
+        if let Some(text) = app.selected_text() {
+            return vec![Effect::CopyText(text)];
+        }
+        app.clear_selection();
         app.quit = true;
         return Vec::new();
+    }
+    if app.selection.is_some() {
+        app.clear_selection();
     }
     if app.overlay != Overlay::None {
         return reduce_overlay_key(app, key);
@@ -73,11 +81,75 @@ fn reduce_composer_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         app.composer.focused = false;
         return Vec::new();
     }
+    if let Some(effects) = handle_slash_menu_key(app, key) {
+        return effects;
+    }
     if apply_composer_edit(app, key) {
         Vec::new()
     } else {
         vec![Effect::DelegateKey(key)]
     }
+}
+
+/// Gère les touches du menu de commandes slash lorsqu'il est ouvert.
+///
+/// Retourne `Some(Vec::new())` quand la touche est consommée par le menu, et
+/// `None` pour laisser le comportement normal du composer s'appliquer.
+fn handle_slash_menu_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
+    let query = slash_menu_query(app)?.to_owned();
+    let suggestions = slash_suggestions(&query);
+    if suggestions.is_empty() {
+        return None;
+    }
+    let total = suggestions.len();
+    let selected = app.composer.slash_selected.min(total - 1);
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Up if !ctrl && !alt => {
+            app.composer.slash_selected = selected.saturating_sub(1);
+            Some(Vec::new())
+        }
+        KeyCode::Down if !ctrl && !alt => {
+            app.composer.slash_selected = (selected + 1).min(total - 1);
+            Some(Vec::new())
+        }
+        KeyCode::Tab if !ctrl && !alt => {
+            accept_slash_suggestion(app, suggestions[selected]);
+            Some(Vec::new())
+        }
+        KeyCode::Enter
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            let command = suggestions[selected];
+            if slash_typed_matches(&query, command) {
+                // Commande complète : laisser Entrée l'envoyer/exécuter.
+                None
+            } else {
+                // Commande incomplète : compléter sans exécuter pour éviter
+                // de lancer une commande non voulue pendant le filtrage.
+                accept_slash_suggestion(app, command);
+                Some(Vec::new())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn slash_typed_matches(query: &str, command: &SlashCommand) -> bool {
+    let typed = query.trim().to_lowercase();
+    command.name == typed.as_str()
+        || command
+            .aliases
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(&typed))
+}
+
+fn accept_slash_suggestion(app: &mut App, command: &SlashCommand) {
+    app.composer.set_text(format!("/{}", command.name));
+    app.composer.slash_selected = 0;
 }
 
 /// Vrai si la touche insère une nouvelle ligne dans le composer.
@@ -218,6 +290,7 @@ fn recall_prompt(app: &mut App, older: bool) {
     app.composer.cursor = app.composer.text.len();
     app.composer.history_index = next;
     app.composer.scroll = 0;
+    app.composer.slash_selected = 0;
 }
 
 fn reduce_overlay_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
@@ -630,5 +703,64 @@ mod tests {
         assert!(!app.toasts.is_empty());
         let effects = reduce(&mut app, Action::Tick);
         assert!(matches!(effects.as_slice(), [Effect::Tick]));
+    }
+
+    #[test]
+    fn slash_menu_filters_navigates_and_completes_commands() {
+        let mut app = sample_app();
+        app.focus = Focus::Composer;
+        for ch in "/di".chars() {
+            let effects = reduce(&mut app, Action::Key(key(KeyCode::Char(ch))));
+            assert!(effects.is_empty());
+        }
+        assert_eq!(app.composer.text, "/di");
+        assert_eq!(
+            crate::commands::slash_suggestions("di")
+                .first()
+                .map(|command| command.name),
+            Some("diff")
+        );
+
+        let effects = reduce(&mut app, Action::Key(key(KeyCode::Tab)));
+        assert!(effects.is_empty());
+        assert_eq!(app.composer.text, "/diff");
+
+        // Entrée sur une commande exacte délègue l'envoi (exécution slash).
+        let effects = reduce(&mut app, Action::Key(key(KeyCode::Enter)));
+        assert!(matches!(effects.as_slice(), [Effect::DelegateKey(k)] if k.code == KeyCode::Enter));
+    }
+
+    #[test]
+    fn slash_menu_enter_completes_incomplete_command_and_arrows_navigate() {
+        let mut app = sample_app();
+        app.focus = Focus::Composer;
+        app.composer.set_text("/");
+        let total = crate::commands::slash_suggestions("").len();
+        assert!(total > 2);
+
+        let effects = reduce(&mut app, Action::Key(key(KeyCode::Down)));
+        assert!(effects.is_empty());
+        assert_eq!(app.composer.slash_selected, 1);
+        let effects = reduce(&mut app, Action::Key(key(KeyCode::Up)));
+        assert!(effects.is_empty());
+        assert_eq!(app.composer.slash_selected, 0);
+
+        let first = crate::commands::slash_suggestions("")[0].name;
+        let effects = reduce(&mut app, Action::Key(key(KeyCode::Enter)));
+        assert!(effects.is_empty());
+        assert_eq!(app.composer.text, format!("/{first}"));
+
+        // Filtrer en saisissant réinitialise la sélection.
+        app.composer.set_text("/");
+        reduce(&mut app, Action::Key(key(KeyCode::Down)));
+        assert_eq!(app.composer.slash_selected, 1);
+        reduce(&mut app, Action::Key(key(KeyCode::Char('d'))));
+        assert_eq!(app.composer.slash_selected, 0);
+
+        // Un alias exact s'exécute sans être réécrit.
+        app.composer.set_text("/projects");
+        let effects = reduce(&mut app, Action::Key(key(KeyCode::Enter)));
+        assert!(matches!(effects.as_slice(), [Effect::DelegateKey(_)]));
+        assert_eq!(app.composer.text, "/projects");
     }
 }

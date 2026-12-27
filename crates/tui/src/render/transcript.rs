@@ -91,7 +91,7 @@ pub(super) fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let text_width = inner.width.saturating_sub(1).max(1);
     let inner_height = inner.height as usize;
-    let visual_rows = crate::transcript::virtualize(&transcript, text_width as usize);
+    let visual_rows = crate::transcript::virtualize_rows(&transcript, text_width as usize);
     let max_scroll = crate::transcript::max_scroll(visual_rows.len(), inner_height);
     app.transcript.max_scroll = max_scroll;
     let scroll_y = if app.transcript.follow {
@@ -99,16 +99,37 @@ pub(super) fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         app.transcript.scroll.min(max_scroll)
     };
-    let visible = crate::transcript::window(&visual_rows, scroll_y as usize, inner_height);
-    frame.render_widget(
-        Paragraph::new(visible),
-        Rect {
-            x: inner.x,
-            y: inner.y,
-            width: text_width,
-            height: inner.height,
-        },
-    );
+    let content_rect = Rect {
+        x: inner.x,
+        y: inner.y,
+        width: text_width,
+        height: inner.height,
+    };
+    let start = (scroll_y as usize).min(visual_rows.len());
+    let end = (start + inner_height).min(visual_rows.len());
+    let selection = app.selection.filter(|selection| {
+        selection.area == crate::selection::SelectionArea::Transcript && !selection.is_click()
+    });
+    let selection_style = app.theme.selection_style();
+    let mut visible = Vec::with_capacity(end.saturating_sub(start));
+    let mut rendered_rows = Vec::with_capacity(end.saturating_sub(start));
+    for (row_index, row) in visual_rows[start..end].iter().enumerate() {
+        rendered_rows.push(crate::selection::RenderedRow::from_line(
+            &row.line,
+            row.prefix_cols,
+            row.separator_before.clone(),
+        ));
+        let line = match selection.and_then(|selection| selection.row_range(row_index as u16)) {
+            Some(range) => crate::selection::highlight_line(&row.line, range, selection_style),
+            None => row.line.clone(),
+        };
+        visible.push(line);
+    }
+    app.layout.transcript_text = crate::selection::RenderedTextArea {
+        rect: content_rect,
+        rows: rendered_rows,
+    };
+    frame.render_widget(Paragraph::new(visible), content_rect);
 
     if max_scroll > 0 {
         let mut state = ScrollbarState::new(max_scroll as usize).position(scroll_y as usize);

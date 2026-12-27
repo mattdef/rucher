@@ -50,7 +50,10 @@ impl Orchestrator {
     /// effets perdus et démarre l'acteur.
     pub async fn start(store: Store) -> Result<Self, OrchestratorError> {
         let states = recover(&store).await?;
-        let (notifications, _) = broadcast::channel(1024);
+        // Les notifications haute fréquence (deltas, sorties PTY) sont coalescées
+        // en amont ; cette marge couvre les rafales d'événements d'un run long
+        // sans couper les clients WebSocket.
+        let (notifications, _) = broadcast::channel(4096);
         let (tx, rx) = mpsc::channel(256);
         let actor_store = store.clone();
         let actor_notifications = notifications.clone();

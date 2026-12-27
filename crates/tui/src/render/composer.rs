@@ -31,11 +31,20 @@ pub(super) fn composer_height(app: &App, terminal_width: u16) -> u16 {
         .clamp(3, 10)
 }
 
-/// Construit les lignes visuelles du composer et la position écran relative de la zone interne du curseur.
-fn build_composer_lines(app: &App, inner_width: usize) -> (Vec<Line<'static>>, (usize, usize)) {
+/// Construit les lignes visuelles du composer, la position écran relative de la zone
+/// interne du curseur et les métadonnées de sélection/copie associées.
+fn build_composer_lines(
+    app: &App,
+    inner_width: usize,
+) -> (
+    Vec<Line<'static>>,
+    (usize, usize),
+    Vec<crate::selection::RenderedRow>,
+) {
     let cursor_byte = app.composer.cursor.min(app.composer.text.len());
     let cursor_char = app.composer.text[..cursor_byte].chars().count();
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut rows_meta: Vec<crate::selection::RenderedRow> = Vec::new();
 
     if !app.composer.chips.is_empty() {
         let mut chip_spans = Vec::new();
@@ -54,16 +63,27 @@ fn build_composer_lines(app: &App, inner_width: usize) -> (Vec<Line<'static>>, (
                 },
             ));
         }
-        lines.push(Line::from(chip_spans));
+        let line = Line::from(chip_spans);
+        rows_meta.push(crate::selection::RenderedRow::from_line(&line, 0, ""));
+        lines.push(line);
     }
 
     if app.composer.text.is_empty() {
-        lines.push(Line::from(Span::styled(
+        let line = Line::from(Span::styled(
             "Écrire un message…  (/ commandes, @fichier)",
             app.theme.muted_style().add_modifier(Modifier::ITALIC),
-        )));
+        ));
+        let separator = if rows_meta.is_empty() {
+            String::new()
+        } else {
+            "\n".to_owned()
+        };
+        rows_meta.push(crate::selection::RenderedRow::from_line(
+            &line, 0, separator,
+        ));
+        lines.push(line);
         let y = if app.composer.chips.is_empty() { 0 } else { 1 };
-        return (lines, (0, y));
+        return (lines, (0, y), rows_meta);
     }
 
     let mut global_char_offset = 0usize;
@@ -85,13 +105,34 @@ fn build_composer_lines(app: &App, inner_width: usize) -> (Vec<Line<'static>>, (
             .collect();
         let raw_spaces: Vec<bool> = chars.iter().map(|ch| *ch == ' ').collect();
         let ranges = crate::transcript::wrap_ranges(&raw_widths, &raw_spaces, inner_width, 0);
+        let mut previous_end: Option<usize> = None;
 
-        for (start, end) in ranges {
+        for (range_index, (start, end)) in ranges.into_iter().enumerate() {
             let row_text: String = chars[start..end]
                 .iter()
                 .map(|ch| crate::transcript::display_char(*ch))
                 .collect();
-            lines.push(Line::from(row_text));
+            let line = Line::from(row_text);
+            let separator_before = if range_index == 0 {
+                if rows_meta.is_empty() {
+                    String::new()
+                } else {
+                    "\n".to_owned()
+                }
+            } else {
+                let gap_start = previous_end.unwrap_or(start).min(start);
+                chars[gap_start..start]
+                    .iter()
+                    .map(|ch| crate::transcript::display_char(*ch))
+                    .collect()
+            };
+            previous_end = Some(end);
+            rows_meta.push(crate::selection::RenderedRow::from_line(
+                &line,
+                0,
+                separator_before,
+            ));
+            lines.push(line);
             if cursor_target.is_none()
                 && cursor_char >= line_char_start + start
                 && (cursor_char < line_char_start + end
@@ -114,7 +155,7 @@ fn build_composer_lines(app: &App, inner_width: usize) -> (Vec<Line<'static>>, (
         let last_w = lines.get(last).map(|l| l.width()).unwrap_or(0);
         (last_w, last)
     });
-    (lines, target)
+    (lines, target, rows_meta)
 }
 
 pub(super) fn draw_composer(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -173,7 +214,8 @@ pub(super) fn draw_composer(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    let (lines, (cursor_col, cursor_row)) = build_composer_lines(app, inner.width as usize);
+    let (lines, (cursor_col, cursor_row), rows_meta) =
+        build_composer_lines(app, inner.width as usize);
     let visible_height = inner.height as usize;
     let mut scroll = app.composer.scroll as usize;
     if cursor_row < scroll {
@@ -185,12 +227,31 @@ pub(super) fn draw_composer(frame: &mut Frame, app: &mut App, area: Rect) {
     scroll = scroll.min(max_scroll);
     app.composer.scroll = scroll as u16;
 
+    let selection = app.selection.filter(|selection| {
+        selection.area == crate::selection::SelectionArea::Composer && !selection.is_click()
+    });
+    let selection_style = app.theme.selection_style();
     let visible: Vec<Line<'static>> = lines
         .iter()
+        .enumerate()
         .skip(scroll)
         .take(visible_height)
-        .cloned()
+        .map(|(row_index, line)| {
+            match selection.and_then(|selection| selection.row_range(row_index as u16)) {
+                Some(range) => crate::selection::highlight_line(line, range, selection_style),
+                None => line.clone(),
+            }
+        })
         .collect();
+    let visible_meta: Vec<crate::selection::RenderedRow> = rows_meta
+        .into_iter()
+        .skip(scroll)
+        .take(visible_height)
+        .collect();
+    app.layout.composer_text = crate::selection::RenderedTextArea {
+        rect: inner,
+        rows: visible_meta,
+    };
     frame.render_widget(Paragraph::new(visible), inner);
 
     if focused && app.overlay == Overlay::None {
@@ -203,4 +264,136 @@ pub(super) fn draw_composer(frame: &mut Frame, app: &mut App, area: Rect) {
             .min(inner.bottom().saturating_sub(1));
         frame.set_cursor_position((cx, cy));
     }
+}
+
+/// Menu overlay des commandes slash affiché juste au-dessus du composer.
+///
+/// Visible quand le texte du composer est une commande en cours de saisie
+/// (`/`). La liste se filtre à chaque frappe ; le menu est ancré au-dessus du
+/// composer et ne recouvre jamais l'en-tête.
+pub(super) fn draw_slash_menu(frame: &mut Frame, app: &App, composer_area: Rect) {
+    let Some(query) = crate::commands::slash_menu_query(app) else {
+        return;
+    };
+    let suggestions = crate::commands::slash_suggestions(query);
+    let total = suggestions.len();
+    let available_height = composer_area.y.saturating_sub(1);
+    if available_height < 3 {
+        return;
+    }
+    let max_content_rows = (available_height - 2) as usize;
+    let width = composer_area.width.saturating_sub(2).min(80);
+    if width < 24 {
+        return;
+    }
+    let inner_width = width.saturating_sub(4) as usize;
+    let max_items = max_content_rows.min(8);
+    let overflow_budget = total > max_items && max_content_rows >= 3;
+    let item_slots = if overflow_budget {
+        max_items.min(max_content_rows - 2).max(1)
+    } else {
+        max_items
+    };
+    let selected = app.composer.slash_selected.min(total.saturating_sub(1));
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if total == 0 {
+        lines.push(Line::from(Span::styled(
+            " Aucune commande correspondante",
+            app.theme.muted_style(),
+        )));
+    } else {
+        let start = if total <= item_slots {
+            0
+        } else {
+            selected
+                .saturating_sub(item_slots / 2)
+                .min(total - item_slots)
+        };
+        let end = (start + item_slots).min(total);
+        if start > 0 && overflow_budget {
+            lines.push(Line::from(Span::styled(
+                format!(" ↑ {start} commande(s) plus haut…"),
+                app.theme.muted_style(),
+            )));
+        }
+        for (offset, command) in suggestions[start..end].iter().enumerate() {
+            let index = start + offset;
+            let mut label = format!("/{}", command.name);
+            if let Some(args) = command.args {
+                label.push(' ');
+                label.push_str(args);
+            }
+            let aliases = if command.aliases.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "  · alias {}",
+                    command
+                        .aliases
+                        .iter()
+                        .map(|alias| format!("/{alias}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            let spans = vec![
+                Span::styled(
+                    label,
+                    Style::default()
+                        .fg(app.theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("  {}", command.description),
+                    app.theme.muted_style(),
+                ),
+                Span::styled(aliases, app.theme.muted_style()),
+            ];
+            lines.push(styled_selection_line(
+                app,
+                spans,
+                inner_width,
+                index == selected,
+            ));
+        }
+        if end < total && overflow_budget {
+            lines.push(Line::from(Span::styled(
+                format!(" ↓ {} commande(s) plus bas…", total - end),
+                app.theme.muted_style(),
+            )));
+        }
+    }
+    let height = lines.len() as u16 + 2;
+    let x = composer_area.x + (composer_area.width.saturating_sub(width)) / 2;
+    let y = composer_area.y.saturating_sub(height);
+    let popup = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(app.theme.accent))
+        .style(app.theme.surface_style())
+        .title_top(Line::from(Span::styled(
+            format!(" Commandes ({total}) "),
+            Style::default()
+                .fg(app.theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_bottom(Line::from(key_hints_spans(
+            app,
+            &[
+                ("↑↓", ""),
+                ("Tab", "compléter"),
+                ("Entrée", "exécuter"),
+                ("Échap", "fermer"),
+            ],
+        )))
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    frame.render_widget(Paragraph::new(lines), inner);
 }
