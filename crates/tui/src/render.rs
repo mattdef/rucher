@@ -10,7 +10,8 @@ use ratatui::widgets::{
 };
 use rucher_protocol::{
     ActivityEntry, ActivityKind, DiffScope, FileDiff, FileStatus, Message, MessageAttachment,
-    MessageId, MessageRole, Run, RunId, RuntimeMode, ThreadDetail, ThreadStatus,
+    MessageId, MessageRole, Run, RunId, RuntimeMode, SubagentInfo, SubagentStatus, ThreadDetail,
+    ThreadStatus,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -18,7 +19,8 @@ use crate::commands::palette_items;
 use crate::keymap::{ALL_ACTIONS, action_label, display_chord};
 use crate::markdown;
 use crate::state::{
-    ActivityFilter, App, Focus, LayoutState, Overlay, PaletteMode, Panel, PanelTarget, ToastKind,
+    ActivityFilter, App, FilePromptAction, Focus, LayoutState, Overlay, PaletteMode, Panel,
+    PanelTarget, ToastKind,
 };
 use crate::update::runtime_mode_label;
 
@@ -35,7 +37,7 @@ use header::draw_header;
 use overlays::{draw_overlay, draw_toasts};
 use panels::draw_panel;
 use sidebar::draw_sidebar;
-use status::{draw_queue, draw_status};
+use status::{draw_plan, draw_queue, draw_status};
 use transcript::draw_transcript;
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -53,20 +55,23 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     } else {
         (app.queue.len().min(3) as u16) + 2
     };
+    let plan_height = if app.plan.is_empty() {
+        0
+    } else {
+        (app.plan.len().min(4) + 2) as u16
+    };
     let composer_h = composer_height(app, area.width);
 
-    let mut constraints = vec![
+    let constraints = vec![
         Constraint::Length(1), // en-tête
         Constraint::Min(5),    // corps principal
         Constraint::Length(queue_height),
+        Constraint::Length(plan_height),
         Constraint::Length(1), // respiration avant le composer
         Constraint::Length(composer_h),
         Constraint::Length(1), // respiration avant la barre de statut
         Constraint::Length(1), // barre de statut
     ];
-    if queue_height == 0 {
-        constraints[2] = Constraint::Length(0);
-    }
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints(constraints)
@@ -75,8 +80,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let header_area = chunks[0];
     let main_area = chunks[1];
     let queue_area = chunks[2];
-    let composer_area = chunks[4];
-    let status_area = chunks[6];
+    let plan_area = chunks[3];
+    let composer_area = chunks[5];
+    let status_area = chunks[7];
 
     draw_header(frame, app, header_area);
 
@@ -115,6 +121,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     if queue_height > 0 {
         draw_queue(frame, app, queue_area);
+    }
+    if plan_height > 0 {
+        draw_plan(frame, app, plan_area);
     }
     draw_composer(frame, app, composer_area);
     draw_status(frame, app, status_area);

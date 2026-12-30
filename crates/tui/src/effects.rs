@@ -3,26 +3,29 @@ use std::path::Path;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use rucher_client::Client;
 use rucher_protocol::{
-    ActivityEntry, ActivityListResult, DiffScope, DiffSummary, FileContent, FollowUpMode,
-    FsListParams, FsListResult, FsReadParams, FsWriteParams, MessageAttachment, MessageRole,
-    Method, Notification, NotificationMethod, PermissionDecision, PermissionRequest,
-    PermissionResolved, PermissionRespondParams, Project, ProjectId, ProviderListResult,
-    ProviderModelsResult, QueueUpdated, RunCompleted, RunDelta, RunStarted, RuntimeMode, SendMode,
-    SettingsResult, SettingsUpdateParams, SubagentUpdated, TerminalCreateParams, TerminalExited,
-    TerminalInfo, TerminalInputParams, TerminalListParams, TerminalListResult, TerminalOutput,
-    ThreadCreateParams, ThreadDetail, ThreadDiffParams, ThreadForkParams, ThreadId,
-    ThreadListParams, ThreadListResult, ThreadOrganizeParams, ThreadQueueEditParams,
-    ThreadQueueResult, ThreadQueueRunParams, ThreadRewindParams, ThreadSearchParams,
-    ThreadSearchResult, ThreadSendParams, ThreadSummary, ThreadUpdateParams,
+    ActivityEntry, ActivityListResult, AgentListResult, AvailableCommandsUpdated, DiffScope,
+    DiffSummary, ExportFormat, FileContent, FollowUpMode, FsDeleteParams, FsListParams,
+    FsListResult, FsMkdirParams, FsMoveParams, FsReadParams, FsRenameParams, FsSearchParams,
+    FsSearchResult, FsWriteParams, MessageAttachment, MessageRole, Method, Notification,
+    NotificationMethod, ORCHESTRATOR_AGENT_ID, PermissionDecision, PermissionRequest,
+    PermissionResolved, PermissionRespondParams, PlanUpdated, Project, ProjectId,
+    ProviderListResult, ProviderModelsResult, QueueUpdated, RunCompleted, RunDelta, RunStarted,
+    RuntimeMode, SendMode, SettingsResult, SettingsUpdateParams, SubagentUpdated,
+    TerminalCreateParams, TerminalExited, TerminalInfo, TerminalInputParams, TerminalListParams,
+    TerminalListResult, TerminalOutput, ThreadCreateParams, ThreadDetail, ThreadDiffParams,
+    ThreadExportParams, ThreadExportResult, ThreadForkParams, ThreadId, ThreadListParams,
+    ThreadListResult, ThreadOrganizeParams, ThreadQueueEditParams, ThreadQueueResult,
+    ThreadQueueRunParams, ThreadRewindParams, ThreadSearchParams, ThreadSearchResult,
+    ThreadSendParams, ThreadSummary, ThreadUpdateParams,
 };
 use serde_json::{Value, json};
 
 use crate::commands::palette_items;
 use crate::keymap::{Action, is_text_input};
 use crate::state::{
-    App, CatalogFetch, CatalogTarget, ConfirmAction, ConfirmState, Focus, LayoutState,
-    MessageActionsState, Overlay, PaletteItemKind, PaletteMode, Panel, ReviewCommentState,
-    ThreadSettingsState, UndoAction,
+    App, CatalogFetch, CatalogTarget, ConfirmAction, ConfirmState, FilePromptAction,
+    FilePromptState, Focus, LayoutState, MessageActionsState, Overlay, PaletteItemKind,
+    PaletteMode, Panel, ReviewCommentState, ThreadSettingsState, UndoAction,
 };
 
 use crate::update::Effect;
@@ -53,7 +56,8 @@ use composer::{execute_command, handle_composer_key};
 use keys::handle_key;
 use loaders::{
     adopt_project_threads, create_terminal, load_activity, load_diff, load_files, load_terminals,
-    load_thread, open_file, save_file, save_settings, select_thread, switch_project,
+    load_thread, open_file, open_thread_in_project, save_file, save_settings, select_thread,
+    switch_project,
 };
 #[cfg(test)]
 use new_thread::reset_new_thread;
@@ -63,12 +67,12 @@ use new_thread::{
 };
 use notifications::{handle_notification, upsert_thread};
 use overlays::handle_overlay_key;
+use panels::{
+    adapt_open_file_after_move, clear_open_file_under, handle_file_edit_key, handle_panel_key,
+    handle_sidebar_key, handle_terminal_input, handle_transcript_key,
+};
 #[cfg(test)]
 use panels::{extract_path_from_activity, first_changed_line};
-use panels::{
-    handle_file_edit_key, handle_panel_key, handle_sidebar_key, handle_terminal_input,
-    handle_transcript_key,
-};
 use terminal_keys::key_to_terminal_bytes;
 
 /// Sérialise des paramètres RPC ; `None` en cas d'échec (impossible pour les DTOs
@@ -109,6 +113,7 @@ async fn fetch_scoped_snapshot(
 ) -> Result<
     (
         Vec<rucher_protocol::ProviderInfo>,
+        Vec<rucher_protocol::AgentInfo>,
         Vec<Project>,
         Option<ProjectId>,
         Vec<ThreadSummary>,
@@ -116,6 +121,7 @@ async fn fetch_scoped_snapshot(
     String,
 > {
     let providers: ProviderListResult = fetch_json(client, Method::ProviderList, None).await?;
+    let agents: AgentListResult = fetch_json(client, Method::AgentList, None).await?;
     let projects: rucher_protocol::ProjectListResult =
         fetch_json(client, Method::ProjectList, None).await?;
     let projects = projects.projects;
@@ -146,7 +152,13 @@ async fn fetch_scoped_snapshot(
         };
         (chosen, threads)
     };
-    Ok((providers.providers, projects, current, threads))
+    Ok((
+        providers.providers,
+        agents.agents,
+        projects,
+        current,
+        threads,
+    ))
 }
 
 async fn register_startup_project(
@@ -180,17 +192,20 @@ pub async fn start(app: &mut App, client: &Client, directory: Option<&Path>) {
         None => None,
     };
     load_state(app, client, preferred).await;
+    app.templates = crate::templates::load_templates();
 }
 
 pub async fn reload(app: &mut App, client: &Client) {
     load_state(app, client, None).await;
+    app.templates = crate::templates::load_templates();
 }
 
 async fn load_state(app: &mut App, client: &Client, preferred: Option<ProjectId>) {
     match fetch_scoped_snapshot(client, preferred, app.current_project_id).await {
-        Ok((providers, projects, current, threads)) => {
+        Ok((providers, agents, projects, current, threads)) => {
             let changed = app.current_project_id != current;
             app.providers = providers;
+            app.agents = agents;
             app.projects = projects;
             app.current_project_id = current;
             app.threads = threads;
@@ -205,6 +220,8 @@ async fn load_state(app: &mut App, client: &Client, preferred: Option<ProjectId>
             } else {
                 app.selected = 0;
                 app.detail = None;
+                app.plan.clear();
+                app.provider_commands.clear();
                 app.queue.clear();
                 app.pending_permission = None;
             }
@@ -393,6 +410,7 @@ mod tests {
             provider_id: "fake".to_owned(),
             model_id: "fake-fast".to_owned(),
             model_variant: None,
+            agent_id: None,
             runtime_mode: RuntimeMode::Auto,
             status: rucher_protocol::ThreadStatus::Idle,
             worktree: None,
@@ -493,6 +511,67 @@ mod tests {
 
         reset_new_thread(&mut app, None);
         assert_eq!(app.new_thread.project, 0);
+    }
+
+    #[test]
+    fn reset_new_thread_applies_orchestrator_agent_defaults() {
+        fn provider(id: &str, modes: Vec<RuntimeMode>) -> rucher_protocol::ProviderInfo {
+            rucher_protocol::ProviderInfo {
+                id: id.to_owned(),
+                name: id.to_owned(),
+                available: true,
+                detail: None,
+                capabilities: rucher_protocol::ProviderCapabilities {
+                    models: vec![rucher_protocol::ModelInfo::new(
+                        format!("{id}-model"),
+                        format!("{id} model"),
+                    )],
+                    resume: false,
+                    permission_modes: modes,
+                    steering: false,
+                    conversation_rollback: false,
+                    subagents: false,
+                },
+            }
+        }
+
+        let mut app = App::new();
+        app.providers = vec![
+            provider("fake", vec![RuntimeMode::Auto]),
+            provider(
+                "codex",
+                vec![RuntimeMode::ReadOnly, RuntimeMode::AutoAcceptEdits],
+            ),
+        ];
+        app.agents = vec![
+            rucher_protocol::AgentInfo {
+                id: "plain".to_owned(),
+                name: "Plain".to_owned(),
+                description: String::new(),
+                provider_id: None,
+                model_id: None,
+                model_variant: None,
+                runtime_mode: None,
+                delegates: false,
+            },
+            rucher_protocol::AgentInfo {
+                id: ORCHESTRATOR_AGENT_ID.to_owned(),
+                name: "Orchestrator".to_owned(),
+                description: "Agent de base".to_owned(),
+                provider_id: Some("codex".to_owned()),
+                model_id: None,
+                model_variant: None,
+                runtime_mode: Some(RuntimeMode::ReadOnly),
+                delegates: true,
+            },
+        ];
+
+        reset_new_thread(&mut app, None);
+        assert_eq!(app.new_thread.agent, 1);
+        assert_eq!(app.new_thread.provider, 1);
+        assert_eq!(app.new_thread.runtime_mode, RuntimeMode::ReadOnly);
+        assert_eq!(app.new_thread.model, 0);
+        assert_eq!(app.new_thread.variant, 0);
     }
 
     #[test]

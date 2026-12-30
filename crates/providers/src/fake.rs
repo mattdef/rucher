@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rucher_protocol::{
-    ModelInfo, PermissionDecision, ProviderCapabilities, ProviderInfo, RuntimeMode, SubagentStatus,
-    Usage,
+    ModelInfo, PermissionDecision, PlanEntry, ProviderCapabilities, ProviderCommand, ProviderInfo,
+    RuntimeMode, SubagentStatus, Usage,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc};
@@ -127,6 +127,18 @@ pub enum FakeStep {
         #[serde(default)]
         delay_ms: u64,
     },
+    /// Émet un plan provider complet.
+    Plan {
+        entries: Vec<PlanEntry>,
+        #[serde(default)]
+        delay_ms: u64,
+    },
+    /// Émet les commandes disponibles du provider.
+    AvailableCommands {
+        commands: Vec<ProviderCommand>,
+        #[serde(default)]
+        delay_ms: u64,
+    },
     /// Termine le tour avec succès.
     Complete {
         #[serde(default)]
@@ -148,6 +160,8 @@ impl FakeStep {
             | Self::Exit { delay_ms, .. }
             | Self::Subagent { delay_ms, .. }
             | Self::Stderr { delay_ms, .. }
+            | Self::Plan { delay_ms, .. }
+            | Self::AvailableCommands { delay_ms, .. }
             | Self::Complete { delay_ms, .. } => *delay_ms,
         }
     }
@@ -466,6 +480,12 @@ async fn run_fake_turn(shared: Arc<FakeShared>, turn: FakeTurn) {
             }
             FakeStep::Stderr { text, .. } => {
                 shared.send(ProviderEvent::Stderr(text));
+            }
+            FakeStep::Plan { entries, .. } => {
+                shared.send(ProviderEvent::PlanUpdated { entries });
+            }
+            FakeStep::AvailableCommands { commands, .. } => {
+                shared.send(ProviderEvent::AvailableCommandsUpdated { commands });
             }
             FakeStep::Complete { usage, .. } => {
                 shared.send(ProviderEvent::TurnCompleted { usage });

@@ -17,6 +17,10 @@ pub(super) async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
         handle_file_edit_key(app, key, client).await;
         return;
     }
+    if app.panel == Panel::Files && (app.files.search_active || app.files.search_editing) {
+        handle_panel_key(app, key, client).await;
+        return;
+    }
     // Raccourcis globaux (Ctrl/F-keys) actifs quel que soit le focus.
     if app.keymap.matches(Action::Palette, key) {
         app.overlay = Overlay::Palette;

@@ -6,6 +6,7 @@ pub(super) fn handles(method: &Method) -> bool {
         Method::Initialize
             | Method::ProviderList
             | Method::ProviderModels
+            | Method::AgentList
             | Method::ProjectList
             | Method::ProjectAdd
             | Method::ThreadCreate
@@ -44,6 +45,12 @@ pub(super) async fn dispatch(
             check_scopes(scopes, Scopes::READ)?;
             to_value(&ProviderListResult {
                 providers: state.registry.list(),
+            })
+        }
+        Method::AgentList => {
+            check_scopes(scopes, Scopes::READ)?;
+            to_value(&rucher_protocol::AgentListResult {
+                agents: state.registry.agents().list(),
             })
         }
         Method::ProviderModels => {
@@ -138,6 +145,8 @@ pub(super) async fn dispatch(
         Method::ThreadCreate => {
             check_scopes(scopes, Scopes::OPERATE)?;
             let params: ThreadCreateParams = parse_params(request)?;
+            // Validation de l'agent AVANT toute mutation (worktree, thread).
+            let agent_id = validated_agent_id(state, params.agent_id.clone())?;
             let project = state
                 .store
                 .get_project(params.project_id)
@@ -280,10 +289,11 @@ pub(super) async fn dispatch(
                 title: params
                     .title
                     .filter(|title| !title.trim().is_empty())
-                    .unwrap_or_else(|| "Nouveau thread".to_owned()),
+                    .unwrap_or_else(|| rucher_protocol::DEFAULT_THREAD_TITLE.to_owned()),
                 provider_id: params.provider_id,
                 model_id: params.model_id,
                 model_variant,
+                agent_id,
                 runtime_mode: params.runtime_mode,
                 worktree,
                 conversation_rollback: info.capabilities.conversation_rollback,
@@ -333,6 +343,28 @@ pub(super) async fn dispatch(
             let detail = thread_detail(state, params.thread_id).await?;
             let project = project_for_thread(state, &detail).await?;
             ensure_project_directory(&project)?;
+            // Auto-titre : le premier message utilisateur nomme un thread
+            // encore au titre par défaut (un titre explicite ou un second
+            // message ne le modifient jamais). Échec non bloquant.
+            let needs_title = detail.summary.title.trim() == rucher_protocol::DEFAULT_THREAD_TITLE
+                && !detail
+                    .messages
+                    .iter()
+                    .any(|message| message.role == MessageRole::User)
+                && !params.content.trim().is_empty();
+            if needs_title
+                && let Some(title) = crate::title::derive_thread_title(&params.content)
+                && let Err(err) = state
+                    .orchestrator
+                    .organize_thread(params.thread_id, Some(title), None, None, None, false)
+                    .await
+            {
+                tracing::warn!(
+                    thread_id = %params.thread_id,
+                    error = %err,
+                    "auto-titre du thread échoué (envoi poursuivi)"
+                );
+            }
             let outcome = state
                 .orchestrator
                 .send_message_with(
@@ -365,10 +397,13 @@ pub(super) async fn dispatch(
             let detail = thread_detail(state, params.thread_id).await?;
             // Capacité lue sur le provider courant du registre (le booléen stocké
             // dans ThreadConfig peut être obsolète après un changement de provider).
+            // Garde orchestrateur : pas de rollback conversationnel natif pour un
+            // thread piloté par un agent délégant (un run = plusieurs tours provider).
             let conversation_rollback = state
                 .registry
                 .get(&detail.summary.provider_id)
-                .is_some_and(|provider| provider.info().capabilities.conversation_rollback);
+                .is_some_and(|provider| provider.info().capabilities.conversation_rollback)
+                && !agent_delegates(state, detail.summary.agent_id.as_deref());
             state
                 .orchestrator
                 .rollback(
@@ -416,6 +451,7 @@ pub(super) async fn dispatch(
         Method::ThreadUpdate => {
             check_scopes(scopes, Scopes::OPERATE)?;
             let params: ThreadUpdateParams = parse_params(request)?;
+            let agent_id = validated_agent_id(state, params.agent_id.clone())?;
             let detail = thread_detail(state, params.thread_id).await?;
             let project = project_for_thread(state, &detail).await?;
             ensure_project_directory(&project)?;
@@ -501,13 +537,14 @@ pub(super) async fn dispatch(
             };
             state
                 .orchestrator
-                .update_thread(
+                .update_thread_with_agent(
                     params.thread_id,
                     params.title,
                     params.provider_id,
                     params.model_id,
                     model_variant,
                     params.runtime_mode,
+                    agent_id,
                 )
                 .await
                 .map_err(orchestrator_error)?;

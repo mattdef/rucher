@@ -178,6 +178,25 @@ pub(super) async fn handle_confirm_key(app: &mut App, key: KeyEvent, client: &Cl
                         Err(err) => app.error(format!("Rewind échoué: {err}")),
                     }
                 }
+                ConfirmAction::DeleteFile {
+                    thread_id,
+                    path,
+                    recursive,
+                } => {
+                    let params = FsDeleteParams {
+                        thread_id,
+                        path: path.clone(),
+                        recursive,
+                    };
+                    match client.call(Method::FsDelete, params_value(&params)).await {
+                        Ok(_) => {
+                            clear_open_file_under(app, &path);
+                            load_files(app, client, app.files.dir.clone()).await;
+                            app.success("Supprimé");
+                        }
+                        Err(err) => app.error(format!("Suppression échouée: {err}")),
+                    }
+                }
                 ConfirmAction::CloseTerminal {
                     thread_id,
                     terminal_id,

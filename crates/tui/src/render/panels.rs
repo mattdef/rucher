@@ -72,7 +72,13 @@ pub(super) fn draw_panel(frame: &mut Frame, app: &mut App, area: Rect) {
     };
     let scroll = match app.panel {
         Panel::Diff => app.diff.scroll,
-        Panel::Files => app.files.scroll,
+        Panel::Files => {
+            if app.files.search_active || app.files.search_editing {
+                0
+            } else {
+                app.files.scroll
+            }
+        }
         _ => 0,
     };
     app.layout.panel_inner = Some(inner);
@@ -228,8 +234,11 @@ pub(super) fn panel_hint_pairs(panel: Panel) -> &'static [(&'static str, &'stati
         Panel::Files => &[
             ("↵", "ouvrir"),
             ("e", "éditer"),
-            ("a", "joindre"),
-            ("o", "externe"),
+            ("/", "recherche"),
+            ("n", "dossier"),
+            ("R", "renommer"),
+            ("m", "déplacer"),
+            ("d", "suppr."),
         ],
         Panel::Activity => &[
             ("f", "filtre"),
@@ -382,7 +391,71 @@ fn diff_lines(app: &App, inner_width: usize) -> PanelContent {
     content
 }
 
+fn file_search_lines(app: &App, inner_width: usize) -> PanelContent {
+    let mut content = PanelContent::default();
+    let query_display = if app.files.search_editing && app.files.search_input.is_empty() {
+        "Rechercher dans les fichiers…".to_owned()
+    } else {
+        app.files.search_input.clone()
+    };
+    let mut header = vec![
+        Span::styled(
+            format!("⌕ {query_display}"),
+            Style::default()
+                .fg(app.theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "  ({} résultat(s), {} fichier(s) scanné(s))",
+                app.files.search_results.len(),
+                app.files.search_files_scanned
+            ),
+            app.theme.muted_style(),
+        ),
+    ];
+    if app.files.search_truncated {
+        header.push(Span::styled(
+            "  (tronqué)",
+            Style::default().fg(app.theme.warning),
+        ));
+    }
+    content.push_line(Line::from(header));
+    if app.files.search_editing {
+        content.push_line(Line::from(Span::styled(
+            " Entrée rechercher · Échap annuler",
+            app.theme.muted_style(),
+        )));
+        return content;
+    }
+    content.push_line(Line::from(""));
+    if app.files.search_results.is_empty() {
+        content.push_line(Line::from(Span::styled(
+            " Aucun résultat",
+            app.theme.muted_style(),
+        )));
+        return content;
+    }
+    for (index, found) in app.files.search_results.iter().take(200).enumerate() {
+        let spans = vec![
+            Span::styled(found.path.clone(), Style::default().fg(app.theme.accent)),
+            Span::styled(format!(":{}:", found.line_number), app.theme.muted_style()),
+            Span::raw(format!("  {}", found.line)),
+        ];
+        content.push_line(styled_selection_line(
+            app,
+            spans,
+            inner_width,
+            index == app.files.search_selected,
+        ));
+    }
+    content
+}
+
 fn file_lines(app: &App, inner_width: usize) -> PanelContent {
+    if app.files.search_active || app.files.search_editing {
+        return file_search_lines(app, inner_width);
+    }
     let mut content = PanelContent::default();
     if let Some(content_view) = &app.files.content {
         let path = app.files.path.clone().unwrap_or_default();

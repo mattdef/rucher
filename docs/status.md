@@ -55,14 +55,40 @@ du README pour le garder lisible.
   (`AGY_ADC_AUTH`/`GOOGLE_CLOUD_PROJECT`) puis `agy login --status` borné à 5 s), sonde
   `windowsSandbox/readiness` du Codex sur Windows, détecte les agents installés non configurés,
   et affiche une section « Suggestions » actionnable. `rucher doctor --json` expose le même
-  rapport structuré (scripting). `rucher setup [--dry-run] [--force]` détecte les agents
+  rapport structuré (scripting) ; il valide aussi la section `[agents.*]` (rapport JSON
+  `agents`/`config.agentsError`, warnings par agent sur provider/mode). `rucher setup [--dry-run] [--force]` détecte les agents
   installés (Codex CLI, OpenCode, Mistral Vibe, Antigravity CLI) et écrit `config.toml` (sans
   écraser sans `--force`, écriture atomique), puis affiche les étapes d'auth/sandbox restantes.
+- Agents spécialisés natifs : catalogue de 10 agents intégrés (`agent.list`, sélection
+  `Ctrl+N`/`Ctrl+M`, affichés dans l'en-tête), configuration `[agents.<id>]` de
+  `config.toml` relue au démarrage du serveur (surcharges provider/modèle/mode,
+  instructions ajoutées aux instructions intégrées, agents personnalisés), orchestration
+  par blocs `<rucher-delegation>` du superviseur multi-tours (sous-agents séquentiels,
+  4 tours/run, 12 au total, profondeur 1), sous-agents visibles dans le panneau Sous-agents avec
+  permissions routées vers le run parent. Limite : rollback conversationnel natif
+  désactivé pour les threads pilotés par un agent délégant (rewind/handoff disponible).
 - UX streaming : deltas `run.delta` bufferisés par run et appliqués au tick (120 ms) ;
   cache de rendu Markdown par run pour le message en cours.
 - UX TUI : aide contextuelle `?` selon le focus/panneau courant (touches effectives de
   `keybindings.toml`) ; rechargement à chaud de `theme.toml` et `keybindings.toml`
   (surveillance des mtimes, au plus une vérification par seconde, toast de confirmation).
+- Titres automatiques : un thread créé sans titre s'appelle « Nouveau thread » et reçoit
+  au premier message utilisateur un titre dérivé du contenu (60 caractères max, jamais
+  écrasé s'il a été renommé).
+- Notifications : bureau natives côté TUI (runs longs ≥ `long_run_seconds`, permissions
+  d'un autre thread) + webhooks serveur Slack/Discord/Telegram/ntfy configurables
+  (`[notifications]`), en plus du bip `RUCHER_TUI_BELL=1`.
+- Templates et commandes : commandes slash personnalisées Markdown chargées depuis
+  `~/.config/rucher/commands/` (`$ARGUMENTS`, `$1..$9`), commandes provider ACP
+  (`available_commands_update`) dans le menu du composer et checklist du plan ACP
+  (`plan.updated`, persistée par thread) au-dessus du composer.
+- Recherche : palette globale sur tous les projets (`thread.search` sans `projectId`,
+  bascule de projet à l'ouverture) et recherche code type ripgrep dans le panneau Fichiers
+  (`fs.search` : regex/littéral, smart-case, dossiers ignorés, binaires exclus).
+- Fichiers : opérations complètes `fs.mkdir`, `fs.rename`, `fs.move`, `fs.delete` (scope
+  operate, validation workspace/liens/racine) et actions `n`/`R`/`m`/`d` dans le panneau
+  Fichiers ; export de thread Markdown/JSON (`thread.export`, `/export [md|json]` vers
+  `~/.rucher/exports/`).
 - Performance : benchmarks `criterion` dans `crates/core/benches/decide.rs`,
   `crates/store/benches/store.rs` et `crates/tui/benches/markdown.rs` (ex.
   `cargo bench -p rucher-core --bench decide -- --quick`, et de même pour

@@ -138,8 +138,17 @@ impl VcsExecutor {
                 .iter()
                 .filter(|run| run.created_at > checkpoint.created_at && run.started_at.is_some())
                 .count();
+            // Garde de sécurité : un agent délégant ne doit jamais déclencher
+            // de rollback conversationnel natif (plusieurs tours par run).
+            let agent_delegates = detail
+                .summary
+                .agent_id
+                .as_deref()
+                .and_then(|id| registry.agents().get(id))
+                .is_some_and(|agent| agent.delegates);
             if let Some(provider) = registry.get(&provider_id)
                 && provider.info().capabilities.conversation_rollback
+                && !agent_delegates
                 && turns > 0
             {
                 let resume_id =

@@ -299,6 +299,85 @@ pub(super) async fn load_commits_diff(app: &mut App, client: &Client) {
 }
 
 async fn handle_files_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
+    // Recherche de code : la saisie et la navigation des résultats prennent
+    // le pas sur le reste du panneau Fichiers.
+    if app.files.search_editing {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                app.files.search_editing = false;
+                if app.files.search_results.is_empty() {
+                    app.files.search_active = false;
+                }
+            }
+            KeyCode::Backspace => {
+                app.files.search_input.pop();
+            }
+            KeyCode::Char('u') if ctrl => app.files.search_input.clear(),
+            KeyCode::Char(ch) if is_text_input(key.modifiers) => app.files.search_input.push(ch),
+            KeyCode::Enter => {
+                if app.files.search_input.trim().is_empty() {
+                    app.files.search_active = false;
+                    app.files.search_editing = false;
+                } else {
+                    run_file_search(app, client).await;
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+    if app.files.search_active {
+        match key.code {
+            KeyCode::Up => {
+                app.files.search_selected = app.files.search_selected.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                if app.files.search_selected + 1 < app.files.search_results.len() {
+                    app.files.search_selected += 1;
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(found) = app
+                    .files
+                    .search_results
+                    .get(app.files.search_selected)
+                    .cloned()
+                {
+                    open_file(app, client, found.path.clone()).await;
+                    if app.files.path.as_deref() == Some(found.path.as_str()) {
+                        app.files.scroll = found.line_number.saturating_sub(1).min(500) as u16;
+                        app.files.search_active = false;
+                        app.files.search_editing = false;
+                    }
+                }
+            }
+            KeyCode::Esc => {
+                app.files.search_active = false;
+                app.files.search_results.clear();
+                app.files.search_editing = false;
+            }
+            KeyCode::Char('/') => {
+                app.files.search_editing = true;
+            }
+            KeyCode::Char('r') if !app.files.search_input.trim().is_empty() => {
+                run_file_search(app, client).await;
+            }
+            _ => {}
+        }
+        return;
+    }
+    if key.code == KeyCode::Char('/') {
+        app.files.search_active = true;
+        app.files.search_editing = true;
+        app.files.search_input.clear();
+        app.files.search_results.clear();
+        app.files.search_selected = 0;
+        app.files.search_truncated = false;
+        app.files.search_files_scanned = 0;
+        app.files.scroll = 0;
+        return;
+    }
     match key.code {
         KeyCode::Esc => {
             if app.files.path.is_some() {
@@ -380,6 +459,64 @@ async fn handle_files_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
         KeyCode::Char('r') => {
             load_files(app, client, None).await;
         }
+        KeyCode::Char('n') => {
+            let parent = app
+                .files
+                .entries
+                .get(app.files.selected)
+                .filter(|entry| entry.is_dir)
+                .map(|entry| entry.path.clone())
+                .unwrap_or_else(|| app.files.dir.clone().unwrap_or_default());
+            let input = if parent.is_empty() {
+                String::new()
+            } else {
+                format!("{parent}/")
+            };
+            app.file_prompt = Some(FilePromptState {
+                action: FilePromptAction::NewFolder,
+                input,
+            });
+            app.overlay = Overlay::FilePrompt;
+        }
+        KeyCode::Char('R') => {
+            if let Some((from, _)) = file_target(app) {
+                app.file_prompt = Some(FilePromptState {
+                    input: from.clone(),
+                    action: FilePromptAction::Rename { from },
+                });
+                app.overlay = Overlay::FilePrompt;
+            }
+        }
+        KeyCode::Char('m') => {
+            if let Some((from, _)) = file_target(app) {
+                app.file_prompt = Some(FilePromptState {
+                    input: from.clone(),
+                    action: FilePromptAction::Move { from },
+                });
+                app.overlay = Overlay::FilePrompt;
+            }
+        }
+        KeyCode::Char('d') | KeyCode::Delete => {
+            if let Some((path, is_dir)) = file_target(app) {
+                let Some(thread) = app.selected_thread() else {
+                    app.error("Aucun thread sélectionné");
+                    return;
+                };
+                app.overlay = Overlay::Confirm;
+                app.confirm = Some(ConfirmState {
+                    title: "Supprimer".to_owned(),
+                    message: format!(
+                        "Supprimer « {path} »{} ?",
+                        if is_dir { " (dossier et contenu)" } else { "" }
+                    ),
+                    action: ConfirmAction::DeleteFile {
+                        thread_id: thread.id,
+                        path,
+                        recursive: is_dir,
+                    },
+                });
+            }
+        }
         _ => {}
     }
 }
@@ -394,6 +531,107 @@ pub(super) async fn activate_file_entry(app: &mut App, client: &Client, index: u
         load_files(app, client, Some(entry.path)).await;
     } else {
         open_file(app, client, entry.path).await;
+    }
+}
+
+/// Cible des opérations fichiers : entrée sélectionnée, sinon fichier ouvert.
+pub(super) fn file_target(app: &App) -> Option<(String, bool)> {
+    if let Some(entry) = app.files.entries.get(app.files.selected) {
+        return Some((entry.path.clone(), entry.is_dir));
+    }
+    app.files.path.as_ref().map(|path| (path.clone(), false))
+}
+
+/// Efface l'état du fichier ouvert (contenu, édition, défilement).
+pub(super) fn clear_open_file(app: &mut App) {
+    app.files.path = None;
+    app.files.content = None;
+    app.files.edit = None;
+    app.files.editing = false;
+    app.files.dirty = false;
+    app.files.scroll = 0;
+}
+
+/// Adapte le fichier ouvert après un renommage/déplacement de `from` vers `to`
+/// (égalité ou préfixe « from/ » pour un dossier déplacé).
+pub(super) fn adapt_open_file_after_move(app: &mut App, from: &str, to: &str) {
+    let from_trimmed = from.trim_end_matches('/');
+    let to_trimmed = to.trim_end_matches('/');
+    if from_trimmed.is_empty() || to_trimmed.is_empty() {
+        return;
+    }
+    let Some(open) = app.files.path.clone() else {
+        return;
+    };
+    let new_path = if open == from_trimmed {
+        to_trimmed.to_owned()
+    } else if let Some(rest) = open
+        .strip_prefix(from_trimmed)
+        .filter(|rest| rest.starts_with('/'))
+    {
+        format!("{to_trimmed}{rest}")
+    } else {
+        return;
+    };
+    app.files.path = Some(new_path.clone());
+    if let Some(content) = app.files.content.as_mut() {
+        content.path = new_path;
+    }
+}
+
+/// Efface le fichier ouvert s'il correspond à `path` ou se trouve sous ce dossier.
+pub(super) fn clear_open_file_under(app: &mut App, path: &str) {
+    let target = path.trim_end_matches('/');
+    if target.is_empty() {
+        return;
+    }
+    let Some(open) = app.files.path.clone() else {
+        return;
+    };
+    if open == target
+        || open
+            .strip_prefix(target)
+            .is_some_and(|rest| rest.starts_with('/'))
+    {
+        clear_open_file(app);
+    }
+}
+
+/// Lance une recherche de code (`fs.search`, regex) dans le panneau Fichiers.
+pub(super) async fn run_file_search(app: &mut App, client: &Client) {
+    let Some(thread) = app.selected_thread() else {
+        app.error("Aucun thread sélectionné");
+        app.files.search_editing = false;
+        return;
+    };
+    let params = FsSearchParams {
+        thread_id: thread.id,
+        query: app.files.search_input.trim().to_owned(),
+        path: None,
+        case_sensitive: None,
+        regex: true,
+        max_results: Some(200),
+    };
+    match client.call(Method::FsSearch, params_value(&params)).await {
+        Ok(value) => match serde_json::from_value::<FsSearchResult>(value) {
+            Ok(result) => {
+                app.files.search_results = result.matches;
+                app.files.search_truncated = result.truncated;
+                app.files.search_files_scanned = result.files_scanned;
+                app.files.search_selected = 0;
+                app.files.search_active = true;
+                app.files.search_editing = false;
+                app.files.scroll = 0;
+            }
+            Err(err) => {
+                app.files.search_editing = false;
+                app.error(format!("Recherche échouée: {err}"));
+            }
+        },
+        Err(err) => {
+            app.files.search_editing = false;
+            app.error(format!("Recherche échouée: {err}"));
+        }
     }
 }
 
@@ -857,5 +1095,80 @@ async fn handle_settings_panel_key(app: &mut App, key: KeyEvent, client: &Client
         KeyCode::Char('s') => save_settings(app, client).await,
         KeyCode::Char('r') => load_settings(app, client).await,
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rucher_protocol::FileEntry;
+
+    fn entry(path: &str, is_dir: bool) -> FileEntry {
+        FileEntry {
+            name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+            path: path.to_owned(),
+            is_dir,
+            size: 0,
+            ignored: false,
+        }
+    }
+
+    fn open_file_state(app: &mut App, path: &str) {
+        app.files.path = Some(path.to_owned());
+        app.files.content = Some(FileContent {
+            path: path.to_owned(),
+            content: "code".to_owned(),
+            truncated: false,
+            binary: false,
+            hash: None,
+        });
+        app.files.edit = Some("code".to_owned());
+    }
+
+    #[test]
+    fn file_target_prefers_selected_entry_then_open_file() {
+        let mut app = App::new();
+        app.files.entries = vec![entry("src", true), entry("README.md", false)];
+        app.files.selected = 1;
+        app.files.path = Some("autre.rs".to_owned());
+        assert_eq!(file_target(&app), Some(("README.md".to_owned(), false)));
+
+        app.files.entries.clear();
+        assert_eq!(file_target(&app), Some(("autre.rs".to_owned(), false)));
+    }
+
+    #[test]
+    fn adapt_open_file_after_move_renames_open_file_and_directory_contents() {
+        let mut app = App::new();
+        open_file_state(&mut app, "src/old.rs");
+        adapt_open_file_after_move(&mut app, "src/old.rs", "src/new.rs");
+        assert_eq!(app.files.path.as_deref(), Some("src/new.rs"));
+        assert_eq!(
+            app.files
+                .content
+                .as_ref()
+                .map(|content| content.path.as_str()),
+            Some("src/new.rs")
+        );
+
+        open_file_state(&mut app, "src/sub/file.rs");
+        adapt_open_file_after_move(&mut app, "src", "dest");
+        assert_eq!(app.files.path.as_deref(), Some("dest/sub/file.rs"));
+
+        adapt_open_file_after_move(&mut app, "ailleurs", "autre");
+        assert_eq!(app.files.path.as_deref(), Some("dest/sub/file.rs"));
+    }
+
+    #[test]
+    fn clear_open_file_under_only_clears_matching_paths() {
+        let mut app = App::new();
+        open_file_state(&mut app, "src/lib.rs");
+        clear_open_file_under(&mut app, "src2");
+        assert_eq!(app.files.path.as_deref(), Some("src/lib.rs"));
+
+        clear_open_file_under(&mut app, "src");
+        assert!(app.files.path.is_none());
+        assert!(app.files.content.is_none());
+        assert!(app.files.edit.is_none());
     }
 }

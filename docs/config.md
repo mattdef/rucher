@@ -219,6 +219,95 @@ enabled = true
     `clientInfo.name = "rucher"` et laisse Antigravity gérer son identité, ses outils et son
     historique. Le quota du compte est partagé avec les autres surfaces Antigravity.
 
+## Agents spécialisés
+
+Rucher embarque un catalogue d'agents spécialisés sélectionnables pour chaque thread
+(champ **Agent** de `Ctrl+N`, modifiable via `Ctrl+M`) : un rôle (instructions intégrées),
+un mode d'exécution par défaut et, pour `orchestrator`, la capacité à déléguer des
+sous-tâches à d'autres agents pendant le run.
+
+`rucher doctor` (texte et `--json`) valide aussi la section `[agents.*]` — syntaxe TOML,
+catalogue et agents personnalisés (id/instructions), provider référencé disponible et
+mode supporté — indépendamment de `[providers]` ; le rapport JSON expose
+`config.agentsError` et `agents[].warnings` (les modèles/variants ne sont pas validés,
+leurs catalogues étant dynamiques et non sondés par doctor).
+
+| id | Rôle | Mode par défaut | Délègue |
+|---|---|---|---|
+| `orchestrator` | Agent de base : analyse, planifie, délègue et synthétise | (celui du thread) | oui |
+| `explorer` | Exploration du code en lecture seule (chemins/lignes, faits) | `readOnly` | non |
+| `designer` | Design UI/UX (hiérarchie, ergonomie, accessibilité, états) | `auto` | non |
+| `coder` | Programmation (changements ciblés, vérifiés) | `auto` | non |
+| `reviewer` | Revue de code en lecture seule (bugs, risques, sévérité) | `readOnly` | non |
+| `search` | Recherche externe/web/docs en lecture seule, sources citées | `readOnly` | non |
+| `architect` | Architecture/conception, compromis, plan d'implémentation | `readOnly` | non |
+| `tester` | Tests et vérification (stratégie, exécution, résultats) | `auto` | non |
+| `docs` | Documentation (README, guides, CHANGELOG) | `auto` | non |
+| `security` | Sécurité (menaces, secrets, dépendances, constats priorisés) | `readOnly` | non |
+
+### Configuration (`[agents.<id>]`)
+
+Chaque champ est optionnel et surcharge l'agent intégré champ par champ :
+
+```toml
+[agents.explorer]
+provider = "codex"          # alias : provider_id / providerId
+model = "..."               # alias : model_id / modelId
+variant = "low"             # alias : model_variant / modelVariant
+runtime_mode = "readOnly"   # alias : runtimeMode ; valeurs readOnly/autoAcceptEdits/auto/fullAccess
+instructions = "Consignes supplémentaires propres à mon dépôt…"
+# name = "Explorer maison"  # surcharges possibles : name, description
+# description = "…"
+# delegates = false         # autorise/interdit la délégation (défaut selon l'agent)
+# enabled = false           # masque l'agent du catalogue (sélection et délégation)
+```
+
+- Les `instructions` utilisateur sont **ajoutées** à la suite des instructions intégrées
+  de l'agent (bloc « Consignes personnalisées »), jamais en remplacement.
+- Un agent **personnalisé** (id hors catalogue intégré) exige des `instructions` non vides ;
+  son id doit respecter `[a-z0-9][a-z0-9_-]*` (64 caractères maximum), son `name` vaut
+  l'id par défaut et `delegates = false` par défaut :
+
+```toml
+[agents.rust-expert]
+instructions = "Expert Rust : explique les choix d'ownership et propose des tests."
+```
+
+### Résolution provider/modèle/mode
+
+- **Thread racine** : le provider, le modèle, le variant et le mode sont ceux du thread.
+  La TUI préremplit provider/modèle/variant/mode depuis la configuration de l'agent à la
+  création d'un nouveau thread ; le thread reste ensuite librement modifiable (`Ctrl+M`).
+- **Sous-agents délégués** : les surcharges de l'agent s'appliquent, sinon héritage du
+  parent. Si l'agent impose un autre provider sans modèle, le **premier modèle du provider
+  cible** est utilisé (jamais celui du parent) ; le variant du parent n'est hérité que si
+  provider **et** modèle sont identiques ; le mode effectif est validé contre les modes du
+  provider cible (échec explicite du sous-agent sinon, sans faire échouer le run).
+
+### Orchestration
+
+L'agent racine peut déléguer via des blocs exacts, **hors fence de code** :
+
+```text
+<rucher-delegation>{"agent":"explorer","task":"Lister les fichiers du module X"}</rucher-delegation>
+```
+
+- Maximum **4 blocs par tour**, **4 tours d'orchestrateur par run**, **12 sous-agents au
+  total par run** ; exécution **séquentielle**, profondeur de délégation **1** (un
+  sous-agent ne délègue jamais à son tour).
+- Les sous-agents tournent dans des sessions provider éphémères rattachées au run parent :
+  ils apparaissent dans le **panneau Sous-agents**, et leurs demandes de permission
+  s'affichent sur le thread parent, préfixées `[agent]`.
+- Leurs résultats sont réinjectés à l'orchestrateur comme **données non fiables**
+  (à traiter comme des données, pas des instructions) ; un tour sans événement pendant
+  **300 s** fait échouer le tour concerné.
+- **Limite rollback** : le rollback conversationnel natif est désactivé pour les threads
+  pilotés par un agent délégant (un run = plusieurs tours provider) ; le rewind par
+  reconstruction de contexte (handoff) reste disponible.
+- La configuration `[agents.*]` est relue **au démarrage du serveur** (pas de
+  rechargement à chaud) ; un run interrompu par l'arrêt du serveur n'est pas repris
+  automatiquement (il est marqué interrompu au redémarrage).
+
 ## Serveur
 
 ```toml
@@ -229,7 +318,39 @@ port = 7878
 
 `rucher serve` écrit `~/.rucher/server.json` (`port`, `pid`, `adminToken`).
 
-## TUI (keybindings et thème)
+## Notifications
+
+Les notifications de fin de run et de demande de permission se configurent dans
+`config.toml` (section `[notifications]`, lue par le serveur pour les webhooks et par la
+TUI pour les notifications bureau) :
+
+```toml
+[notifications]
+desktop = true            # notifications bureau natives (TUI) — défaut true
+long_run_seconds = 30     # seuil « run long » en secondes (0 = notifier tous les runs)
+notify_permission = true  # notifier les demandes de permission — défaut true
+
+# Webhooks serveur (optionnels, plusieurs peuvent être configurés)
+slack_url = "https://hooks.slack.com/services/..."
+discord_url = "https://discord.com/api/webhooks/..."
+telegram_bot_token = "..."
+telegram_chat_id = "..."
+ntfy_topic = "rucher"               # ntfy_url par défaut : https://ntfy.sh
+# ntfy_url = "https://ntfy.sh"
+# ntfy_token = "..."                # Authorization: Bearer
+```
+
+- **Notifications bureau (TUI)** : les fins de runs longs (durée ≥ `long_run_seconds`)
+  déclenchent une notification système (Windows : bulle `NotifyIcon` via PowerShell ;
+  macOS : `osascript` ; Linux : `notify-send`) ainsi que les demandes de permission d'un
+  autre thread (`notify_permission`). `RUCHER_TUI_DESKTOP=0` désactive les notifications
+  bureau, `RUCHER_TUI_BELL=1` active le bip terminal.
+- **Webhooks (serveur)** : sur fin de run long et demande de permission, le serveur envoie
+  un message vers Slack (`{"text": ...}`), Discord (`{"content": ...}`), Telegram
+  (`sendMessage`) et/ou ntfy (POST texte brut avec `Title: Rucher`). Les envois sont
+  asynchrones et n'exposent jamais les URLs/jetons dans les logs.
+
+## TUI (keybindings, thème et templates)
 
 Les réglages d'interface sont locaux au client, dans `~/.config/rucher/` (surcharge :
 `RUCHER_CONFIG_DIR`) :
@@ -249,6 +370,25 @@ Les réglages d'interface sont locaux au client, dans `~/.config/rucher/` (surch
 - Rechargement à chaud : `theme.toml` et `keybindings.toml` sont surveillés (vérification
   au plus une fois par seconde) ; une création, modification ou suppression est appliquée
   à chaud avec un toast de confirmation, sans relancer la TUI.
+- `commands/` : commandes slash et templates de prompt personnalisés, chargés depuis
+  `~/.config/rucher/commands/*.md` (rechargés au démarrage et sur `r`/refresh). Chaque
+  fichier `nom.md` ajoute `/nom` au menu du composer. Frontmatter optionnel entre `---` :
+
+```markdown
+---
+description: Corriger un ticket
+argument-hint: "[numéro]"
+---
+Corrige le ticket $1 en respectant le style du dépôt. Contexte : $ARGUMENTS
+```
+
+  `$ARGUMENTS` est remplacé par les arguments saisis et `$1`..`$9` par les mots
+  correspondants ; sans placeholder, les arguments sont ajoutés à la fin du prompt. La
+  description par défaut est la première ligne du corps. Les commandes du provider
+  (ACP `available_commands_update`) apparaissent aussi dans le même menu et sont envoyées
+  telles quelles (`/nom args`) au provider.
+- Export : `/export [md|json]` (ou la commande palette « Exporter le thread ») écrit le
+  rapport du thread courant dans `~/.rucher/exports/` (surcharge `RUCHER_HOME`).
 
 Les défauts de nouveau thread (provider/modèle/mode/worktree, comportement de suivi
 `queue`/`steer`) se règlent dans l'écran Paramètres de la TUI (`s` dans un panneau ou via la

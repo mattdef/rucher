@@ -275,7 +275,7 @@ pub(super) fn draw_slash_menu(frame: &mut Frame, app: &App, composer_area: Rect)
     let Some(query) = crate::commands::slash_menu_query(app) else {
         return;
     };
-    let suggestions = crate::commands::slash_suggestions(query);
+    let suggestions = crate::commands::slash_suggestions(app, query);
     let total = suggestions.len();
     let available_height = composer_area.y.saturating_sub(1);
     if available_height < 3 {
@@ -319,22 +319,25 @@ pub(super) fn draw_slash_menu(frame: &mut Frame, app: &App, composer_area: Rect)
         for (offset, command) in suggestions[start..end].iter().enumerate() {
             let index = start + offset;
             let mut label = format!("/{}", command.name);
-            if let Some(args) = command.args {
+            if let Some(args) = &command.args {
                 label.push(' ');
                 label.push_str(args);
             }
-            let aliases = if command.aliases.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "  · alias {}",
-                    command
-                        .aliases
-                        .iter()
-                        .map(|alias| format!("/{alias}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
+            let aliases = match command.source {
+                crate::commands::SlashSource::Builtin if !command.aliases.is_empty() => {
+                    format!(
+                        "  · alias {}",
+                        command
+                            .aliases
+                            .iter()
+                            .map(|alias| format!("/{alias}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+                crate::commands::SlashSource::Template => "  · template".to_owned(),
+                crate::commands::SlashSource::Provider => "  · provider".to_owned(),
+                crate::commands::SlashSource::Builtin => String::new(),
             };
             let spans = vec![
                 Span::styled(

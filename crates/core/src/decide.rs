@@ -34,6 +34,7 @@ pub fn decide(
             model_id,
             model_variant,
             runtime_mode,
+            agent_id,
         } => update_thread(
             state,
             title,
@@ -41,6 +42,7 @@ pub fn decide(
             model_id,
             model_variant,
             runtime_mode,
+            agent_id,
             ctx,
         ),
         Command::OrganizeThread {
@@ -128,7 +130,7 @@ fn promote_next(state: &ThreadState, thread_id: ThreadId, at: i64) -> Option<Eve
 
 fn create_thread(
     state: &ThreadState,
-    config: ThreadConfig,
+    mut config: ThreadConfig,
     ctx: &CommandContext,
 ) -> Result<Vec<Event>, DomainError> {
     if state.lifecycle != ThreadLifecycle::New || state.id.is_some() {
@@ -157,6 +159,18 @@ fn create_thread(
         return Err(DomainError::InvalidConfig(
             "modelVariant must not be empty".to_owned(),
         ));
+    }
+    if config
+        .agent_id
+        .as_deref()
+        .is_some_and(|agent_id| agent_id.trim().is_empty())
+    {
+        return Err(DomainError::InvalidConfig(
+            "agentId must not be empty".to_owned(),
+        ));
+    }
+    if let Some(agent_id) = config.agent_id.as_deref() {
+        config.agent_id = Some(agent_id.trim().to_owned());
     }
     Ok(vec![Event::ThreadCreated {
         thread_id: ctx.thread_id,
@@ -306,6 +320,7 @@ fn update_thread(
     model_id: Option<String>,
     model_variant: Option<Option<String>>,
     runtime_mode: Option<rucher_protocol::RuntimeMode>,
+    agent_id: Option<String>,
     ctx: &CommandContext,
 ) -> Result<Vec<Event>, DomainError> {
     require_active(state)?;
@@ -345,11 +360,21 @@ fn update_thread(
         None => config.model_variant.clone(),
     };
     let runtime_mode = runtime_mode.unwrap_or(config.runtime_mode);
+    let agent_id = match agent_id {
+        Some(agent_id) if agent_id.trim().is_empty() => {
+            return Err(DomainError::InvalidConfig(
+                "agentId must not be empty".to_owned(),
+            ));
+        }
+        Some(agent_id) => Some(agent_id.trim().to_owned()),
+        None => config.agent_id.clone(),
+    };
     if title == config.title
         && provider_id == config.provider_id
         && model_id == config.model_id
         && model_variant == config.model_variant
         && runtime_mode == config.runtime_mode
+        && agent_id == config.agent_id
     {
         return Ok(Vec::new());
     }
@@ -358,6 +383,7 @@ fn update_thread(
         provider_id,
         model_id,
         model_variant,
+        agent_id,
         runtime_mode,
         at: ctx.now,
     }])

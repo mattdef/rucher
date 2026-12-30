@@ -7,14 +7,14 @@ expression: render_snapshot(&mut app)
 │   Actifs · 1               │ │ ● Vous                                                                                │
 │ ▎ ○ Thread de test         │ │ ▎ Ajoute un test                                                                      │
 │                            │ │                                                                                       │
+│                            │ │   ⚙ Sous-agents                                                                       │
+│                            │ │   ✓ explorer  terminé — analyse terminée                                              │
+│                            │ │                                                                                       │
 │                            │ │ ✦ Assistant   120↓ 48↑                                                                │
 │                            │ │   Test ajouté.                                                                        │
 │                            │ │                                                                                       │
 │                            │ │   ╭─ rust ────────────────────────                                                    │
 │                            │ │   │ assert!(true);                                                                    │
-│                            │ │   ╰───────────────────────────────                                                    │
-│                            │ │                                                                                       │
-│                            │ │                                                                                       │
 │                   ╭ Palette de commandes ────────────────────────────────────────────────────────╮                   │
 │                   │  ❯ diff                                                                      │                   │
 │                   │ ──────────────────────────────────────────────────────────────────────       │                   │
@@ -23,7 +23,7 @@ expression: render_snapshot(&mut app)
 │                   │   Diff : dernier tour   commande · diff-turn                                 │                   │
 │                   │   Diff : branche vs base   commande · diff-branch                            │                   │
 │                   │   Diff : commits   commande · diff-commits                                   │                   │
-│                   │   Rechercher dans le projet courant : « diff »   recherche projet            │                   │
+│                   │   Rechercher dans tous les projets : « diff »   recherche globale            │                   │
 │                   ╰ Tab commandes/recherche  ↑↓  Entrée ouvrir  Échap ───────────────────────────╯                   │
 │                            │ │                                                                                       │
 │                            │ │                                                                                       │

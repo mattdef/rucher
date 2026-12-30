@@ -1,7 +1,7 @@
 use super::*;
 
 use super::panels::load_commits_diff;
-use crate::commands::{SlashAction, find_slash_command};
+use crate::commands::{SlashAction, find_provider_command, find_slash_command, find_template};
 
 pub(super) async fn handle_composer_key(app: &mut App, key: KeyEvent, client: &Client) {
     if key.code == KeyCode::Enter
@@ -52,12 +52,26 @@ async fn send_composer(app: &mut App, client: &Client) {
         execute_slash_command(app, content.trim(), client).await;
         return;
     }
+    send_thread_message(app, client, content.clone(), content).await;
+}
+
+/// Envoie `content` comme message normal au thread sélectionné, avec les chips
+/// du composer et les mentions `@` résolues. En l'absence de thread ou en cas
+/// d'échec, `restore_on_error` est replacé dans le composer (ainsi que les
+/// chips éventuellement consommés). Retourne `true` si le message est parti.
+async fn send_thread_message(
+    app: &mut App,
+    client: &Client,
+    content: String,
+    restore_on_error: String,
+) -> bool {
     let Some(thread) = app.selected_thread() else {
-        app.composer.set_text(content);
+        app.composer.set_text(restore_on_error);
         app.error("Aucun thread sélectionné");
-        return;
+        return false;
     };
     let mut attachments = std::mem::take(&mut app.composer.chips);
+    let restore_attachments = attachments.clone();
     resolve_file_mentions(app, client, &content, &mut attachments).await;
     let mode = app
         .settings
@@ -70,7 +84,7 @@ async fn send_composer(app: &mut App, client: &Client) {
         .unwrap_or_default();
     let params = ThreadSendParams {
         thread_id: thread.id,
-        content: content.clone(),
+        content,
         mode,
         attachments,
     };
@@ -86,10 +100,13 @@ async fn send_composer(app: &mut App, client: &Client) {
             } else {
                 "Message envoyé"
             });
+            true
         }
         Err(err) => {
-            app.composer.set_text(content);
+            app.composer.chips = restore_attachments;
+            app.composer.set_text(restore_on_error);
             app.error(format!("Envoi échoué: {err}"));
+            false
         }
     }
 }
@@ -230,34 +247,134 @@ pub(super) fn is_image_path(path: &str) -> bool {
 }
 
 async fn execute_slash_command(app: &mut App, content: &str, client: &Client) {
-    let mut parts = content.split_whitespace();
-    let command = parts.next().unwrap_or("");
-    let argument = parts.collect::<Vec<_>>().join(" ");
+    let trimmed = content.trim();
+    let (command, argument) = match trimmed.find(char::is_whitespace) {
+        Some(index) => (&trimmed[..index], trimmed[index..].trim()),
+        None => (trimmed, ""),
+    };
     let name = command.strip_prefix('/').unwrap_or(command);
-    let Some(entry) = find_slash_command(name) else {
-        app.error(format!("Commande inconnue: {command}"));
+    let original = trimmed.to_owned();
+    // 1. Commande intégrée.
+    if let Some(entry) = find_slash_command(name) {
+        match entry.action {
+            SlashAction::Command(command_id) => execute_command(app, command_id, client).await,
+            SlashAction::Diff => {
+                let command_id = match argument {
+                    "turn" => "diff-turn",
+                    "branch" => "diff-branch",
+                    "commits" => "diff-commits",
+                    _ => "diff-uncommitted",
+                };
+                execute_command(app, command_id, client).await;
+            }
+            SlashAction::Search => {
+                app.overlay = Overlay::Palette;
+                app.palette = crate::state::PaletteState {
+                    mode: PaletteMode::Search,
+                    query: argument.to_owned(),
+                    selected: 0,
+                };
+                app.search_result = None;
+            }
+            SlashAction::Export => {
+                export_current_thread(app, client, parse_export_format(argument)).await;
+            }
+        }
+        return;
+    }
+    // 2. Gabarit local : le texte expansé part comme un message normal.
+    if let Some(template) = find_template(app, name).cloned() {
+        let expanded = crate::templates::expand_template(&template, argument);
+        send_thread_message(app, client, expanded, original).await;
+        return;
+    }
+    // 3. Commande du provider : le texte brut part comme un message normal,
+    //    le provider se charge de l'interpréter.
+    if find_provider_command(app, name).is_some() {
+        send_thread_message(app, client, original.clone(), original).await;
+        return;
+    }
+    app.composer.set_text(original);
+    app.error(format!("Commande inconnue: {command}"));
+}
+
+/// Format d'export déduit de l'argument de la commande (`json` → JSON, sinon Markdown).
+fn parse_export_format(argument: &str) -> ExportFormat {
+    let first = argument.split_whitespace().next().unwrap_or_default();
+    if first.eq_ignore_ascii_case("json") {
+        ExportFormat::Json
+    } else {
+        ExportFormat::Markdown
+    }
+}
+
+/// Répertoire d'export résolu depuis un éventuel `RUCHER_HOME` et le profil utilisateur.
+fn export_dir_from(
+    env_value: Option<std::ffi::OsString>,
+    home: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    if let Some(value) = env_value
+        && !value.is_empty()
+    {
+        return Some(std::path::PathBuf::from(value).join("exports"));
+    }
+    home.map(|home_dir| home_dir.join(".rucher").join("exports"))
+}
+
+/// Répertoire d'export : `$RUCHER_HOME/exports`, sinon `~/.rucher/exports`.
+fn export_dir() -> Option<std::path::PathBuf> {
+    let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    export_dir_from(std::env::var_os("RUCHER_HOME"), home.as_deref())
+}
+
+/// Nom de fichier sûr pour l'export : seul le dernier composant du nom annoncé
+/// par le serveur est conservé, ce qui écarte toute traversée de répertoire.
+fn safe_export_filename(filename: &str) -> Option<std::path::PathBuf> {
+    std::path::Path::new(filename)
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Chemin complet du fichier exporté dans `dir`, ou `None` si le nom est invalide.
+fn export_path(dir: &std::path::Path, filename: &str) -> Option<std::path::PathBuf> {
+    safe_export_filename(filename).map(|name| dir.join(name))
+}
+
+/// Exporte le thread courant (`thread.export`) et écrit le contenu dans
+/// `~/.rucher/exports/<filename>` (`$RUCHER_HOME/exports` si défini).
+async fn export_current_thread(app: &mut App, client: &Client, format: ExportFormat) {
+    let Some(thread) = app.selected_thread() else {
+        app.error("Aucun thread sélectionné");
         return;
     };
-    match entry.action {
-        SlashAction::Command(command_id) => execute_command(app, command_id, client).await,
-        SlashAction::Diff => {
-            let command_id = match argument.as_str() {
-                "turn" => "diff-turn",
-                "branch" => "diff-branch",
-                "commits" => "diff-commits",
-                _ => "diff-uncommitted",
-            };
-            execute_command(app, command_id, client).await;
-        }
-        SlashAction::Search => {
-            app.overlay = Overlay::Palette;
-            app.palette = crate::state::PaletteState {
-                mode: PaletteMode::Search,
-                query: argument,
-                selected: 0,
-            };
-            app.search_result = None;
-        }
+    let params = ThreadExportParams {
+        thread_id: thread.id,
+        format,
+    };
+    let result: ThreadExportResult =
+        match fetch_json(client, Method::ThreadExport, params_value(&params)).await {
+            Ok(result) => result,
+            Err(err) => {
+                app.error(format!("Export échoué: {err}"));
+                return;
+            }
+        };
+    let Some(dir) = export_dir() else {
+        app.error("Répertoire d'export introuvable");
+        return;
+    };
+    let Some(path) = export_path(&dir, &result.filename) else {
+        app.error("Nom de fichier d'export invalide");
+        return;
+    };
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        app.error(format!("Export échoué: {err}"));
+        return;
+    }
+    match std::fs::write(&path, &result.content) {
+        Ok(()) => app.success(format!("Thread exporté : {}", path.display())),
+        Err(err) => app.error(format!("Export échoué: {err}")),
     }
 }
 
@@ -450,6 +567,7 @@ pub(super) async fn execute_command(app: &mut App, command: &str, client: &Clien
                 }
             }
         }
+        "export" => export_current_thread(app, client, ExportFormat::Markdown).await,
         "refresh" => {
             reload(app, client).await;
             app.success("État rechargé");
@@ -688,5 +806,55 @@ where
     }
     if updated > 0 {
         app.success(format!("{updated} thread(s) mis à jour"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn export_format_parsing_defaults_to_markdown() {
+        assert_eq!(parse_export_format("json"), ExportFormat::Json);
+        assert_eq!(parse_export_format(" JSON "), ExportFormat::Json);
+        assert_eq!(parse_export_format("json svp"), ExportFormat::Json);
+        assert_eq!(parse_export_format("md"), ExportFormat::Markdown);
+        assert_eq!(parse_export_format("markdown"), ExportFormat::Markdown);
+        assert_eq!(parse_export_format(""), ExportFormat::Markdown);
+    }
+
+    #[test]
+    fn export_dir_resolution_prefers_rucher_home_then_home_dot_rucher() {
+        let custom = export_dir_from(
+            Some(std::ffi::OsString::from("/custom/rucher")),
+            Some(Path::new("/home/u")),
+        )
+        .unwrap();
+        assert_eq!(custom, Path::new("/custom/rucher").join("exports"));
+
+        let from_home = export_dir_from(None, Some(Path::new("/home/u"))).unwrap();
+        assert_eq!(from_home, Path::new("/home/u/.rucher/exports"));
+
+        let empty_env =
+            export_dir_from(Some(std::ffi::OsString::new()), Some(Path::new("/home/u"))).unwrap();
+        assert_eq!(empty_env, Path::new("/home/u/.rucher/exports"));
+
+        assert_eq!(export_dir_from(None, None), None);
+    }
+
+    #[test]
+    fn export_filename_is_sanitized_against_traversal() {
+        assert_eq!(
+            safe_export_filename("thread.md"),
+            Some(std::path::PathBuf::from("thread.md"))
+        );
+        assert_eq!(
+            export_path(Path::new("/exports"), "../../thread.json"),
+            Some(Path::new("/exports").join("thread.json"))
+        );
+        assert_eq!(safe_export_filename(""), None);
+        assert_eq!(safe_export_filename(".."), None);
+        assert_eq!(export_path(Path::new("/exports"), "/"), None);
     }
 }

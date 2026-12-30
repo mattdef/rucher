@@ -1,7 +1,40 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-30 — Agents spécialisés, orchestration et TUI enrichie
 
+- Agents spécialisés natifs : catalogue intégré de 10 agents (dont `orchestrator`
+  délégant ; sélection `Ctrl+N`/`Ctrl+M`, affichés dans l'en-tête), configuration
+  `[agents.<id>]` de `config.toml` relue au démarrage du serveur (surcharges
+  provider/modèle/mode, instructions ajoutées aux instructions intégrées, agents
+  personnalisés), orchestration multi-tours par blocs `<rucher-delegation>` du
+  superviseur (sous-agents séquentiels, 4 tours/run au plus, 12 au total,
+  profondeur 1), permissions des sous-agents routées vers le run parent, et
+  validation par `doctor`/`setup` (`[agents.*]`, warnings par agent sur
+  provider/mode). Limite : rollback conversationnel natif désactivé pour les
+  threads pilotés par un agent délégant (rewind/handoff disponible).
+- TUI : sous-agents affichés dans le transcript du run parent (nom, statut en
+  direct, tâche en cours ou résumé résultant ; au-delà de 30 sous-agents, les
+  plus anciens sont indiqués avec renvoi au panneau Sous-agents), visibles par
+  défaut hors mode Zen.
+- Titres automatiques : un thread créé sans titre s'appelle « Nouveau thread » et
+  reçoit au premier message utilisateur un titre dérivé du contenu (60 caractères
+  maximum), jamais écrasé s'il a été renommé entre-temps.
+- Notifications : bureau natives côté TUI (runs longs ≥ `long_run_seconds`,
+  permissions d'un autre thread) et webhooks serveur Slack/Discord/Telegram/ntfy
+  configurables (`[notifications]`), en plus du bip `RUCHER_TUI_BELL=1`.
+- Templates et commandes slash : fichiers Markdown chargés depuis
+  `~/.config/rucher/commands/` (`$ARGUMENTS`, `$1..$9`), fusionnés dans le menu
+  slash du composer ; commandes provider ACP (`available_commands_update`) dans
+  ce même menu et checklist du plan ACP (`plan.updated`, persistée par thread)
+  affichée au-dessus du composer.
+- Recherche : palette globale sur tous les projets (`thread.search` sans
+  `projectId`, bascule de projet à l'ouverture du résultat) et recherche code
+  type ripgrep dans le panneau Fichiers (`fs.search` : regex ou littéral,
+  smart-case, dossiers ignorés, binaires exclus).
+- Fichiers et export : opérations `fs.mkdir`, `fs.rename`, `fs.move`,
+  `fs.delete` (scope `operate`, validation workspace/liens/racine) et actions
+  `n`/`R`/`m`/`d` dans le panneau Fichiers ; export de thread Markdown/JSON
+  (`thread.export`, `/export [md|json]` vers `~/.rucher/exports/`).
 - TUI : actions à la souris dans les panneaux Diff, Fichiers et Activité (clic sur un
   fichier, le périmètre de diff, une entrée de fichier ou d'activité, les onglets de
   filtre ; molette pour défiler le diff / le fichier ouvert ou déplacer la sélection).

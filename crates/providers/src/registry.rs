@@ -6,6 +6,7 @@ use rucher_protocol::ProviderInfo;
 use serde::{Deserialize, Serialize};
 
 use crate::acp::AcpProvider;
+use crate::agents::AgentCatalog;
 use crate::codex::CodexProvider;
 use crate::error::ProviderError;
 use crate::fake::{FakeProvider, FakeScenario};
@@ -53,11 +54,31 @@ impl ProvidersConfig {
 #[derive(Default, Clone)]
 pub struct ProviderRegistry {
     providers: BTreeMap<String, Arc<dyn Provider>>,
+    agents: AgentCatalog,
 }
 
 impl ProviderRegistry {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            providers: BTreeMap::new(),
+            agents: AgentCatalog::builtin(),
+        }
+    }
+
+    /// Catalogue d'agents spécialisés associé au registre.
+    pub fn agents(&self) -> &AgentCatalog {
+        &self.agents
+    }
+
+    /// Remplace le catalogue d'agents spécialisés.
+    pub fn set_agents(&mut self, catalog: AgentCatalog) {
+        self.agents = catalog;
+    }
+
+    /// Registre avec le catalogue d'agents spécialisés fourni.
+    pub fn with_agents(mut self, catalog: AgentCatalog) -> Self {
+        self.agents = catalog;
+        self
     }
 
     /// Enregistre un provider sous son identifiant (`info().id`).

@@ -350,9 +350,23 @@ async fn acp_event_loop(
                 if method != wire::SESSION_UPDATE {
                     continue;
                 }
+                // `plan` et `available_commands_update` sont acceptées même hors
+                // tour (`accept_updates == false`, ex. juste après `session/new`)
+                // pour que les commandes annoncées remontent ; les chunks de
+                // replay restent ignorés hors tour.
+                let update_kind = params
+                    .get("update")
+                    .and_then(|update| update.get("sessionUpdate"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let always_accepted = matches!(
+                    update_kind.as_str(),
+                    "plan" | "available_commands_update" | "availableCommandsUpdate"
+                );
                 let accepted = {
                     let guard = crate::lock_mutex(&state);
-                    guard.accept_updates
+                    (guard.accept_updates || always_accepted)
                         && !guard.cancelled
                         && params
                             .get("sessionId")

@@ -152,14 +152,15 @@ fn cmd_completions(shell: clap_complete::Shell) -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::auth_probe::{classify_antigravity_auth, dotenv_has_non_empty_key};
     use super::doctor::{
-        AuthReport, ConfigReport, DataDirReport, DetectedProviderReport, DoctorReport,
-        ProviderReport, SandboxReport, ToolReport,
+        AgentReport, AuthReport, ConfigReport, DataDirReport, DetectedProviderReport, DoctorReport,
+        ProviderReport, SandboxReport, ToolReport, validate_agents_config,
     };
     use super::http_client::parse_http_response;
     use super::local::probe_existing_server;
     use super::setup::{SetupOutcome, apply_setup, setup_config_toml};
     use super::*;
-    use rucher_providers::ProvidersConfig;
+    use rucher_protocol::RuntimeMode;
+    use rucher_providers::{ProviderRegistry, ProvidersConfig};
     use rucher_server::{ServerInfo, write_server_info};
     use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -420,6 +421,7 @@ mod tests {
                 read_error: None,
                 parse_error: None,
                 providers_error: None,
+                agents_error: None,
                 registry_loaded: false,
             },
             providers: vec![ProviderReport {
@@ -437,6 +439,16 @@ mod tests {
                     error: None,
                 }),
             }],
+            agents: vec![AgentReport {
+                id: "orchestrator".to_owned(),
+                name: "Orchestrator".to_owned(),
+                delegates: true,
+                provider_id: None,
+                model_id: None,
+                model_variant: None,
+                runtime_mode: Some(RuntimeMode::ReadOnly),
+                warnings: Vec::new(),
+            }],
             detected_unconfigured: vec![DetectedProviderReport {
                 id: "vibe".to_owned(),
                 program: "vibe-acp".to_owned(),
@@ -453,10 +465,117 @@ mod tests {
         assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
         assert!(value["tools"].is_array());
         assert_eq!(value["config"]["exists"], false);
+        assert!(value["config"]["agentsError"].is_null());
+        assert_eq!(value["agents"][0]["id"], "orchestrator");
+        assert_eq!(value["agents"][0]["delegates"], true);
+        assert_eq!(value["agents"][0]["runtimeMode"], "readOnly");
         assert_eq!(value["providers"][0]["windowsSandbox"]["ready"], true);
         assert_eq!(value["detectedUnconfigured"][0]["id"], "vibe");
         assert_eq!(value["dataDir"]["exists"], true);
         assert_eq!(value["suggestions"][0], "suggestion");
+    }
+
+    fn fake_registry() -> ProviderRegistry {
+        let config = ProvidersConfig::from_toml_str("[providers.fake]\nenabled = true\n").unwrap();
+        ProviderRegistry::from_config(&config).unwrap()
+    }
+
+    fn agent_report<'a>(agents: &'a [AgentReport], id: &str) -> &'a AgentReport {
+        agents
+            .iter()
+            .find(|agent| agent.id == id)
+            .unwrap_or_else(|| panic!("agent {id} absent du rapport"))
+    }
+
+    #[test]
+    fn validate_agents_accepts_valid_config_without_warnings() {
+        let registry = fake_registry();
+        let text = "[agents.explorer]\nprovider = \"fake\"\nmodel = \"fake-fast\"\nvariant = \"x\"\nruntime_mode = \"readOnly\"\ninstructions = \"Consigne de test.\"\n";
+        let (error, agents, suggestions) = validate_agents_config(text, Some(&registry));
+        assert_eq!(error, None);
+        assert_eq!(agents.len(), 10);
+        assert!(suggestions.is_empty(), "{suggestions:?}");
+        let explorer = agent_report(&agents, "explorer");
+        assert_eq!(explorer.provider_id.as_deref(), Some("fake"));
+        assert_eq!(explorer.model_id.as_deref(), Some("fake-fast"));
+        assert_eq!(explorer.model_variant.as_deref(), Some("x"));
+        assert_eq!(explorer.runtime_mode, Some(RuntimeMode::ReadOnly));
+        assert!(explorer.warnings.is_empty(), "{:?}", explorer.warnings);
+    }
+
+    #[test]
+    fn validate_agents_warns_on_unknown_provider() {
+        let registry = fake_registry();
+        let (error, agents, suggestions) =
+            validate_agents_config("[agents.coder]\nprovider = \"nope\"\n", Some(&registry));
+        assert_eq!(error, None);
+        let coder = agent_report(&agents, "coder");
+        assert_eq!(coder.warnings, vec!["provider inconnu: nope"]);
+        assert!(
+            suggestions
+                .iter()
+                .any(|s| s.contains("provider inconnu `nope`")),
+            "{suggestions:?}"
+        );
+    }
+
+    #[test]
+    fn validate_agents_warns_on_unsupported_mode() {
+        // Le provider fake déclare ReadOnly/Auto/FullAccess, pas AutoAcceptEdits.
+        let registry = fake_registry();
+        let text = "[agents.coder]\nprovider = \"fake\"\nruntime_mode = \"autoAcceptEdits\"\n";
+        let (error, agents, suggestions) = validate_agents_config(text, Some(&registry));
+        assert_eq!(error, None);
+        let coder = agent_report(&agents, "coder");
+        assert_eq!(
+            coder.warnings,
+            vec!["mode AutoAcceptEdits non supporté par le provider fake"]
+        );
+        assert!(
+            suggestions
+                .iter()
+                .any(|s| s.contains("mode AutoAcceptEdits non supporté par le provider `fake`")),
+            "{suggestions:?}"
+        );
+    }
+
+    #[test]
+    fn validate_agents_rejects_custom_agent_without_instructions() {
+        let registry = fake_registry();
+        let (error, agents, suggestions) = validate_agents_config(
+            "[agents.rust-expert]\nprovider = \"fake\"\n",
+            Some(&registry),
+        );
+        assert!(error.is_some(), "{error:?}");
+        assert!(agents.is_empty());
+        assert!(
+            suggestions
+                .iter()
+                .any(|s| s.contains("instructions obligatoires")),
+            "{suggestions:?}"
+        );
+    }
+
+    #[test]
+    fn validate_agents_rejects_invalid_runtime_mode_value() {
+        let (error, agents, suggestions) =
+            validate_agents_config("[agents.explorer]\nruntime_mode = \"bogus\"\n", None);
+        assert!(error.is_some(), "{error:?}");
+        assert!(agents.is_empty());
+        assert_eq!(
+            suggestions,
+            vec!["Corriger la section [agents] de config.toml.".to_owned()]
+        );
+    }
+
+    #[test]
+    fn validate_agents_without_registry_skips_provider_checks() {
+        let (error, agents, suggestions) =
+            validate_agents_config("[agents.coder]\nprovider = \"fake\"\n", None);
+        assert_eq!(error, None);
+        assert_eq!(agents.len(), 10);
+        assert!(suggestions.is_empty(), "{suggestions:?}");
+        assert!(agent_report(&agents, "coder").warnings.is_empty());
     }
 
     #[test]

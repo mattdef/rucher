@@ -6,7 +6,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rucher_protocol::{MessageAttachment, Notification};
 
-use crate::commands::{SlashCommand, palette_items, slash_menu_query, slash_suggestions};
+use crate::commands::{SlashSuggestion, palette_items, slash_menu_query, slash_suggestions};
 use crate::keymap::{Action as KeyAction, Keymap, is_text_input};
 use crate::state::{App, CatalogFetch, Focus, Overlay, PaletteMode};
 
@@ -97,7 +97,7 @@ fn reduce_composer_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
 /// `None` pour laisser le comportement normal du composer s'appliquer.
 fn handle_slash_menu_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
     let query = slash_menu_query(app)?.to_owned();
-    let suggestions = slash_suggestions(&query);
+    let suggestions = slash_suggestions(app, &query);
     if suggestions.is_empty() {
         return None;
     }
@@ -115,7 +115,7 @@ fn handle_slash_menu_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
             Some(Vec::new())
         }
         KeyCode::Tab if !ctrl && !alt => {
-            accept_slash_suggestion(app, suggestions[selected]);
+            accept_slash_suggestion(app, &suggestions[selected]);
             Some(Vec::new())
         }
         KeyCode::Enter
@@ -123,7 +123,7 @@ fn handle_slash_menu_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
                 .modifiers
                 .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT) =>
         {
-            let command = suggestions[selected];
+            let command = &suggestions[selected];
             if slash_typed_matches(&query, command) {
                 // Commande complète : laisser Entrée l'envoyer/exécuter.
                 None
@@ -138,16 +138,16 @@ fn handle_slash_menu_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
     }
 }
 
-fn slash_typed_matches(query: &str, command: &SlashCommand) -> bool {
+fn slash_typed_matches(query: &str, command: &SlashSuggestion) -> bool {
     let typed = query.trim().to_lowercase();
-    command.name == typed.as_str()
+    command.name.to_lowercase() == typed
         || command
             .aliases
             .iter()
             .any(|alias| alias.eq_ignore_ascii_case(&typed))
 }
 
-fn accept_slash_suggestion(app: &mut App, command: &SlashCommand) {
+fn accept_slash_suggestion(app: &mut App, command: &SlashSuggestion) {
     app.composer.set_text(format!("/{}", command.name));
     app.composer.slash_selected = 0;
 }
@@ -349,10 +349,10 @@ fn reduce_overlay_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         Overlay::ThreadSettings => match key.code {
             KeyCode::Esc => app.overlay = Overlay::None,
             KeyCode::Tab | KeyCode::Down => {
-                app.thread_settings.field = (app.thread_settings.field + 1) % 4;
+                app.thread_settings.field = (app.thread_settings.field + 1) % 5;
             }
             KeyCode::BackTab | KeyCode::Up => {
-                app.thread_settings.field = (app.thread_settings.field + 3) % 4;
+                app.thread_settings.field = (app.thread_settings.field + 4) % 5;
             }
             _ => return vec![Effect::DelegateKey(key)],
         },
@@ -382,6 +382,28 @@ fn reduce_overlay_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
             }
             KeyCode::Char('u') if ctrl => app.rename.input.clear(),
             KeyCode::Char(ch) if is_text_input(key.modifiers) => app.rename.input.push(ch),
+            _ => return vec![Effect::DelegateKey(key)],
+        },
+        Overlay::FilePrompt => match key.code {
+            KeyCode::Esc => {
+                app.overlay = Overlay::None;
+                app.file_prompt = None;
+            }
+            KeyCode::Backspace => {
+                if let Some(prompt) = app.file_prompt.as_mut() {
+                    prompt.input.pop();
+                }
+            }
+            KeyCode::Char('u') if ctrl => {
+                if let Some(prompt) = app.file_prompt.as_mut() {
+                    prompt.input.clear();
+                }
+            }
+            KeyCode::Char(ch) if is_text_input(key.modifiers) => {
+                if let Some(prompt) = app.file_prompt.as_mut() {
+                    prompt.input.push(ch);
+                }
+            }
             _ => return vec![Effect::DelegateKey(key)],
         },
         Overlay::Confirm => match key.code {
@@ -697,6 +719,31 @@ mod tests {
     }
 
     #[test]
+    fn reduce_file_prompt_edits_and_escape_clears_state() {
+        let mut app = sample_app();
+        app.overlay = Overlay::FilePrompt;
+        app.file_prompt = Some(crate::state::FilePromptState {
+            action: crate::state::FilePromptAction::NewFolder,
+            input: "src/".to_owned(),
+        });
+        for ch in "abc".chars() {
+            assert!(reduce(&mut app, Action::Key(key(KeyCode::Char(ch)))).is_empty());
+        }
+        assert_eq!(app.file_prompt.as_ref().unwrap().input, "src/abc");
+        reduce(&mut app, Action::Key(key(KeyCode::Backspace)));
+        assert_eq!(app.file_prompt.as_ref().unwrap().input, "src/ab");
+        let effects = reduce(
+            &mut app,
+            Action::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+        );
+        assert!(effects.is_empty());
+        assert_eq!(app.file_prompt.as_ref().unwrap().input, "");
+        reduce(&mut app, Action::Key(key(KeyCode::Esc)));
+        assert_eq!(app.overlay, Overlay::None);
+        assert!(app.file_prompt.is_none());
+    }
+
+    #[test]
     fn reduce_tick_expires_toasts() {
         let mut app = sample_app();
         app.info("hello");
@@ -715,9 +762,9 @@ mod tests {
         }
         assert_eq!(app.composer.text, "/di");
         assert_eq!(
-            crate::commands::slash_suggestions("di")
+            crate::commands::slash_suggestions(&app, "di")
                 .first()
-                .map(|command| command.name),
+                .map(|command| command.name.as_str()),
             Some("diff")
         );
 
@@ -735,7 +782,7 @@ mod tests {
         let mut app = sample_app();
         app.focus = Focus::Composer;
         app.composer.set_text("/");
-        let total = crate::commands::slash_suggestions("").len();
+        let total = crate::commands::slash_suggestions(&app, "").len();
         assert!(total > 2);
 
         let effects = reduce(&mut app, Action::Key(key(KeyCode::Down)));
@@ -745,7 +792,7 @@ mod tests {
         assert!(effects.is_empty());
         assert_eq!(app.composer.slash_selected, 0);
 
-        let first = crate::commands::slash_suggestions("")[0].name;
+        let first = crate::commands::slash_suggestions(&app, "")[0].name.clone();
         let effects = reduce(&mut app, Action::Key(key(KeyCode::Enter)));
         assert!(effects.is_empty());
         assert_eq!(app.composer.text, format!("/{first}"));

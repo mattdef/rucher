@@ -597,6 +597,7 @@ async fn pairing_flow_ws_auth_and_fake_run_over_rpc() {
 #[tokio::test]
 async fn rpc_scopes_are_enforced_for_every_known_method() {
     const READ_METHODS: &[&str] = &[
+        "agent.list",
         "provider.list",
         "provider.models",
         "project.list",
@@ -607,8 +608,10 @@ async fn rpc_scopes_are_enforced_for_every_known_method() {
         "thread.checkpointDiff",
         "thread.diff",
         "thread.queue.list",
+        "thread.export",
         "fs.list",
         "fs.read",
+        "fs.search",
         "terminal.list",
         "settings.get",
         "activity.list",
@@ -633,6 +636,10 @@ async fn rpc_scopes_are_enforced_for_every_known_method() {
         "thread.push",
         "thread.pr",
         "fs.write",
+        "fs.mkdir",
+        "fs.rename",
+        "fs.move",
+        "fs.delete",
         "terminal.create",
         "terminal.input",
         "terminal.resize",
@@ -713,6 +720,129 @@ async fn rpc_scopes_are_enforced_for_every_known_method() {
     )
     .await;
     assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn agent_list_returns_builtin_catalog() {
+    let server = start_server().await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": 2}))
+        .await
+        .unwrap();
+
+    let result = ws.call("agent.list", json!({})).await.unwrap();
+    let agents = result["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 10);
+    let ids: Vec<&str> = agents
+        .iter()
+        .map(|agent| agent["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "orchestrator",
+            "explorer",
+            "designer",
+            "coder",
+            "reviewer",
+            "search",
+            "architect",
+            "tester",
+            "docs",
+            "security",
+        ]
+    );
+    assert_eq!(agents[0]["delegates"], true);
+    assert!(agents[0].get("runtimeMode").is_none());
+    assert_eq!(agents[1]["runtimeMode"], "readOnly");
+    assert_eq!(agents[3]["runtimeMode"], "auto");
+    assert!(agents[1..].iter().all(|agent| agent["delegates"] == false));
+}
+
+#[tokio::test]
+async fn thread_create_and_update_carry_agent_id() {
+    let server = start_server().await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": 2}))
+        .await
+        .unwrap();
+    let project = ws
+        .call(
+            "project.add",
+            json!({"path": server.repo.path().to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+    let project_id = project["id"].as_str().unwrap().to_owned();
+
+    // Agent inconnu : refusé, et aucun thread n'est créé.
+    let unknown = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project_id,
+                "title": "Agent inconnu",
+                "providerId": "fake",
+                "modelId": "fake-fast",
+                "agentId": "inconnu",
+                "runtimeMode": "auto",
+                "useWorktree": false
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(unknown["code"], -32602, "{unknown}");
+    let blank = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project_id,
+                "title": "Agent vide",
+                "providerId": "fake",
+                "modelId": "fake-fast",
+                "agentId": "   ",
+                "runtimeMode": "auto",
+                "useWorktree": false
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(blank["code"], -32602, "{blank}");
+    let list = ws.call("thread.list", json!({})).await.unwrap();
+    assert!(list["threads"].as_array().unwrap().is_empty());
+
+    let detail = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project_id,
+                "title": "Avec orchestrateur",
+                "providerId": "fake",
+                "modelId": "fake-fast",
+                "agentId": "orchestrator",
+                "runtimeMode": "auto",
+                "useWorktree": false
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail["agentId"], "orchestrator");
+    let thread_id = detail["id"].as_str().unwrap().to_owned();
+
+    let updated = ws
+        .call(
+            "thread.update",
+            json!({"threadId": thread_id, "agentId": "coder"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["agentId"], "coder");
+
+    let got = ws
+        .call("thread.get", json!({"threadId": thread_id}))
+        .await
+        .unwrap();
+    assert_eq!(got["agentId"], "coder");
 }
 
 #[tokio::test]
@@ -2313,4 +2443,362 @@ async fn terminal_exited_reports_real_exit_code() {
         exited["params"]["code"], 7,
         "code de sortie r\u{e9}el attendu: {exited}"
     );
+}
+
+#[tokio::test]
+async fn first_message_derives_default_thread_title() {
+    let server = start_server().await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": 2}))
+        .await
+        .unwrap();
+    let project = ws
+        .call(
+            "project.add",
+            json!({"path": server.repo.path().to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+    let project_id = project["id"].as_str().unwrap().to_owned();
+
+    // Thread créé sans titre → titre par défaut.
+    let detail = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project_id,
+                "providerId": "fake",
+                "modelId": "fake-fast",
+                "runtimeMode": "auto",
+                "useWorktree": false
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail["title"], "Nouveau thread");
+    let thread_id = detail["id"].as_str().unwrap().to_owned();
+
+    // Premier message → titre dérivé du contenu.
+    ws.call(
+        "thread.send",
+        json!({"threadId": thread_id, "content": "# Corriger le\n  parseur   JSON"}),
+    )
+    .await
+    .unwrap();
+    ws.notification("run.completed", |params| {
+        params["thread"]["id"] == thread_id
+    })
+    .await;
+    let detail = ws
+        .call("thread.get", json!({"threadId": thread_id}))
+        .await
+        .unwrap();
+    assert_eq!(detail["title"], "Corriger le parseur JSON");
+
+    // Deuxième message → le titre ne change plus.
+    ws.call(
+        "thread.send",
+        json!({"threadId": thread_id, "content": "Autre sujet complètement différent"}),
+    )
+    .await
+    .unwrap();
+    ws.notification("run.completed", |params| {
+        params["thread"]["id"] == thread_id
+    })
+    .await;
+    let detail = ws
+        .call("thread.get", json!({"threadId": thread_id}))
+        .await
+        .unwrap();
+    assert_eq!(detail["title"], "Corriger le parseur JSON");
+
+    // Un titre explicite n'est jamais écrasé par le premier message.
+    let titled = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project_id,
+                "title": "Titre explicite",
+                "providerId": "fake",
+                "modelId": "fake-fast",
+                "runtimeMode": "auto",
+                "useWorktree": false
+            }),
+        )
+        .await
+        .unwrap();
+    let titled_id = titled["id"].as_str().unwrap().to_owned();
+    ws.call(
+        "thread.send",
+        json!({"threadId": titled_id, "content": "Premier message quelconque"}),
+    )
+    .await
+    .unwrap();
+    ws.notification("run.completed", |params| {
+        params["thread"]["id"] == titled_id
+    })
+    .await;
+    let detail = ws
+        .call("thread.get", json!({"threadId": titled_id}))
+        .await
+        .unwrap();
+    assert_eq!(detail["title"], "Titre explicite");
+}
+
+#[tokio::test]
+async fn fs_mkdir_rename_move_delete_search_over_rpc() {
+    let server = start_server().await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": 2}))
+        .await
+        .unwrap();
+    let project = ws
+        .call(
+            "project.add",
+            json!({"path": server.repo.path().to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+    // Thread local (sans worktree) : workspace = racine du projet.
+    let detail = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project["id"],
+                "title": "FS",
+                "providerId": "fake",
+                "modelId": "fake-fast",
+                "runtimeMode": "auto",
+                "useWorktree": false
+            }),
+        )
+        .await
+        .unwrap();
+    let thread_id = detail["id"].as_str().unwrap().to_owned();
+    let root = server.repo.path();
+
+    let mkdir = ws
+        .call(
+            "fs.mkdir",
+            json!({"threadId": thread_id, "path": "dossier-test/sous"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mkdir["path"], "dossier-test/sous");
+    assert!(root.join("dossier-test/sous").is_dir());
+    // Re-création d'un dossier existant → refus (InvalidParams).
+    let exists = ws
+        .call(
+            "fs.mkdir",
+            json!({"threadId": thread_id, "path": "dossier-test/sous"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(exists["code"], -32602, "{exists}");
+
+    ws.call(
+        "fs.write",
+        json!({"threadId": thread_id, "path": "dossier-test/article.txt", "content": "Bonjour monde\ndeuxième ligne bonjour\n"}),
+    )
+    .await
+    .unwrap();
+
+    let renamed = ws
+        .call(
+            "fs.rename",
+            json!({"threadId": thread_id, "path": "dossier-test/article.txt", "newPath": "dossier-test/renomme.txt"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed["from"], "dossier-test/article.txt");
+    assert_eq!(renamed["to"], "dossier-test/renomme.txt");
+    assert!(root.join("dossier-test/renomme.txt").exists());
+
+    let moved = ws
+        .call(
+            "fs.move",
+            json!({"threadId": thread_id, "from": "dossier-test/renomme.txt", "to": "dossier-test/sous/deplace.txt"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved["to"], "dossier-test/sous/deplace.txt");
+    assert!(root.join("dossier-test/sous/deplace.txt").exists());
+
+    // Recherche littérale insensible (smart-case, minuscule).
+    let search = ws
+        .call(
+            "fs.search",
+            json!({"threadId": thread_id, "query": "bonjour", "path": "dossier-test"}),
+        )
+        .await
+        .unwrap();
+    let matches = search["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 2, "{search}");
+    assert_eq!(matches[0]["path"], "dossier-test/sous/deplace.txt");
+    assert_eq!(matches[0]["lineNumber"], 1);
+    assert_eq!(matches[0]["column"], 1);
+    assert_eq!(matches[1]["lineNumber"], 2);
+    assert_eq!(search["filesScanned"], 1);
+
+    // Dossier non vide sans recursive → refus ; avec recursive → supprimé.
+    let refused = ws
+        .call(
+            "fs.delete",
+            json!({"threadId": thread_id, "path": "dossier-test"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused["code"], -32602, "{refused}");
+    let deleted = ws
+        .call(
+            "fs.delete",
+            json!({"threadId": thread_id, "path": "dossier-test", "recursive": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted["path"], "dossier-test");
+    assert!(!root.join("dossier-test").exists());
+}
+
+#[tokio::test]
+async fn thread_export_markdown_and_json_over_rpc() {
+    let server = start_server().await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": 2}))
+        .await
+        .unwrap();
+    let project = ws
+        .call(
+            "project.add",
+            json!({"path": server.repo.path().to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+    let detail = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project["id"],
+                "title": "Exporter ce thread",
+                "providerId": "fake",
+                "modelId": "fake-fast",
+                "runtimeMode": "auto",
+                "useWorktree": false
+            }),
+        )
+        .await
+        .unwrap();
+    let thread_id = detail["id"].as_str().unwrap().to_owned();
+    ws.call(
+        "thread.send",
+        json!({"threadId": thread_id, "content": "Salut export"}),
+    )
+    .await
+    .unwrap();
+    ws.notification("run.completed", |params| {
+        params["thread"]["id"] == thread_id
+    })
+    .await;
+
+    let md = ws
+        .call(
+            "thread.export",
+            json!({"threadId": thread_id, "format": "markdown"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(md["format"], "markdown");
+    assert_eq!(md["filename"], "exporter-ce-thread.md");
+    let content = md["content"].as_str().unwrap();
+    assert!(content.starts_with("# Exporter ce thread"));
+    assert!(content.contains("Salut export"));
+    assert!(content.contains("Bonjour"), "{content}");
+
+    // Format par défaut = markdown ; JSON explicite parsable.
+    let default_format = ws
+        .call("thread.export", json!({"threadId": thread_id}))
+        .await
+        .unwrap();
+    assert_eq!(default_format["format"], "markdown");
+    let exported_json = ws
+        .call(
+            "thread.export",
+            json!({"threadId": thread_id, "format": "json"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exported_json["filename"], "exporter-ce-thread.json");
+    let parsed: Value = serde_json::from_str(exported_json["content"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed["thread"]["title"], "Exporter ce thread");
+    assert!(parsed["exportedAt"].as_i64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn thread_search_without_project_returns_results_from_two_projects() {
+    let server = start_server().await;
+    let second_repo = TempDir::new().unwrap();
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": 2}))
+        .await
+        .unwrap();
+
+    let mut thread_ids = Vec::new();
+    for repo_path in [server.repo.path(), second_repo.path()] {
+        let project = ws
+            .call("project.add", json!({"path": repo_path.to_string_lossy()}))
+            .await
+            .unwrap();
+        let detail = ws
+            .call(
+                "thread.create",
+                json!({
+                    "projectId": project["id"],
+                    "title": "Recherche globale",
+                    "providerId": "fake",
+                    "modelId": "fake-fast",
+                    "runtimeMode": "auto",
+                    "useWorktree": false
+                }),
+            )
+            .await
+            .unwrap();
+        let thread_id = detail["id"].as_str().unwrap().to_owned();
+        ws.call(
+            "thread.send",
+            json!({"threadId": thread_id, "content": "motcleunique partout"}),
+        )
+        .await
+        .unwrap();
+        ws.notification("run.completed", |params| {
+            params["thread"]["id"] == thread_id
+        })
+        .await;
+        thread_ids.push(thread_id);
+    }
+
+    // Sans projectId : les deux threads (deux projets) sont retrouvés.
+    let search = ws
+        .call("thread.search", json!({"query": "motcleunique"}))
+        .await
+        .unwrap();
+    let found: Vec<&str> = search["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|thread| thread["id"].as_str().unwrap())
+        .collect();
+    for thread_id in &thread_ids {
+        assert!(
+            found.contains(&thread_id.as_str()),
+            "thread {thread_id} absent des résultats globaux: {search}"
+        );
+    }
+    let project_ids: std::collections::HashSet<&str> = search["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|thread| thread["projectId"].as_str().unwrap())
+        .collect();
+    assert_eq!(project_ids.len(), 2, "deux projets attendus: {search}");
+    let _ = &second_repo;
 }

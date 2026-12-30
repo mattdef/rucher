@@ -235,6 +235,56 @@ pub(super) fn transcript_search_view(app: &mut App) -> OverlayView {
     }
 }
 
+pub(super) fn file_prompt_view(app: &mut App) -> OverlayView {
+    let accent = app.theme.accent;
+    let bottom = |hints: &[(&str, &str)]| key_hints_spans(app, hints);
+    match &app.file_prompt {
+        Some(state) => {
+            let (title, description) = match &state.action {
+                FilePromptAction::NewFolder => (
+                    "Nouveau dossier".to_owned(),
+                    "Chemin du nouveau dossier :".to_owned(),
+                ),
+                FilePromptAction::Rename { from } => {
+                    ("Renommer".to_owned(), format!("Renommer « {from} » en :"))
+                }
+                FilePromptAction::Move { from } => {
+                    ("Déplacer".to_owned(), format!("Déplacer « {from} » vers :"))
+                }
+            };
+            let input = state.input.clone();
+            let cursor_col = UnicodeWidthStr::width(input.as_str()) as u16;
+            OverlayView {
+                title,
+                border: accent,
+                lines: vec![
+                    Line::from(Span::styled(description, app.theme.muted_style())),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        input,
+                        Style::default()
+                            .fg(app.theme.text)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                ],
+                bottom_hints: bottom(&[("Entrée", "valider"), ("Échap", "annuler")]),
+                fixed_width: Some(72),
+                fixed_height: Some(5),
+                cursor: Some((cursor_col, 2)),
+            }
+        }
+        None => OverlayView {
+            title: "Nouveau dossier".to_owned(),
+            border: accent,
+            lines: vec![Line::from(""), Line::from(""), Line::from("")],
+            bottom_hints: bottom(&[("Entrée", "valider"), ("Échap", "annuler")]),
+            fixed_width: Some(72),
+            fixed_height: Some(5),
+            cursor: Some((0, 2)),
+        },
+    }
+}
+
 pub(super) fn none_view(app: &mut App) -> OverlayView {
     let accent = app.theme.accent;
     OverlayView {

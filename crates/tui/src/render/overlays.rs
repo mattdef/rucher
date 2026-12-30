@@ -254,6 +254,7 @@ fn build_overlay_view(app: &mut App) -> OverlayView {
         Overlay::ReviewComment => forms::review_comment_view(app),
         Overlay::DiffFind => dialogs::diff_find_view(app),
         Overlay::TranscriptSearch => dialogs::transcript_search_view(app),
+        Overlay::FilePrompt => dialogs::file_prompt_view(app),
         Overlay::None => dialogs::none_view(app),
     }
 }

@@ -4,7 +4,10 @@ use std::error::Error;
 use std::path::Path;
 use std::process::Command;
 
-use rucher_providers::{CodexProvider, ProviderRegistry, ProvidersConfig};
+use rucher_protocol::RuntimeMode;
+use rucher_providers::{
+    AgentCatalog, AgentsConfig, CodexProvider, ProviderRegistry, ProvidersConfig,
+};
 use rucher_store::{resolve_config_path, resolve_data_dir};
 
 use super::DoctorArgs;
@@ -17,6 +20,7 @@ pub(super) struct DoctorReport {
     pub(super) tools: Vec<ToolReport>,
     pub(super) config: ConfigReport,
     pub(super) providers: Vec<ProviderReport>,
+    pub(super) agents: Vec<AgentReport>,
     pub(super) detected_unconfigured: Vec<DetectedProviderReport>,
     pub(super) data_dir: DataDirReport,
     pub(super) suggestions: Vec<String>,
@@ -37,7 +41,21 @@ pub(super) struct ConfigReport {
     pub(super) read_error: Option<String>,
     pub(super) parse_error: Option<String>,
     pub(super) providers_error: Option<String>,
+    pub(super) agents_error: Option<String>,
     pub(super) registry_loaded: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AgentReport {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) delegates: bool,
+    pub(super) provider_id: Option<String>,
+    pub(super) model_id: Option<String>,
+    pub(super) model_variant: Option<String>,
+    pub(super) runtime_mode: Option<RuntimeMode>,
+    pub(super) warnings: Vec<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -90,6 +108,88 @@ pub(super) async fn cmd_doctor(args: DoctorArgs) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Valide la section `[agents.*]` du texte de configuration, indépendamment
+/// de `[providers]` : retourne `(agents_error, agents, suggestions)`.
+/// Les contrôles provider/mode ne sont faits que si un registre est fourni
+/// (modèles/variants non validés : catalogues dynamiques non sondés).
+pub(super) fn validate_agents_config(
+    text: &str,
+    registry: Option<&ProviderRegistry>,
+) -> (Option<String>, Vec<AgentReport>, Vec<String>) {
+    let agents_config = match AgentsConfig::from_toml_str(text) {
+        Ok(config) => config,
+        Err(err) => {
+            return (
+                Some(err.to_string()),
+                Vec::new(),
+                vec!["Corriger la section [agents] de config.toml.".to_owned()],
+            );
+        }
+    };
+    let catalog = match AgentCatalog::from_configs(&agents_config.agents) {
+        Ok(catalog) => catalog,
+        Err(err) => {
+            return (
+                Some(err.to_string()),
+                Vec::new(),
+                vec![
+                    "Corriger la section [agents] de config.toml (agents personnalisés : id et instructions obligatoires)."
+                        .to_owned(),
+                ],
+            );
+        }
+    };
+
+    let mut reports = Vec::new();
+    let mut suggestions = Vec::new();
+    for agent in catalog.iter() {
+        let id = agent.id.as_str();
+        let mut warnings = Vec::new();
+        if let Some(registry) = registry
+            && let Some(provider_id) = agent.provider_id.as_deref()
+        {
+            match registry.get(provider_id) {
+                None => {
+                    warnings.push(format!("provider inconnu: {provider_id}"));
+                    suggestions.push(format!(
+                        "Agent `{id}` : provider inconnu `{provider_id}` (corriger [agents.{id}].provider ou [providers.{provider_id}])."
+                    ));
+                }
+                Some(provider) => {
+                    let info = provider.info();
+                    if !info.available {
+                        warnings.push(format!("provider indisponible: {provider_id}"));
+                        suggestions.push(format!(
+                            "Agent `{id}` : provider `{provider_id}` indisponible (vérifier [providers.{provider_id}] / l'installation)."
+                        ));
+                    } else if let Some(mode) = agent.runtime_mode
+                        && !info.capabilities.permission_modes.is_empty()
+                        && !info.capabilities.permission_modes.contains(&mode)
+                    {
+                        warnings.push(format!(
+                            "mode {mode:?} non supporté par le provider {provider_id}"
+                        ));
+                        suggestions.push(format!(
+                            "Agent `{id}` : mode {mode:?} non supporté par le provider `{provider_id}` (modifier [agents.{id}].runtime_mode)."
+                        ));
+                    }
+                }
+            }
+        }
+        reports.push(AgentReport {
+            id: agent.id.clone(),
+            name: agent.name.clone(),
+            delegates: agent.delegates,
+            provider_id: agent.provider_id.clone(),
+            model_id: agent.model_id.clone(),
+            model_variant: agent.model_variant.clone(),
+            runtime_mode: agent.runtime_mode,
+            warnings,
+        });
+    }
+    (None, reports, suggestions)
+}
+
 async fn build_doctor_report(config_path: &Path) -> Result<DoctorReport, Box<dyn Error>> {
     let mut suggestions: Vec<String> = Vec::new();
 
@@ -132,84 +232,99 @@ async fn build_doctor_report(config_path: &Path) -> Result<DoctorReport, Box<dyn
         read_error: None,
         parse_error: None,
         providers_error: None,
+        agents_error: None,
         registry_loaded: false,
     };
     let mut providers_config = ProvidersConfig::default();
     let mut providers = Vec::new();
+    let mut agents: Vec<AgentReport> = Vec::new();
     if config_exists {
         match std::fs::read_to_string(config_path) {
-            Ok(text) => match ProvidersConfig::from_toml_str(&text) {
-                Ok(config) => {
-                    providers_config = config;
-                    match ProviderRegistry::from_config(&providers_config) {
-                        Ok(registry) => {
-                            config_report.registry_loaded = true;
-                            for info in registry.list() {
-                                let mut report = ProviderReport {
-                                    id: info.id.clone(),
-                                    available: info.available,
-                                    detail: info.detail.clone(),
-                                    auth: None,
-                                    windows_sandbox: None,
-                                };
-                                if !info.available {
-                                    suggestions.push(unavailable_provider_suggestion(
-                                        &info.id,
-                                        info.detail.as_deref(),
-                                    ));
-                                }
-                                let (auth, auth_suggestion) = diagnose_provider_auth(
-                                    &info.id,
-                                    providers_config.providers.get(&info.id),
-                                );
-                                report.auth = auth;
-                                if let Some(suggestion) = auth_suggestion {
-                                    suggestions.push(suggestion);
-                                }
-                                if cfg!(windows) && info.id == "codex" && info.available {
-                                    let codex = match providers_config.providers.get("codex") {
-                                        Some(cfg) => CodexProvider::from_config(cfg),
-                                        None => CodexProvider::auto(),
+            Ok(text) => {
+                let mut agents_registry: Option<ProviderRegistry> = None;
+                match ProvidersConfig::from_toml_str(&text) {
+                    Ok(config) => {
+                        providers_config = config;
+                        match ProviderRegistry::from_config(&providers_config) {
+                            Ok(registry) => {
+                                config_report.registry_loaded = true;
+                                agents_registry = Some(registry.clone());
+                                for info in registry.list() {
+                                    let mut report = ProviderReport {
+                                        id: info.id.clone(),
+                                        available: info.available,
+                                        detail: info.detail.clone(),
+                                        auth: None,
+                                        windows_sandbox: None,
                                     };
-                                    match codex.probe_windows_sandbox_readiness().await {
-                                        Ok(Some(status)) => {
-                                            let ready = status == "ready";
-                                            report.windows_sandbox = Some(SandboxReport {
-                                                status: Some(status),
-                                                ready,
-                                                error: None,
-                                            });
-                                            if !ready {
-                                                suggestions.push(
+                                    if !info.available {
+                                        suggestions.push(unavailable_provider_suggestion(
+                                            &info.id,
+                                            info.detail.as_deref(),
+                                        ));
+                                    }
+                                    let (auth, auth_suggestion) = diagnose_provider_auth(
+                                        &info.id,
+                                        providers_config.providers.get(&info.id),
+                                    );
+                                    report.auth = auth;
+                                    if let Some(suggestion) = auth_suggestion {
+                                        suggestions.push(suggestion);
+                                    }
+                                    if cfg!(windows) && info.id == "codex" && info.available {
+                                        let codex = match providers_config.providers.get("codex") {
+                                            Some(cfg) => CodexProvider::from_config(cfg),
+                                            None => CodexProvider::auto(),
+                                        };
+                                        match codex.probe_windows_sandbox_readiness().await {
+                                            Ok(Some(status)) => {
+                                                let ready = status == "ready";
+                                                report.windows_sandbox = Some(SandboxReport {
+                                                    status: Some(status),
+                                                    ready,
+                                                    error: None,
+                                                });
+                                                if !ready {
+                                                    suggestions.push(
                                                     "Sandbox Windows Codex non prêt : configurer le sandbox (windowsSandbox/setupStart) ou utiliser FullAccess pour les threads Codex (mode Auto indisponible).".to_owned(),
                                                 );
+                                                }
+                                            }
+                                            Ok(None) => {}
+                                            Err(err) => {
+                                                report.windows_sandbox = Some(SandboxReport {
+                                                    status: None,
+                                                    ready: false,
+                                                    error: Some(err.to_string()),
+                                                });
                                             }
                                         }
-                                        Ok(None) => {}
-                                        Err(err) => {
-                                            report.windows_sandbox = Some(SandboxReport {
-                                                status: None,
-                                                ready: false,
-                                                error: Some(err.to_string()),
-                                            });
-                                        }
                                     }
+                                    providers.push(report);
                                 }
-                                providers.push(report);
+                            }
+                            Err(err) => {
+                                config_report.providers_error = Some(err.to_string());
+                                suggestions.push(
+                                    "Corriger la section [providers] de config.toml.".to_owned(),
+                                );
                             }
                         }
-                        Err(err) => {
-                            config_report.providers_error = Some(err.to_string());
-                            suggestions
-                                .push("Corriger la section [providers] de config.toml.".to_owned());
-                        }
+                    }
+                    Err(err) => {
+                        config_report.parse_error = Some(err.to_string());
+                        suggestions.push("Corriger la syntaxe TOML de config.toml.".to_owned());
                     }
                 }
-                Err(err) => {
-                    config_report.parse_error = Some(err.to_string());
-                    suggestions.push("Corriger la syntaxe TOML de config.toml.".to_owned());
-                }
-            },
+                // Validation `[agents.*]` indépendante de `[providers]` :
+                // faite dès que le fichier a pu être lu, avec le registre
+                // seulement s'il a été construit avec succès.
+                let (agents_error, agent_reports, agent_suggestions) =
+                    validate_agents_config(&text, agents_registry.as_ref());
+                config_report.agents_error = agents_error;
+                agents = agent_reports;
+                suggestions.extend(agent_suggestions);
+            }
             Err(err) => {
                 config_report.read_error = Some(err.to_string());
                 suggestions.push("Vérifier les droits de lecture de config.toml.".to_owned());
@@ -299,6 +414,7 @@ async fn build_doctor_report(config_path: &Path) -> Result<DoctorReport, Box<dyn
         tools,
         config: config_report,
         providers,
+        agents,
         detected_unconfigured,
         data_dir: data_dir_report,
         suggestions,
@@ -339,6 +455,16 @@ fn render_doctor_text(report: &DoctorReport) {
     }
     if let Some(err) = &report.config.providers_error {
         println!("  providers invalides: {err}");
+    }
+    if let Some(err) = &report.config.agents_error {
+        println!("  agents invalides: {err}");
+    } else if !report.agents.is_empty() {
+        println!("  agents: {} actifs", report.agents.len());
+        for agent in &report.agents {
+            for warning in &agent.warnings {
+                println!("    agent {} : {warning}", agent.id);
+            }
+        }
     }
     if report.config.registry_loaded && report.providers.is_empty() {
         println!("  providers: aucun provider actif dans la config");

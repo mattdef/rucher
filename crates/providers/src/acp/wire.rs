@@ -1,6 +1,9 @@
 //! Noms de méthodes et mapping ACP → `ProviderEvent`, isolés du reste du code.
 
-use rucher_protocol::{ModelInfo, ModelVariant, PermissionDecision, RuntimeMode, SubagentStatus};
+use rucher_protocol::{
+    ModelInfo, ModelVariant, PermissionDecision, PlanEntry, PlanEntryStatus, ProviderCommand,
+    RuntimeMode, SubagentStatus,
+};
 use serde_json::{Value, json};
 
 use super::AcpFlavor;
@@ -483,10 +486,94 @@ pub fn map_session_update(update: &Value, flavor: AcpFlavor) -> Vec<ProviderEven
                 _ => Vec::new(),
             }
         }
+        "plan" => vec![ProviderEvent::PlanUpdated {
+            entries: parse_plan_entries(update),
+        }],
+        "available_commands_update" | "availableCommandsUpdate" => {
+            vec![ProviderEvent::AvailableCommandsUpdated {
+                commands: parse_available_commands(update),
+            }]
+        }
         // "subagent_update" est traité avec état par la boucle d'événements ;
-        // "plan", "available_commands_update", "current_mode_update", etc. : ignorés.
+        // "current_mode_update", etc. : ignorés.
         _ => Vec::new(),
     }
+}
+
+/// Parse les entrées d'une mise à jour ACP `plan` ; les entrées sans
+/// contenu (après trim) sont ignorées.
+fn parse_plan_entries(update: &Value) -> Vec<PlanEntry> {
+    let Some(entries) = update.get("entries").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut parsed = Vec::new();
+    for entry in entries {
+        let Some(content) = entry.get("content").and_then(Value::as_str) else {
+            continue;
+        };
+        let content = content.trim();
+        if content.is_empty() {
+            continue;
+        }
+        let status = match entry.get("status").and_then(Value::as_str) {
+            Some("completed") => PlanEntryStatus::Completed,
+            Some("in_progress" | "inProgress") => PlanEntryStatus::InProgress,
+            _ => PlanEntryStatus::Pending,
+        };
+        let priority = entry
+            .get("priority")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned);
+        parsed.push(PlanEntry {
+            content: content.to_owned(),
+            status,
+            priority,
+        });
+    }
+    parsed
+}
+
+/// Parse les commandes d'une mise à jour ACP `available_commands_update` ;
+/// les noms vides sont filtrés et les doublons supprimés (premier gagne).
+fn parse_available_commands(update: &Value) -> Vec<ProviderCommand> {
+    let Some(commands) = update
+        .get("availableCommands")
+        .or_else(|| update.get("available_commands"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut parsed: Vec<ProviderCommand> = Vec::new();
+    for command in commands {
+        let Some(name) = command.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() || parsed.iter().any(|existing| existing.name == name) {
+            continue;
+        }
+        let description = command
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let input_hint = match command.get("input") {
+            Some(Value::String(text)) if !text.trim().is_empty() => Some(text.clone()),
+            Some(object) => object
+                .get("hint")
+                .and_then(Value::as_str)
+                .filter(|hint| !hint.trim().is_empty())
+                .map(str::to_owned),
+            _ => None,
+        };
+        parsed.push(ProviderCommand {
+            name: name.to_owned(),
+            description,
+            input_hint,
+        });
+    }
+    parsed
 }
 
 /// Session enfant OpenCode signalée dans `_meta["opencode/child-session"]`.
@@ -731,6 +818,131 @@ mod tests {
                 AcpFlavor::Generic
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn maps_plan_update_statuses_priority_and_empty_content() {
+        assert_eq!(
+            map_session_update(
+                &json!({
+                    "sessionUpdate": "plan",
+                    "entries": [
+                        {"content": "  Première étape  ", "status": "pending"},
+                        {"content": "Deuxième", "status": "in_progress", "priority": "high"},
+                        {"content": "Troisième", "status": "inProgress"},
+                        {"content": "Quatrième", "status": "completed", "priority": "low"},
+                        {"content": "Statut inconnu", "status": "whatever"},
+                        {"content": "   ", "status": "completed"},
+                        {"status": "completed"}
+                    ]
+                }),
+                AcpFlavor::Generic,
+            ),
+            vec![ProviderEvent::PlanUpdated {
+                entries: vec![
+                    PlanEntry {
+                        content: "Première étape".to_owned(),
+                        status: PlanEntryStatus::Pending,
+                        priority: None,
+                    },
+                    PlanEntry {
+                        content: "Deuxième".to_owned(),
+                        status: PlanEntryStatus::InProgress,
+                        priority: Some("high".to_owned()),
+                    },
+                    PlanEntry {
+                        content: "Troisième".to_owned(),
+                        status: PlanEntryStatus::InProgress,
+                        priority: None,
+                    },
+                    PlanEntry {
+                        content: "Quatrième".to_owned(),
+                        status: PlanEntryStatus::Completed,
+                        priority: Some("low".to_owned()),
+                    },
+                    PlanEntry {
+                        content: "Statut inconnu".to_owned(),
+                        status: PlanEntryStatus::Pending,
+                        priority: None,
+                    },
+                ],
+            }]
+        );
+        // Plan vide : événement émis quand même (pour effacer le plan précédent).
+        assert_eq!(
+            map_session_update(
+                &json!({"sessionUpdate": "plan", "entries": []}),
+                AcpFlavor::Generic,
+            ),
+            vec![ProviderEvent::PlanUpdated {
+                entries: Vec::new()
+            }]
+        );
+        assert_eq!(
+            map_session_update(&json!({"sessionUpdate": "plan"}), AcpFlavor::Generic,),
+            vec![ProviderEvent::PlanUpdated {
+                entries: Vec::new()
+            }]
+        );
+    }
+
+    #[test]
+    fn maps_available_commands_update_hints_and_dedup() {
+        assert_eq!(
+            map_session_update(
+                &json!({
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [
+                        {"name": "compact", "description": "Résumer", "input": {"hint": "<instructions>"}},
+                        {"name": "help", "input": "sujet libre"},
+                        {"name": "compact", "description": "doublon ignoré"},
+                        {"name": "  ", "description": "sans nom"},
+                        {"description": "sans nom non plus"}
+                    ]
+                }),
+                AcpFlavor::Generic,
+            ),
+            vec![ProviderEvent::AvailableCommandsUpdated {
+                commands: vec![
+                    ProviderCommand {
+                        name: "compact".to_owned(),
+                        description: "Résumer".to_owned(),
+                        input_hint: Some("<instructions>".to_owned()),
+                    },
+                    ProviderCommand {
+                        name: "help".to_owned(),
+                        description: String::new(),
+                        input_hint: Some("sujet libre".to_owned()),
+                    },
+                ],
+            }]
+        );
+        // Variantes camelCase du nom d'update et de la clé snake_case.
+        assert_eq!(
+            map_session_update(
+                &json!({
+                    "sessionUpdate": "availableCommandsUpdate",
+                    "available_commands": [{"name": "init"}]
+                }),
+                AcpFlavor::Generic,
+            ),
+            vec![ProviderEvent::AvailableCommandsUpdated {
+                commands: vec![ProviderCommand {
+                    name: "init".to_owned(),
+                    description: String::new(),
+                    input_hint: None,
+                }],
+            }]
+        );
+        assert_eq!(
+            map_session_update(
+                &json!({"sessionUpdate": "available_commands_update", "availableCommands": []}),
+                AcpFlavor::Generic,
+            ),
+            vec![ProviderEvent::AvailableCommandsUpdated {
+                commands: Vec::new()
+            }]
         );
     }
 

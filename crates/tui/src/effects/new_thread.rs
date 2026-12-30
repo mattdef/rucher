@@ -58,6 +58,32 @@ pub(super) fn reset_new_thread(app: &mut App, project: Option<usize>) {
         };
         app.new_thread.worktree = defaults.use_worktree;
     }
+    // Sélection de l'agent par défaut (orchestrateur si présent), puis
+    // application de ses défauts provider/mode par-dessus les réglages.
+    app.new_thread.agent = app
+        .agents
+        .iter()
+        .position(|agent| agent.id == ORCHESTRATOR_AGENT_ID)
+        .unwrap_or(0);
+    if let Some(agent) = app.agents.get(app.new_thread.agent).cloned() {
+        if let Some(provider_id) = agent.provider_id.as_deref()
+            && let Some(index) = app
+                .providers
+                .iter()
+                .position(|provider| provider.id == provider_id)
+        {
+            app.new_thread.provider = index;
+            app.new_thread_models.clear();
+            app.new_thread.model = 0;
+            app.new_thread.variant = 0;
+        }
+        if let Some(mode) = agent.runtime_mode {
+            let modes = app.provider_modes(app.new_thread.provider);
+            if modes.contains(&mode) {
+                app.new_thread.runtime_mode = mode;
+            }
+        }
+    }
     app.normalize_new_thread_worktree();
 }
 
@@ -111,8 +137,15 @@ pub(super) fn open_thread_settings(app: &mut App, client: &Client) {
             })
         })
         .unwrap_or(0);
+    let agent_index = detail
+        .summary
+        .agent_id
+        .as_ref()
+        .and_then(|agent_id| app.agents.iter().position(|agent| agent.id == *agent_id))
+        .unwrap_or(0);
     app.thread_settings = ThreadSettingsState {
         field: 0,
+        agent: agent_index,
         provider: provider_index,
         model: model_index,
         variant: variant_index,

@@ -99,7 +99,8 @@ async fn fixture_streams_updates_tools_and_permission_request() {
             json!({"sessionId":"autre","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ignoré"}}}),
             json!({"sessionId":"sess-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Réfléchit"}}}),
             json!({"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Bonjour "}}}),
-            json!({"sessionId":"sess-1","update":{"sessionUpdate":"plan","entries":[]}}),
+            json!({"sessionId":"sess-1","update":{"sessionUpdate":"plan","entries":[{"content":"Lire le fichier","status":"completed"},{"content":"Modifier le code","status":"in_progress","priority":"high"}]}}),
+            json!({"sessionId":"sess-1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Résumer la conversation","input":{"hint":"<instructions>"}},{"name":"help","description":"Afficher l'aide"}]}}),
             json!({"sessionId":"sess-1","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Lire README","kind":"read"}}),
             json!({"sessionId":"sess-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"in_progress"}}),
             json!({"sessionId":"sess-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}}),
@@ -193,6 +194,34 @@ async fn fixture_streams_updates_tools_and_permission_request() {
         vec![
             ProviderEvent::ThinkingDelta("Réfléchit".to_owned()),
             ProviderEvent::TextDelta("Bonjour ".to_owned()),
+            ProviderEvent::PlanUpdated {
+                entries: vec![
+                    rucher_protocol::PlanEntry {
+                        content: "Lire le fichier".to_owned(),
+                        status: rucher_protocol::PlanEntryStatus::Completed,
+                        priority: None,
+                    },
+                    rucher_protocol::PlanEntry {
+                        content: "Modifier le code".to_owned(),
+                        status: rucher_protocol::PlanEntryStatus::InProgress,
+                        priority: Some("high".to_owned()),
+                    },
+                ],
+            },
+            ProviderEvent::AvailableCommandsUpdated {
+                commands: vec![
+                    rucher_protocol::ProviderCommand {
+                        name: "compact".to_owned(),
+                        description: "Résumer la conversation".to_owned(),
+                        input_hint: Some("<instructions>".to_owned()),
+                    },
+                    rucher_protocol::ProviderCommand {
+                        name: "help".to_owned(),
+                        description: "Afficher l'aide".to_owned(),
+                        input_hint: None,
+                    },
+                ],
+            },
             ProviderEvent::ToolCallStarted {
                 id: "call-1".to_owned(),
                 name: "read".to_owned(),

@@ -45,6 +45,62 @@ pub(super) fn draw_queue(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, inner, &mut state);
 }
 
+pub(super) fn draw_plan(frame: &mut Frame, app: &App, area: Rect) {
+    let total = app.plan.len();
+    let done = app
+        .plan
+        .iter()
+        .filter(|entry| entry.status == rucher_protocol::PlanEntryStatus::Completed)
+        .count();
+    let block = pane_block(app, false).title_top(Line::from(vec![
+        Span::styled(
+            " Plan ",
+            Style::default()
+                .fg(app.theme.text)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("{done}/{total} "), app.theme.muted_style()),
+    ]));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let inner_width = inner.width as usize;
+    // Au plus 4 lignes internes : au-delà de 4 entrées, la dernière ligne
+    // visible annonce les entrées restantes.
+    let overflow = (total > 4).then_some(total - 3);
+    let visible = overflow.map_or(total.min(4), |_| 3);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for entry in app.plan.iter().take(visible) {
+        let (marker, style) = match entry.status {
+            rucher_protocol::PlanEntryStatus::Completed => {
+                ("[x]", Style::default().fg(app.theme.success))
+            }
+            rucher_protocol::PlanEntryStatus::InProgress => (
+                "[~]",
+                Style::default()
+                    .fg(app.theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            rucher_protocol::PlanEntryStatus::Pending => ("[ ]", app.theme.muted_style()),
+        };
+        let content = entry.content.replace('\n', " ");
+        let content = truncate_width(&content, inner_width.saturating_sub(marker.len() + 1));
+        lines.push(Line::from(vec![
+            Span::styled(format!("{marker} "), style),
+            Span::raw(content),
+        ]));
+    }
+    if let Some(remaining) = overflow {
+        lines.push(Line::from(Span::styled(
+            format!("… +{remaining} autre(s)"),
+            app.theme.muted_style(),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 pub(super) fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     let bar_style = app.theme.surface_style();
     frame.render_widget(Paragraph::new("").style(bar_style), area);

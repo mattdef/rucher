@@ -13,6 +13,7 @@ fn config() -> ThreadConfig {
         provider_id: "fake".to_owned(),
         model_id: "fake-fast".to_owned(),
         model_variant: None,
+        agent_id: None,
         runtime_mode: RuntimeMode::Auto,
         worktree: None,
         conversation_rollback: true,

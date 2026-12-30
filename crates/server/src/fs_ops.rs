@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use rucher_protocol::{FileContent, FileEntry};
+use rucher_protocol::{FileContent, FileEntry, FileSearchMatch, FsSearchResult};
 use sha2::{Digest, Sha256};
 
 /// Taille maximale scannée pour détecter un contenu binaire.
@@ -285,6 +285,264 @@ pub fn write_file(
     Ok(hash_bytes(content.as_bytes()))
 }
 
+/// Taille maximale d'un fichier pris en compte par `search_files`.
+const SEARCH_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Nombre maximal de résultats retournés par défaut (borne haute).
+const SEARCH_MAX_RESULTS_CAP: usize = 1000;
+/// Longueur maximale de la ligne retournée par `search_files`.
+const SEARCH_LINE_MAX_CHARS: usize = 500;
+/// Dossiers ignorés lors d'une recherche récursive.
+const SEARCH_IGNORED_DIRS: [&str; 3] = [".git", "node_modules", "target"];
+
+/// Chemin relatif normalisé (séparateurs `/`) de `path` sous `root`.
+fn normalized_relative(root: &Path, path: &Path) -> Result<String, String> {
+    let base = root
+        .canonicalize()
+        .map_err(|err| format!("workspace introuvable: {err}"))?;
+    let relative = path
+        .strip_prefix(&base)
+        .map_err(|_| "chemin hors workspace refusé".to_owned())?;
+    Ok(relative.to_string_lossy().replace('\\', "/"))
+}
+
+/// Refuse si `path` ou l'un de ses ancêtres existants (jusqu'à la racine du
+/// workspace incluse) est un lien symbolique ou une jonction.
+fn ensure_no_link_components(root_canonical: &Path, path: &Path) -> Result<(), String> {
+    let mut current = path.to_path_buf();
+    loop {
+        if let Ok(metadata) = std::fs::symlink_metadata(&current)
+            && is_link_or_reparse(&metadata)
+        {
+            return Err("lien symbolique ou jonction refusé".to_owned());
+        }
+        if current == root_canonical {
+            break;
+        }
+        match current.parent() {
+            Some(parent) => current = parent.to_path_buf(),
+            None => break,
+        }
+    }
+    Ok(())
+}
+
+/// Vrai si le chemin relatif désigne la racine du workspace (`""` ou `"."`).
+fn is_workspace_root_relative(relative: &str) -> bool {
+    let clean = relative.trim().replace('\\', "/");
+    clean.is_empty() || clean == "."
+}
+
+pub fn create_dir(root: &Path, relative: &str) -> Result<String, String> {
+    let path = resolve_workspace_path(root, relative)?;
+    let root_canonical = root
+        .canonicalize()
+        .map_err(|err| format!("workspace introuvable: {err}"))?;
+    ensure_no_link_components(&root_canonical, &path)?;
+    if std::fs::symlink_metadata(&path).is_ok() {
+        return Err("le chemin existe déjà".to_owned());
+    }
+    std::fs::create_dir_all(&path).map_err(|err| err.to_string())?;
+    normalized_relative(root, &path)
+}
+
+fn rename_or_move(root: &Path, from: &str, to: &str) -> Result<(String, String), String> {
+    if is_workspace_root_relative(from) || is_workspace_root_relative(to) {
+        return Err("chemin racine refusé".to_owned());
+    }
+    let from_path = resolve_workspace_path(root, from)?;
+    let to_path = resolve_workspace_path(root, to)?;
+    let root_canonical = root
+        .canonicalize()
+        .map_err(|err| format!("workspace introuvable: {err}"))?;
+    ensure_no_link_components(&root_canonical, &from_path)?;
+    ensure_no_link_components(&root_canonical, &to_path)?;
+    if std::fs::symlink_metadata(&from_path).is_err() {
+        return Err("source introuvable".to_owned());
+    }
+    if std::fs::symlink_metadata(&to_path).is_ok() {
+        return Err("la destination existe déjà".to_owned());
+    }
+    if to_path == from_path || to_path.starts_with(&from_path) {
+        return Err("déplacement dans soi-même refusé".to_owned());
+    }
+    let parent = to_path
+        .parent()
+        .ok_or_else(|| "chemin invalide".to_owned())?;
+    std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    std::fs::rename(&from_path, &to_path).map_err(|err| err.to_string())?;
+    Ok((
+        normalized_relative(root, &from_path)?,
+        normalized_relative(root, &to_path)?,
+    ))
+}
+
+pub fn rename_entry(root: &Path, from: &str, to: &str) -> Result<(String, String), String> {
+    rename_or_move(root, from, to)
+}
+
+pub fn move_entry(root: &Path, from: &str, to: &str) -> Result<(String, String), String> {
+    rename_or_move(root, from, to)
+}
+
+pub fn delete_entry(root: &Path, relative: &str, recursive: bool) -> Result<String, String> {
+    if is_workspace_root_relative(relative) {
+        return Err("suppression de la racine du workspace refusée".to_owned());
+    }
+    let path = resolve_workspace_path(root, relative)?;
+    let root_canonical = root
+        .canonicalize()
+        .map_err(|err| format!("workspace introuvable: {err}"))?;
+    if path == root_canonical {
+        return Err("suppression de la racine du workspace refusée".to_owned());
+    }
+    ensure_no_link_components(&root_canonical, &path)?;
+    let metadata = std::fs::symlink_metadata(&path).map_err(|_| "chemin introuvable".to_owned())?;
+    if metadata.is_dir() {
+        if !recursive {
+            return Err("suppression d'un répertoire : `recursive` requis".to_owned());
+        }
+        std::fs::remove_dir_all(&path).map_err(|err| err.to_string())?;
+    } else {
+        std::fs::remove_file(&path).map_err(|err| err.to_string())?;
+    }
+    normalized_relative(root, &path)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn search_files(
+    root: &Path,
+    query: &str,
+    path: Option<&str>,
+    case_sensitive: Option<bool>,
+    regex: bool,
+    max_results: usize,
+) -> Result<FsSearchResult, String> {
+    if query.is_empty() {
+        return Err("requête de recherche vide".to_owned());
+    }
+    let max_results = max_results.clamp(1, SEARCH_MAX_RESULTS_CAP);
+    // Smart-case : sensible si la requête contient une majuscule.
+    let sensitive = match case_sensitive {
+        Some(explicit) => explicit,
+        None => query.chars().any(char::is_uppercase),
+    };
+    let pattern = if regex {
+        query.to_owned()
+    } else {
+        ::regex::escape(query)
+    };
+    let matcher = ::regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!sensitive)
+        .build()
+        .map_err(|err| format!("regex invalide: {err}"))?;
+
+    let base = root
+        .canonicalize()
+        .map_err(|err| format!("workspace introuvable: {err}"))?;
+    let start = resolve_workspace_path(root, path.unwrap_or(""))?;
+    if let Ok(metadata) = std::fs::symlink_metadata(&start)
+        && is_link_or_reparse(&metadata)
+    {
+        return Err("lien symbolique ou jonction refusé".to_owned());
+    }
+
+    // Collecte les fichiers candidats (ordre trié pour des résultats stables).
+    let mut files: Vec<PathBuf> = Vec::new();
+    if start.is_file() {
+        files.push(start.clone());
+    } else if start.is_dir() {
+        let mut stack = vec![start];
+        while let Some(current) = stack.pop() {
+            let Ok(read) = std::fs::read_dir(&current) else {
+                continue;
+            };
+            let mut children: Vec<_> = read.flatten().collect();
+            children.sort_by_key(|entry| entry.path());
+            // Empile en ordre inverse pour visiter dans l'ordre trié.
+            for child in children.into_iter().rev() {
+                let child_path = child.path();
+                let Ok(metadata) = std::fs::symlink_metadata(&child_path) else {
+                    continue;
+                };
+                if is_link_or_reparse(&metadata) {
+                    continue;
+                }
+                let name = child.file_name().to_string_lossy().into_owned();
+                if metadata.is_dir() {
+                    if SEARCH_IGNORED_DIRS
+                        .iter()
+                        .any(|ignored| name.eq_ignore_ascii_case(ignored))
+                    {
+                        continue;
+                    }
+                    match std::fs::canonicalize(&child_path) {
+                        Ok(canonical) if canonical.starts_with(&base) => {
+                            stack.push(child_path);
+                        }
+                        _ => continue,
+                    }
+                } else if metadata.is_file() {
+                    files.push(child_path);
+                }
+            }
+        }
+    } else {
+        return Err("chemin de recherche introuvable".to_owned());
+    }
+    files.sort();
+    files.dedup();
+
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    let mut files_scanned: u32 = 0;
+    'scan: for file in &files {
+        let Ok(metadata) = std::fs::metadata(file) else {
+            continue;
+        };
+        if metadata.len() > SEARCH_MAX_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(file) else {
+            continue;
+        };
+        files_scanned += 1;
+        let scan_len = bytes.len().min(BINARY_SCAN_BYTES);
+        if bytes[..scan_len].contains(&0) {
+            continue;
+        }
+        let relative = file
+            .strip_prefix(&base)
+            .unwrap_or(file.as_path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        let content = String::from_utf8_lossy(&bytes);
+        for (index, line) in content.lines().enumerate() {
+            let Some(found) = matcher.find(line) else {
+                continue;
+            };
+            if matches.len() >= max_results {
+                truncated = true;
+                break 'scan;
+            }
+            let column = line[..found.start()].chars().count() as u32 + 1;
+            let trimmed = line.trim_end();
+            let line_text: String = trimmed.chars().take(SEARCH_LINE_MAX_CHARS).collect();
+            matches.push(FileSearchMatch {
+                path: relative.clone(),
+                line_number: index as u32 + 1,
+                column,
+                line: line_text,
+            });
+        }
+    }
+
+    Ok(FsSearchResult {
+        matches,
+        truncated,
+        files_scanned,
+    })
+}
+
 pub fn hash_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -476,5 +734,179 @@ mod tests {
             b_dir.cmp(a_dir).then_with(|| a_path.cmp(b_path))
         });
         assert_eq!(keys, sorted);
+    }
+
+    #[test]
+    fn create_dir_creates_parents_and_refuses_existing() {
+        let dir = TempDir::new().unwrap();
+        let created = create_dir(dir.path(), "a/b/c").unwrap();
+        assert_eq!(created, "a/b/c");
+        assert!(dir.path().join("a/b/c").is_dir());
+        // Existant (dossier ou fichier) : refusé.
+        assert!(create_dir(dir.path(), "a/b/c").is_err());
+        std::fs::write(dir.path().join("fichier.txt"), "x").unwrap();
+        assert!(create_dir(dir.path(), "fichier.txt").is_err());
+        // Traversée refusée.
+        assert!(create_dir(dir.path(), "../dehors").is_err());
+        assert!(create_dir(dir.path(), "a/../../dehors").is_err());
+    }
+
+    #[test]
+    fn rename_and_move_files_and_dirs_with_conflicts_refused() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "contenu").unwrap();
+        let (from, to) = rename_entry(dir.path(), "a.txt", "b.txt").unwrap();
+        assert_eq!((from.as_str(), to.as_str()), ("a.txt", "b.txt"));
+        assert!(!dir.path().join("a.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+            "contenu"
+        );
+        // Conflit : destination existante refusée.
+        std::fs::write(dir.path().join("c.txt"), "autre").unwrap();
+        assert!(rename_entry(dir.path(), "b.txt", "c.txt").is_err());
+        // Source absente.
+        assert!(rename_entry(dir.path(), "absent.txt", "d.txt").is_err());
+        // Move vers un sous-dossier créé automatiquement.
+        let (from, to) = move_entry(dir.path(), "b.txt", "sous-d/b.txt").unwrap();
+        assert_eq!((from.as_str(), to.as_str()), ("b.txt", "sous-d/b.txt"));
+        assert!(dir.path().join("sous-d/b.txt").exists());
+        // Dossier : rename complet.
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "// code").unwrap();
+        let (_, to) = rename_entry(dir.path(), "src", "dest/src2").unwrap();
+        assert_eq!(to, "dest/src2");
+        assert!(dir.path().join("dest/src2/lib.rs").exists());
+        // Déplacement dans soi-même refusé.
+        assert!(move_entry(dir.path(), "dest", "dest/src2/interne").is_err());
+        assert!(rename_entry(dir.path(), "dest", "dest").is_err());
+        // Racine refusée des deux côtés.
+        assert!(rename_entry(dir.path(), "", "x").is_err());
+        assert!(rename_entry(dir.path(), ".", "x").is_err());
+        assert!(move_entry(dir.path(), "c.txt", "").is_err());
+        assert!(move_entry(dir.path(), "c.txt", ".").is_err());
+        // Traversée refusée.
+        assert!(rename_entry(dir.path(), "c.txt", "../dehors.txt").is_err());
+        assert!(move_entry(dir.path(), "../secret.txt", "x.txt").is_err());
+    }
+
+    #[test]
+    fn delete_entry_file_dir_recursive_and_root_refused() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        assert_eq!(delete_entry(dir.path(), "a.txt", false).unwrap(), "a.txt");
+        assert!(!dir.path().join("a.txt").exists());
+        // Dossier non vide : recursive exigé.
+        std::fs::create_dir_all(dir.path().join("dossier")).unwrap();
+        std::fs::write(dir.path().join("dossier/f.txt"), "x").unwrap();
+        assert!(delete_entry(dir.path(), "dossier", false).is_err());
+        assert!(dir.path().join("dossier/f.txt").exists());
+        assert_eq!(
+            delete_entry(dir.path(), "dossier", true).unwrap(),
+            "dossier"
+        );
+        assert!(!dir.path().join("dossier").exists());
+        // Racine toujours refusée, même avec recursive.
+        assert!(delete_entry(dir.path(), "", true).is_err());
+        assert!(delete_entry(dir.path(), ".", true).is_err());
+        // Absent et traversée.
+        assert!(delete_entry(dir.path(), "absent.txt", false).is_err());
+        assert!(delete_entry(dir.path(), "../secret.txt", true).is_err());
+    }
+
+    #[test]
+    fn search_literal_regex_case_and_ignored_dirs() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("a.txt"),
+            "Bonjour le monde\nbonjour aussi\nrien ici\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/b.txt"), "un BONJOUR crie\n").unwrap();
+        for ignored in [".git", "node_modules", "target"] {
+            std::fs::create_dir_all(dir.path().join(ignored)).unwrap();
+            std::fs::write(dir.path().join(ignored).join("c.txt"), "bonjour ignoré\n").unwrap();
+        }
+        std::fs::write(dir.path().join("bin.dat"), [0u8, 1]).unwrap();
+        std::fs::write(dir.path().join("bin2.dat"), b"bonjour\x00bin").unwrap();
+
+        // Smart-case : requête minuscule → insensible à la casse.
+        let result = search_files(dir.path(), "bonjour", None, None, false, 100).unwrap();
+        assert!(!result.truncated);
+        let paths: Vec<&str> = result.matches.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(paths, vec!["a.txt", "a.txt", "sub/b.txt"]);
+        assert_eq!(result.matches[0].line_number, 1);
+        assert_eq!(result.matches[0].column, 1);
+        assert_eq!(result.matches[1].line_number, 2);
+        assert_eq!(result.matches[2].line_number, 1);
+        assert_eq!(result.matches[2].column, 4);
+        // Fichiers scannés : a.txt, sub/b.txt, bin.dat, bin2.dat (binaires comptés, ignorés).
+        assert_eq!(result.files_scanned, 4);
+
+        // Smart-case : majuscule dans la requête → sensible.
+        let sensitive = search_files(dir.path(), "Bonjour", None, None, false, 100).unwrap();
+        assert_eq!(sensitive.matches.len(), 1);
+        assert_eq!(sensitive.matches[0].path, "a.txt");
+
+        // Explicite insensible / sensible.
+        let insensitive =
+            search_files(dir.path(), "BONJOUR", None, Some(false), false, 100).unwrap();
+        assert_eq!(insensitive.matches.len(), 3);
+        let explicit = search_files(dir.path(), "bonjour", None, Some(true), false, 100).unwrap();
+        assert_eq!(explicit.matches.len(), 1);
+        assert_eq!(explicit.matches[0].line_number, 2);
+
+        // Regex insensible : « Bonjour le… » (a.txt:1) et « bonjour aussi » (a.txt:2).
+        let regex_result =
+            search_files(dir.path(), "^b.njour\\s", None, Some(false), true, 100).unwrap();
+        assert_eq!(regex_result.matches.len(), 2);
+        // Regex invalide → erreur explicite (mode regex seulement).
+        assert!(search_files(dir.path(), "(", None, None, true, 100).is_err());
+        // Même requête en littéral : parenthèse échappée, aucun match, pas d'erreur.
+        let literal = search_files(dir.path(), "(", None, None, false, 100).unwrap();
+        assert!(literal.matches.is_empty());
+        // Requête vide → erreur.
+        assert!(search_files(dir.path(), "", None, None, false, 100).is_err());
+        // Recherche bornée à un sous-chemin.
+        let scoped = search_files(dir.path(), "bonjour", Some("sub"), None, false, 100).unwrap();
+        assert_eq!(scoped.matches.len(), 1);
+        assert_eq!(scoped.matches[0].path, "sub/b.txt");
+        // Traversée refusée.
+        assert!(search_files(dir.path(), "bonjour", Some("../"), None, false, 100).is_err());
+    }
+
+    #[test]
+    fn search_truncates_results_lines_and_skips_large_files() {
+        let dir = TempDir::new().unwrap();
+        let mut many = String::new();
+        for _ in 0..5 {
+            many.push_str("foo ligne\n");
+        }
+        std::fs::write(dir.path().join("many.txt"), many).unwrap();
+        let result = search_files(dir.path(), "foo", None, None, false, 2).unwrap();
+        assert_eq!(result.matches.len(), 2);
+        assert!(result.truncated);
+
+        // Ligne longue tronquée à 500 caractères, trim_end appliqué.
+        let long_line = format!("foo {}   ", "x".repeat(600));
+        std::fs::write(dir.path().join("long.txt"), format!("{long_line}\n")).unwrap();
+        let result = search_files(dir.path(), "foo", Some("long.txt"), None, false, 100).unwrap();
+        assert_eq!(result.matches.len(), 1);
+        assert_eq!(result.matches[0].line.chars().count(), 500);
+        assert!(result.matches[0].line.starts_with("foo "));
+        assert!(!result.truncated);
+
+        // Fichier > 2 Mo ignoré (non scanné).
+        let big = format!("foo\n{}", "y".repeat(2 * 1024 * 1024));
+        std::fs::write(dir.path().join("big.txt"), big).unwrap();
+        let result = search_files(dir.path(), "foo", Some("big.txt"), None, false, 100).unwrap();
+        assert!(result.matches.is_empty());
+        assert_eq!(result.files_scanned, 0);
+
+        // max_results borné : 0 → 1 résultat, énorme → borné à 1000 sans effet ici.
+        let one = search_files(dir.path(), "foo", Some("many.txt"), None, false, 0).unwrap();
+        assert_eq!(one.matches.len(), 1);
+        assert!(one.truncated);
     }
 }

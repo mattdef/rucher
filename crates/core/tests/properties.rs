@@ -64,6 +64,7 @@ fn valid_config(rng: &mut Rng) -> ThreadConfig {
         provider_id: "fake".to_owned(),
         model_id: "fake-fast".to_owned(),
         model_variant: None,
+        agent_id: None,
         runtime_mode: *rng.pick(&[
             RuntimeMode::ReadOnly,
             RuntimeMode::Auto,
@@ -213,6 +214,7 @@ fn random_command(rng: &mut Rng, state: &ThreadState) -> Command {
                     RuntimeMode::FullAccess,
                 ])
             }),
+            agent_id: maybe_opt(rng),
         },
         8 => Command::OrganizeThread {
             title: maybe_opt(rng),

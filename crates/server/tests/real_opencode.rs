@@ -89,6 +89,7 @@ async fn real_opencode_run_uses_selected_project_and_model() {
                 provider_id: "opencode".to_owned(),
                 model_id: selected.id.clone(),
                 model_variant: Some(selected.variants[0].id.clone()),
+                agent_id: None,
                 runtime_mode: RuntimeMode::Auto,
                 worktree: None,
                 conversation_rollback: false,

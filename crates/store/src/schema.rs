@@ -6,7 +6,7 @@ use rusqlite::Connection;
 use crate::error::StoreError;
 
 /// Version de schéma attendue par ce binaire.
-pub(crate) const LATEST_SCHEMA_VERSION: i64 = 5;
+pub(crate) const LATEST_SCHEMA_VERSION: i64 = 6;
 
 /// Migrations versionnées : l'index + 1 correspond à `PRAGMA user_version`.
 const MIGRATIONS: &[&str] = &[
@@ -15,6 +15,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_3,
     MIGRATION_4,
     MIGRATION_5,
+    MIGRATION_6,
 ];
 
 const MIGRATION_1: &str = r#"
@@ -164,6 +165,9 @@ CREATE TABLE subagents (
 );
 CREATE INDEX idx_subagents_thread ON subagents(thread_id);
 "#;
+
+/// Agent spécialisé intégré associé au thread (`agent_id` optionnel).
+const MIGRATION_6: &str = "ALTER TABLE threads ADD COLUMN agent_id TEXT;";
 
 /// Ouvre la connexion, configure SQLite (WAL, FK, busy_timeout) et migre.
 pub(crate) fn open_connection(path: &Path) -> Result<Connection, StoreError> {

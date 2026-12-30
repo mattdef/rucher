@@ -13,20 +13,22 @@ use futures_util::{SinkExt, StreamExt};
 use rucher_core::DomainError;
 use rucher_protocol::{
     ActivityListParams, ActivityListResult, AgentRestartSessionParams, AgentRestartSessionResult,
-    DiffScope, ErrorCode, FsListParams, FsListResult, FsReadParams, FsWriteParams, FsWriteResult,
-    InitializeParams, InitializeResult, Method, NotificationMethod, PROTOCOL_VERSION,
+    DiffScope, ErrorCode, FsDeleteParams, FsDeleteResult, FsListParams, FsListResult,
+    FsMkdirParams, FsMkdirResult, FsMoveParams, FsMoveResult, FsReadParams, FsRenameParams,
+    FsRenameResult, FsSearchParams, FsWriteParams, FsWriteResult, InitializeParams,
+    InitializeResult, MessageRole, Method, NotificationMethod, PROTOCOL_VERSION,
     PermissionRespondParams, PermissionRespondResult, Project, ProjectAddParams, ProjectId,
     ProjectListResult, ProviderListResult, ProviderModelsParams, ProviderModelsResult, Request,
     Response, RpcError, ServerStopping, SettingsDefaults, SettingsGetParams, SettingsResult,
     SettingsUpdateParams, TerminalCloseParams, TerminalCreateParams, TerminalInputParams,
     TerminalListParams, TerminalListResult, TerminalOkResult, TerminalResizeParams,
     ThreadCheckpointDiffParams, ThreadCommitParams, ThreadCommitResult, ThreadCommitsParams,
-    ThreadCommitsResult, ThreadCreateParams, ThreadDetail, ThreadDiffParams, ThreadForkParams,
-    ThreadGetParams, ThreadId, ThreadListParams, ThreadListResult, ThreadOrganizeParams,
-    ThreadPrParams, ThreadPushParams, ThreadQueueEditParams, ThreadQueueParams, ThreadQueueResult,
-    ThreadQueueRunParams, ThreadRewindParams, ThreadRollbackParams, ThreadSearchParams,
-    ThreadSearchResult, ThreadSendParams, ThreadSendResult, ThreadStopParams, ThreadSummary,
-    ThreadUnarchiveParams, ThreadUpdateParams,
+    ThreadCommitsResult, ThreadCreateParams, ThreadDetail, ThreadDiffParams, ThreadExportParams,
+    ThreadForkParams, ThreadGetParams, ThreadId, ThreadListParams, ThreadListResult,
+    ThreadOrganizeParams, ThreadPrParams, ThreadPushParams, ThreadQueueEditParams,
+    ThreadQueueParams, ThreadQueueResult, ThreadQueueRunParams, ThreadRewindParams,
+    ThreadRollbackParams, ThreadSearchParams, ThreadSearchResult, ThreadSendParams,
+    ThreadSendResult, ThreadStopParams, ThreadSummary, ThreadUnarchiveParams, ThreadUpdateParams,
 };
 use rucher_store::StoreError;
 use rucher_vcs::VcsError;
@@ -473,6 +475,40 @@ fn orchestrator_error(err: OrchestratorError) -> RpcError {
             protocol_error(ErrorCode::InternalError, "orchestrator arrêté")
         }
     }
+}
+
+/// Normalise et valide un `agent_id` RPC : trim, refus du vide, et agent
+/// actif connu du catalogue. `None` reste `None`.
+fn validated_agent_id(
+    state: &AppState,
+    agent_id: Option<String>,
+) -> Result<Option<String>, RpcError> {
+    let Some(agent_id) = agent_id else {
+        return Ok(None);
+    };
+    let agent_id = agent_id.trim();
+    if agent_id.is_empty() {
+        return Err(protocol_error(
+            ErrorCode::InvalidParams,
+            "agentId ne doit pas être vide",
+        ));
+    }
+    if state.registry.agents().get(agent_id).is_none() {
+        return Err(protocol_error(
+            ErrorCode::InvalidParams,
+            format!("agent inconnu ou désactivé: {agent_id}"),
+        ));
+    }
+    Ok(Some(agent_id.to_owned()))
+}
+
+/// Vrai si le thread est piloté par un agent délégant (orchestrateur) :
+/// le rollback conversationnel natif y est inapplicable (un run = plusieurs
+/// tours provider), voir la garde des handlers rollback/rewind.
+fn agent_delegates(state: &AppState, agent_id: Option<&str>) -> bool {
+    agent_id
+        .and_then(|id| state.registry.agents().get(id))
+        .is_some_and(|agent| agent.delegates)
 }
 
 async fn thread_detail(state: &AppState, thread_id: ThreadId) -> Result<ThreadDetail, RpcError> {

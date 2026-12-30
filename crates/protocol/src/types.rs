@@ -2,6 +2,31 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{CheckpointId, MessageId, PermissionId, ProjectId, RunId, ThreadId};
 
+/// Identifiant de l'agent de base (orchestrateur intégré).
+pub const ORCHESTRATOR_AGENT_ID: &str = "orchestrator";
+
+/// Titre par défaut d'un thread créé sans titre explicite.
+pub const DEFAULT_THREAD_TITLE: &str = "Nouveau thread";
+
+/// Agent spécialisé intégré ou personnalisé, visible par les clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_variant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_mode: Option<RuntimeMode>,
+    #[serde(default)]
+    pub delegates: bool,
+}
+
 /// Mode d'exécution demandé au provider pour un thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -324,8 +349,61 @@ pub struct ThreadSummary {
     pub last_read_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// Statut d'une entrée de plan émise par un provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum PlanEntryStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Completed,
+}
+
+/// Entrée de plan annoncée par un provider (`plan.updated`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanEntry {
+    pub content: String,
+    #[serde(default)]
+    pub status: PlanEntryStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+}
+
+/// Commande annoncée par un provider (`available_commands.updated`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCommand {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_hint: Option<String>,
+}
+
+/// Format d'export d'un thread (`thread.export`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ExportFormat {
+    #[default]
+    Markdown,
+    Json,
+}
+
+/// Correspondance d'une recherche de fichiers (`fs.search`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileSearchMatch {
+    pub path: String,
+    pub line_number: u32,
+    pub column: u32,
+    pub line: String,
 }
 
 /// Vue complète d'un thread (`thread.get`, `thread.create`).
@@ -346,6 +424,12 @@ pub struct ThreadDetail {
     pub queue: Vec<QueuedTurn>,
     #[serde(default)]
     pub subagents: Vec<SubagentInfo>,
+    /// Dernier plan annoncé par le provider (vide si aucun).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan: Vec<PlanEntry>,
+    /// Dernières commandes annoncées par le provider (vide si aucune).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_commands: Vec<ProviderCommand>,
 }
 
 /// Demande de permission d'un provider.

@@ -4,6 +4,7 @@
 //! les noms et particularités des providers restent confinés dans cette crate.
 
 mod acp;
+mod agents;
 mod binary;
 mod codex;
 mod error;
@@ -16,6 +17,10 @@ mod traits;
 mod win_job;
 
 pub use acp::AcpProvider;
+pub use agents::{
+    AgentCatalog, AgentConfig, AgentDef, AgentsConfig, MAX_DELEGATION_TASK_BYTES,
+    MAX_DELEGATIONS_PER_ROUND, MAX_SUBAGENT_CONTEXT_CHARS, ResolvedAgentExec,
+};
 pub use binary::{
     ResolvedCommand, antigravity_install_candidates, find_in_path, resolve_antigravity_command,
     resolve_codex_command, resolve_opencode_command, resolve_vibe_acp_command,

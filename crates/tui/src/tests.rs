@@ -1,12 +1,12 @@
 use super::*;
 use crate::keymap::{Action, Keymap};
-use crate::state::{Focus, Overlay, PaletteMode, Panel};
+use crate::state::{FilePromptAction, FilePromptState, Focus, Overlay, PaletteMode, Panel};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use rucher_protocol::{
-    ModelInfo, ModelVariant, Project, ProjectId, ProviderCapabilities, ProviderInfo, RuntimeMode,
-    ThreadDetail, ThreadId, ThreadStatus, ThreadSummary,
+    AgentInfo, ModelInfo, ModelVariant, Project, ProjectId, ProviderCapabilities, ProviderInfo,
+    RuntimeMode, ThreadDetail, ThreadId, ThreadStatus, ThreadSummary,
 };
 
 fn rendered_text(terminal: &Terminal<TestBackend>) -> String {
@@ -54,6 +54,7 @@ fn sample_app() -> App {
         provider_id: "fake".to_owned(),
         model_id: "fake-fast".to_owned(),
         model_variant: None,
+        agent_id: None,
         runtime_mode: RuntimeMode::Auto,
         status: ThreadStatus::Idle,
         worktree: None,
@@ -77,6 +78,8 @@ fn sample_app() -> App {
         checkpoints: Vec::new(),
         queue: Vec::new(),
         subagents: Vec::new(),
+        plan: Vec::new(),
+        available_commands: Vec::new(),
     });
     app
 }
@@ -115,6 +118,10 @@ fn renders_main_layout_and_panels_without_panic() {
     }
     app.panel = Panel::None;
     app.focus = Focus::Composer;
+    app.file_prompt = Some(FilePromptState {
+        action: FilePromptAction::NewFolder,
+        input: "nouveau-dossier".to_owned(),
+    });
     for overlay in [
         Overlay::Help,
         Overlay::NewThread,
@@ -131,6 +138,7 @@ fn renders_main_layout_and_panels_without_panic() {
         Overlay::ReviewComment,
         Overlay::DiffFind,
         Overlay::TranscriptSearch,
+        Overlay::FilePrompt,
     ] {
         app.overlay = overlay;
         terminal
@@ -139,6 +147,45 @@ fn renders_main_layout_and_panels_without_panic() {
     }
     let mut tiny = Terminal::new(TestBackend::new(20, 5)).unwrap();
     tiny.draw(|frame| render::draw(frame, &mut app)).unwrap();
+}
+
+#[test]
+fn files_panel_search_shows_matches() {
+    use rucher_protocol::FileSearchMatch;
+
+    let mut app = sample_app();
+    app.panel = Panel::Files;
+    app.focus = Focus::Panel;
+    app.files.search_active = true;
+    app.files.search_editing = false;
+    app.files.search_input = "needle".to_owned();
+    app.files.search_files_scanned = 3;
+    app.files.search_results = vec![FileSearchMatch {
+        path: "src/lib.rs".to_owned(),
+        line_number: 42,
+        column: 5,
+        line: "fn needle() {}".to_owned(),
+    }];
+    let snapshot = render_snapshot(&mut app);
+    assert!(snapshot.contains("src/lib.rs"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("42"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("needle"), "snapshot:\n{snapshot}");
+}
+
+#[test]
+fn file_prompt_overlay_renders_new_folder() {
+    let mut app = sample_app();
+    app.overlay = Overlay::FilePrompt;
+    app.file_prompt = Some(FilePromptState {
+        action: FilePromptAction::NewFolder,
+        input: "src/nouveau".to_owned(),
+    });
+    let snapshot = render_snapshot(&mut app);
+    assert!(
+        snapshot.contains("Nouveau dossier"),
+        "snapshot:\n{snapshot}"
+    );
+    assert!(snapshot.contains("src/nouveau"), "snapshot:\n{snapshot}");
 }
 
 #[test]
@@ -154,7 +201,192 @@ fn palette_lists_commands_and_filters() {
     assert!(
         items
             .iter()
-            .any(|item| item.label.contains("Rechercher dans le projet"))
+            .any(|item| item.label.contains("Rechercher dans tous les projets"))
+    );
+}
+
+#[test]
+fn slash_suggestions_merge_templates_and_provider_commands_with_priority() {
+    use rucher_protocol::ProviderCommand;
+    use std::path::PathBuf;
+
+    let mut app = sample_app();
+    app.templates = vec![
+        crate::templates::PromptTemplate {
+            name: "review".to_owned(),
+            description: "Relire le code".to_owned(),
+            argument_hint: Some("<fichier>".to_owned()),
+            body: "Relis $1".to_owned(),
+            path: PathBuf::from("review.md"),
+        },
+        crate::templates::PromptTemplate {
+            name: "diff".to_owned(),
+            description: "Gabarit homonyme du builtin".to_owned(),
+            argument_hint: None,
+            body: "corps".to_owned(),
+            path: PathBuf::from("diff.md"),
+        },
+    ];
+    app.provider_commands = vec![
+        ProviderCommand {
+            name: "compact".to_owned(),
+            description: "Résumer la conversation".to_owned(),
+            input_hint: Some("<instructions>".to_owned()),
+        },
+        ProviderCommand {
+            name: "review".to_owned(),
+            description: "Commande provider homonyme".to_owned(),
+            input_hint: None,
+        },
+    ];
+
+    let all = commands::slash_suggestions(&app, "");
+    let by_name = |name: &str| {
+        all.iter()
+            .find(|suggestion| suggestion.name == name)
+            .unwrap_or_else(|| panic!("suggestion {name} absente"))
+    };
+    assert_eq!(by_name("review").source, commands::SlashSource::Template);
+    assert_eq!(by_name("review").args.as_deref(), Some("<fichier>"));
+    assert_eq!(by_name("compact").source, commands::SlashSource::Provider);
+    assert_eq!(by_name("compact").args.as_deref(), Some("<instructions>"));
+    // Déduplication : le builtin « diff » prime sur le gabarit homonyme,
+    // et une seule suggestion porte chaque nom.
+    assert_eq!(by_name("diff").source, commands::SlashSource::Builtin);
+    assert_eq!(
+        all.iter()
+            .filter(|suggestion| suggestion.name == "diff")
+            .count(),
+        1
+    );
+    assert_eq!(
+        all.iter()
+            .filter(|suggestion| suggestion.name == "review")
+            .count(),
+        1
+    );
+
+    assert_eq!(
+        commands::find_template(&app, "/REVIEW").map(|template| template.name.as_str()),
+        Some("review")
+    );
+    assert!(commands::find_template(&app, "inconnu").is_none());
+    assert_eq!(
+        commands::find_provider_command(&app, "Compact").map(|command| command.name.as_str()),
+        Some("compact")
+    );
+    assert!(commands::find_provider_command(&app, "/inconnu").is_none());
+}
+
+#[test]
+fn plan_block_renders_checklist_counter_and_overflow() {
+    use rucher_protocol::{PlanEntry, PlanEntryStatus};
+
+    let mut app = sample_app();
+    let empty_snapshot = render_snapshot(&mut app);
+    assert!(
+        !empty_snapshot.contains("[x]"),
+        "snapshot:\n{empty_snapshot}"
+    );
+
+    app.plan = vec![
+        PlanEntry {
+            content: "Étape faite".to_owned(),
+            status: PlanEntryStatus::Completed,
+            priority: None,
+        },
+        PlanEntry {
+            content: "Étape en cours".to_owned(),
+            status: PlanEntryStatus::InProgress,
+            priority: None,
+        },
+        PlanEntry {
+            content: "Étape à faire".to_owned(),
+            status: PlanEntryStatus::Pending,
+            priority: None,
+        },
+        PlanEntry {
+            content: "Quatrième étape".to_owned(),
+            status: PlanEntryStatus::Pending,
+            priority: None,
+        },
+        PlanEntry {
+            content: "Cinquième étape".to_owned(),
+            status: PlanEntryStatus::Completed,
+            priority: None,
+        },
+    ];
+    let snapshot = render_snapshot(&mut app);
+    assert!(snapshot.contains("Plan"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("2/5"), "compteur:\n{snapshot}");
+    assert!(snapshot.contains("[x]"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("[~]"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("[ ]"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("Étape faite"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("… +2 autre(s)"), "snapshot:\n{snapshot}");
+    assert!(
+        !snapshot.contains("Cinquième étape"),
+        "au-delà de l'aperçu:\n{snapshot}"
+    );
+}
+
+#[test]
+fn palette_search_shows_other_project_hit_and_thread_with_project_name() {
+    use rucher_protocol::{SearchHit, SearchHitKind, ThreadSearchResult};
+
+    let mut app = sample_app();
+    let other_project_id = ProjectId::new();
+    app.projects.push(Project {
+        id: other_project_id,
+        name: "beta-app".to_owned(),
+        path: "D:\\Projects\\beta-app".to_owned(),
+        created_at: 1,
+        is_git: false,
+    });
+    // Thread d'un autre projet, présent uniquement dans le résultat de recherche.
+    let mut hit_thread = app.threads[0].clone();
+    hit_thread.id = ThreadId::new();
+    hit_thread.project_id = other_project_id;
+    hit_thread.title = "Thread distant".to_owned();
+    let mut other_thread = hit_thread.clone();
+    other_thread.id = ThreadId::new();
+    other_thread.title = "Autre thread distant".to_owned();
+
+    app.palette.mode = PaletteMode::Search;
+    app.search_result = Some(ThreadSearchResult {
+        threads: vec![hit_thread.clone(), other_thread.clone()],
+        hits: vec![SearchHit {
+            thread_id: hit_thread.id,
+            message_id: None,
+            kind: SearchHitKind::Message,
+            snippet: "extrait intéressant".to_owned(),
+        }],
+    });
+
+    let items = commands::palette_items(&app);
+    let hit_item = items
+        .iter()
+        .find(|item| matches!(item.kind, crate::state::PaletteItemKind::SearchHit(id, _) if id == hit_thread.id))
+        .expect("hit du projet distant");
+    assert!(
+        hit_item.label.contains("Thread distant"),
+        "titre résolu depuis result.threads : {}",
+        hit_item.label
+    );
+    assert!(
+        hit_item.detail.contains("beta-app"),
+        "nom du projet dans le détail du hit : {}",
+        hit_item.detail
+    );
+    let thread_item = items
+        .iter()
+        .find(|item| matches!(item.kind, crate::state::PaletteItemKind::Thread(id) if id == other_thread.id))
+        .expect("thread du projet distant");
+    assert_eq!(thread_item.label, "Autre thread distant");
+    assert!(
+        thread_item.detail.contains("beta-app"),
+        "nom du projet dans le détail du thread : {}",
+        thread_item.detail
     );
 }
 
@@ -165,13 +397,17 @@ fn slash_command_catalog_filters_and_resolves_aliases() {
     assert_eq!(commands::slash_query("/diff turn"), None);
     assert_eq!(commands::slash_query("bonjour /diff"), None);
 
-    let all = commands::slash_suggestions("");
+    let app = sample_app();
+    let all = commands::slash_suggestions(&app, "");
     assert!(all.iter().any(|command| command.name == "help"));
-    let filtered = commands::slash_suggestions("di");
-    assert_eq!(filtered.first().map(|command| command.name), Some("diff"));
-    let thinking = commands::slash_suggestions("reflexion");
+    let filtered = commands::slash_suggestions(&app, "di");
+    assert_eq!(
+        filtered.first().map(|command| command.name.as_str()),
+        Some("diff")
+    );
+    let thinking = commands::slash_suggestions(&app, "reflexion");
     assert!(thinking.iter().any(|command| command.name == "thinking"));
-    assert!(commands::slash_suggestions("zzzz").is_empty());
+    assert!(commands::slash_suggestions(&app, "zzzz").is_empty());
 
     assert_eq!(
         commands::find_slash_command("projects").map(|command| command.name),
@@ -412,6 +648,8 @@ fn rich_app() -> App {
         checkpoints: vec![checkpoint.clone()],
         queue: vec![queued.clone()],
         subagents: vec![subagent.clone()],
+        plan: Vec::new(),
+        available_commands: Vec::new(),
     });
     app.queue = vec![queued];
     app.activity.entries = vec![
@@ -520,6 +758,7 @@ fn thread_settings_surfaces_catalog_error() {
     app.overlay = Overlay::ThreadSettings;
     app.thread_settings = crate::state::ThreadSettingsState {
         field: 1,
+        agent: 0,
         provider: 0,
         model: 0,
         variant: 0,
@@ -565,6 +804,38 @@ fn new_thread_overlay_shows_selected_project() {
 }
 
 #[test]
+fn new_thread_overlay_shows_selected_agent() {
+    let mut app = sample_app();
+    app.agents = vec![AgentInfo {
+        id: "orchestrator".to_owned(),
+        name: "Orchestrator".to_owned(),
+        description: "Agent de base".to_owned(),
+        provider_id: None,
+        model_id: None,
+        model_variant: None,
+        runtime_mode: None,
+        delegates: true,
+    }];
+    app.overlay = Overlay::NewThread;
+    app.new_thread.agent = 0;
+    let snapshot = render_snapshot(&mut app);
+    assert!(snapshot.contains("Agent"), "snapshot:\n{snapshot}");
+    assert!(
+        snapshot.contains("Orchestrator (orchestrator)"),
+        "snapshot:\n{snapshot}"
+    );
+
+    // Réglages du thread : même libellé d'agent en premier champ.
+    app.overlay = Overlay::ThreadSettings;
+    app.thread_settings.agent = 0;
+    let snapshot = render_snapshot(&mut app);
+    assert!(
+        snapshot.contains("Orchestrator (orchestrator)"),
+        "snapshot:\n{snapshot}"
+    );
+}
+
+#[test]
 fn snapshots_new_screens() {
     let mut app = rich_app();
     insta::assert_snapshot!("tui_main_screen", render_snapshot(&mut app));
@@ -605,6 +876,7 @@ fn snapshots_new_screens() {
     app.overlay = Overlay::ThreadSettings;
     app.thread_settings = crate::state::ThreadSettingsState {
         field: 1,
+        agent: 0,
         provider: 0,
         model: 0,
         variant: 0,
@@ -662,7 +934,7 @@ fn help_overlay_shows_contextual_hints_for_current_focus() {
     );
     assert!(snapshot.contains("ouvrir"), "snapshot:\n{snapshot}");
     assert!(snapshot.contains("éditer"), "snapshot:\n{snapshot}");
-    assert!(snapshot.contains("joindre"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("recherche"), "snapshot:\n{snapshot}");
     assert!(snapshot.contains("Overlay :"), "snapshot:\n{snapshot}");
     assert!(snapshot.contains("fermer"), "snapshot:\n{snapshot}");
 
@@ -1251,6 +1523,142 @@ fn transcript_hides_tool_calls_by_default_and_can_show_them() {
         snapshot.contains("outil edit_file"),
         "snapshot:\n{snapshot}"
     );
+}
+
+#[test]
+fn transcript_shows_subagent_calls_by_default() {
+    let mut app = rich_app();
+    assert!(!app.show_tool_calls);
+    let snapshot = render_snapshot(&mut app);
+    assert!(snapshot.contains("Sous-agents"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("explorer"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("terminé"), "snapshot:\n{snapshot}");
+    assert!(
+        snapshot.contains("analyse terminée"),
+        "snapshot:\n{snapshot}"
+    );
+    assert!(
+        snapshot.contains("explorer  terminé — analyse terminée"),
+        "snapshot:\n{snapshot}"
+    );
+    assert!(
+        !snapshot.contains("outil edit_file"),
+        "snapshot:\n{snapshot}"
+    );
+
+    app.show_tool_calls = true;
+    let snapshot = render_snapshot(&mut app);
+    assert!(snapshot.contains("Sous-agents"), "snapshot:\n{snapshot}");
+    assert!(
+        snapshot.contains("outil edit_file"),
+        "snapshot:\n{snapshot}"
+    );
+}
+
+#[test]
+fn transcript_shows_running_subagent_by_run_and_hides_in_zen() {
+    use rucher_protocol::{
+        Message, MessageId, MessageRole, Run, RunId, RunStatus, SubagentInfo, SubagentStatus,
+    };
+
+    let mut app = sample_app();
+    let thread_id = app.threads[0].id;
+    let run_id = RunId::new();
+    let other_run_id = RunId::new();
+    let message = |run_id: RunId, role: MessageRole, content: &str, at: i64| Message {
+        id: MessageId::new(),
+        thread_id,
+        run_id: Some(run_id),
+        role,
+        content: content.to_owned(),
+        usage: None,
+        attachments: Vec::new(),
+        created_at: at,
+    };
+    let run = |id: RunId, status: RunStatus, at: i64| Run {
+        id,
+        thread_id,
+        status,
+        error: None,
+        usage: None,
+        diff_stats: None,
+        created_at: at,
+        started_at: None,
+        finished_at: None,
+    };
+    let detail = app.detail.as_mut().unwrap();
+    detail.messages = vec![
+        message(run_id, MessageRole::User, "PROMPT_ACTIF", 100),
+        message(other_run_id, MessageRole::User, "PROMPT_AUTRE", 300),
+    ];
+    detail.runs = vec![
+        run(run_id, RunStatus::Running, 100),
+        run(other_run_id, RunStatus::Completed, 300),
+    ];
+    detail.subagents = vec![
+        SubagentInfo {
+            id: "sub-actif".to_owned(),
+            parent_run_id: Some(run_id),
+            name: "explorer-actif".to_owned(),
+            status: SubagentStatus::Running,
+            summary: Some("TACHE_EN_COURS".to_owned()),
+            transcript: Vec::new(),
+        },
+        SubagentInfo {
+            id: "sub-autre".to_owned(),
+            parent_run_id: Some(other_run_id),
+            name: "agent-autre".to_owned(),
+            status: SubagentStatus::Completed,
+            summary: Some("TACHE_AUTRE_RUN".to_owned()),
+            transcript: Vec::new(),
+        },
+    ];
+
+    assert!(!app.show_tool_calls);
+    let snapshot = render_snapshot(&mut app);
+    assert!(snapshot.contains("Sous-agents"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("en cours"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("TACHE_EN_COURS"), "snapshot:\n{snapshot}");
+    assert!(
+        snapshot.contains("explorer-actif  en cours — TACHE_EN_COURS"),
+        "snapshot:\n{snapshot}"
+    );
+    assert!(snapshot.contains("agent-autre"), "snapshot:\n{snapshot}");
+    let position = |needle: &str| {
+        snapshot
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle} absent:\n{snapshot}"))
+    };
+    assert!(position("PROMPT_ACTIF") < position("TACHE_EN_COURS"));
+    assert!(
+        position("TACHE_EN_COURS") < position("PROMPT_AUTRE"),
+        "le sous-agent du run actif doit rester sous son run:\n{snapshot}"
+    );
+    assert!(position("PROMPT_AUTRE") < position("agent-autre"));
+    assert!(position("agent-autre") < position("TACHE_AUTRE_RUN"));
+
+    let subagent = &mut app.detail.as_mut().unwrap().subagents[0];
+    subagent.status = SubagentStatus::Completed;
+    subagent.summary = Some("RESULTAT_TERMINE".to_owned());
+    let snapshot = render_snapshot(&mut app);
+    assert!(snapshot.contains("terminé"), "snapshot:\n{snapshot}");
+    assert!(
+        snapshot.contains("RESULTAT_TERMINE"),
+        "snapshot:\n{snapshot}"
+    );
+    assert!(
+        snapshot.contains("explorer-actif  terminé — RESULTAT_TERMINE"),
+        "snapshot:\n{snapshot}"
+    );
+
+    app.zen_mode = true;
+    let snapshot = render_snapshot(&mut app);
+    assert!(!snapshot.contains("Sous-agents"), "snapshot:\n{snapshot}");
+    assert!(
+        !snapshot.contains("RESULTAT_TERMINE"),
+        "snapshot:\n{snapshot}"
+    );
+    assert!(!snapshot.contains("agent-autre"), "snapshot:\n{snapshot}");
 }
 
 #[test]

@@ -27,7 +27,8 @@ pub struct SubmitOutcome {
 enum ActorMessage {
     Submit {
         thread_id: Option<ThreadId>,
-        command: Command,
+        // Boxée : `Command` est volumineuse, cela garde `ActorMessage` compact.
+        command: Box<Command>,
         reply: oneshot::Sender<Result<SubmitOutcome, OrchestratorError>>,
     },
     Shutdown {
@@ -83,7 +84,7 @@ impl Orchestrator {
         self.tx
             .send(ActorMessage::Submit {
                 thread_id,
-                command,
+                command: Box::new(command),
                 reply: reply_tx,
             })
             .await
@@ -144,6 +145,29 @@ impl Orchestrator {
         model_variant: Option<Option<String>>,
         runtime_mode: Option<RuntimeMode>,
     ) -> Result<SubmitOutcome, OrchestratorError> {
+        self.update_thread_with_agent(
+            thread_id,
+            title,
+            provider_id,
+            model_id,
+            model_variant,
+            runtime_mode,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_thread_with_agent(
+        &self,
+        thread_id: ThreadId,
+        title: Option<String>,
+        provider_id: Option<String>,
+        model_id: Option<String>,
+        model_variant: Option<Option<String>>,
+        runtime_mode: Option<RuntimeMode>,
+        agent_id: Option<String>,
+    ) -> Result<SubmitOutcome, OrchestratorError> {
         self.submit(
             Some(thread_id),
             Command::UpdateThread {
@@ -152,6 +176,7 @@ impl Orchestrator {
                 model_id,
                 model_variant,
                 runtime_mode,
+                agent_id,
             },
         )
         .await
@@ -320,7 +345,7 @@ async fn run_actor(
                 reply,
             } => {
                 let result =
-                    handle_submit(&store, &mut states, &notifications, thread_id, command).await;
+                    handle_submit(&store, &mut states, &notifications, thread_id, *command).await;
                 let _ = reply.send(result);
             }
             ActorMessage::Shutdown { reply } => {
@@ -355,6 +380,8 @@ async fn recover(store: &Store) -> Result<HashMap<ThreadId, ThreadState>, Orches
                         .with_events(events.clone())
                         .with_effects(effects);
                     store.commit(batch).await?;
+                    // Ne pas laisser de sous-agents `Running` orphelins du run interrompu.
+                    let _ = store.cancel_subagents(thread_id, run_id).await;
                     state.apply_all(&events);
                     if let Err(err) = state.check_invariants() {
                         error!(%thread_id, error = %err, "domain invariants broken after recovery");

@@ -428,7 +428,7 @@ pub fn action_label(action: Action) -> &'static str {
         Action::Quit => "Quitter",
         Action::Help => "Afficher l'aide",
         Action::Palette => "Palette de commandes",
-        Action::Search => "Rechercher dans le projet courant",
+        Action::Search => "Rechercher dans tous les projets",
         Action::NewThread => "Nouveau thread",
         Action::AddProject => "Ajouter un projet",
         Action::SwitchProject => "Changer de projet courant",

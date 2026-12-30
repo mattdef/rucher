@@ -52,6 +52,13 @@ pub(super) fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     };
     let mut right = Vec::new();
     if let Some(detail) = &app.detail {
+        if let Some(agent_id) = detail.summary.agent_id.as_deref() {
+            right.push(Span::styled(
+                agent_id.to_owned(),
+                Style::default().fg(app.theme.purple),
+            ));
+            right.push(Span::styled(" · ", app.theme.muted_style()));
+        }
         right.push(Span::styled(
             detail.summary.model_id.clone(),
             Style::default().fg(app.theme.accent),

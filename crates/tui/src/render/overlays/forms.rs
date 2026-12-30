@@ -11,6 +11,17 @@ pub(super) fn new_thread_view(app: &mut App) -> OverlayView {
             .map(|p| format!("{} [{}]", p.name, App::project_kind(p)))
             .unwrap_or_else(|| "Aucun projet (Ctrl+P pour ajouter)".to_owned());
         let project_is_git = project.is_some_and(|p| p.is_git);
+        let agent_label = app
+            .agents
+            .get(state.agent)
+            .map(|a| {
+                if a.name.trim().is_empty() || a.name == a.id {
+                    a.id.clone()
+                } else {
+                    format!("{} ({})", a.name, a.id)
+                }
+            })
+            .unwrap_or_else(|| "-".to_owned());
         let provider = app
             .providers
             .get(state.provider)
@@ -58,25 +69,26 @@ pub(super) fn new_thread_view(app: &mut App) -> OverlayView {
 
         let mut lines = vec![
             field_row(app, 0, state.field, "Projet", project_label, form_width),
-            field_row(app, 1, state.field, "Provider", provider, form_width),
+            field_row(app, 1, state.field, "Agent", agent_label, form_width),
+            field_row(app, 2, state.field, "Provider", provider, form_width),
             field_row(
                 app,
-                2,
+                3,
                 state.field,
                 "Modèle",
                 format!("{model}{loading_suffix}"),
                 form_width,
             ),
-            field_row(app, 3, state.field, "Variant", variant_label, form_width),
+            field_row(app, 4, state.field, "Variant", variant_label, form_width),
             field_row(
                 app,
-                4,
+                5,
                 state.field,
                 "Mode",
                 runtime_mode_label(state.runtime_mode).to_owned(),
                 form_width,
             ),
-            field_row(app, 5, state.field, "Worktree", worktree_label, form_width),
+            field_row(app, 6, state.field, "Worktree", worktree_label, form_width),
             Line::from(vec![
                 Span::raw("   "),
                 Span::styled("Réutiliser      ", app.theme.muted_style()),
@@ -121,6 +133,17 @@ pub(super) fn thread_settings_view(app: &mut App) -> OverlayView {
     let bottom = |hints: &[(&str, &str)]| key_hints_spans(app, hints);
     let form_width = 46usize;
     {
+        let agent_label = app
+            .agents
+            .get(app.thread_settings.agent)
+            .map(|a| {
+                if a.name.trim().is_empty() || a.name == a.id {
+                    a.id.clone()
+                } else {
+                    format!("{} ({})", a.name, a.id)
+                }
+            })
+            .unwrap_or_else(|| "-".to_owned());
         let provider = app
             .providers
             .get(app.thread_settings.provider)
@@ -147,12 +170,13 @@ pub(super) fn thread_settings_view(app: &mut App) -> OverlayView {
         };
         let f = app.thread_settings.field;
         let mut lines = vec![
-            field_row(app, 0, f, "Provider", provider, form_width),
-            field_row(app, 1, f, "Modèle", format!("{model}{loading}"), form_width),
-            field_row(app, 2, f, "Variant", variant, form_width),
+            field_row(app, 0, f, "Agent", agent_label, form_width),
+            field_row(app, 1, f, "Provider", provider, form_width),
+            field_row(app, 2, f, "Modèle", format!("{model}{loading}"), form_width),
+            field_row(app, 3, f, "Variant", variant, form_width),
             field_row(
                 app,
-                3,
+                4,
                 f,
                 "Mode",
                 runtime_mode_label(app.thread_settings.runtime_mode).to_owned(),

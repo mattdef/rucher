@@ -37,6 +37,7 @@ fn config(project_id: ProjectId, provider_id: &str) -> ThreadConfig {
         provider_id: provider_id.to_owned(),
         model_id: "fake-fast".to_owned(),
         model_variant: None,
+        agent_id: None,
         runtime_mode: RuntimeMode::Auto,
         worktree: Some(WorktreeInfo {
             path: "/worktrees/demo".to_owned(),
@@ -87,6 +88,21 @@ impl TestRuntime {
     async fn create_thread(&self, project_id: ProjectId, provider_id: &str) -> ThreadId {
         self.orchestrator
             .create_thread(config(project_id, provider_id))
+            .await
+            .unwrap()
+            .thread_id
+    }
+
+    async fn create_thread_with_agent(
+        &self,
+        project_id: ProjectId,
+        provider_id: &str,
+        agent_id: Option<&str>,
+    ) -> ThreadId {
+        let mut thread_config = config(project_id, provider_id);
+        thread_config.agent_id = agent_id.map(str::to_owned);
+        self.orchestrator
+            .create_thread(thread_config)
             .await
             .unwrap()
             .thread_id
@@ -929,4 +945,370 @@ async fn restart_recovers_inflight_provider_run_and_runs_queued_turn() {
     workers2.shutdown().await;
     orchestrator2.shutdown().await.unwrap();
     drop(dir);
+}
+
+fn delegation_block(agent: &str, task: &str) -> String {
+    format!("<rucher-delegation>{{\"agent\":\"{agent}\",\"task\":\"{task}\"}}</rucher-delegation>")
+}
+
+async fn wait_sessions_drained(test: &TestRuntime) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while test.runtime.active_sessions() != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sessions non nettoyées"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn orchestrator_delegates_then_synthesizes() {
+    use rucher_protocol::SubagentStatus;
+
+    let scenario = FakeScenario {
+        turns: vec![
+            FakeTurn {
+                steps: vec![
+                    FakeStep::TextDelta {
+                        text: delegation_block("explorer", "Lister les fichiers"),
+                        delay_ms: 0,
+                    },
+                    FakeStep::Complete {
+                        usage: Some(Usage {
+                            input_tokens: 10,
+                            output_tokens: 4,
+                        }),
+                        delay_ms: 0,
+                    },
+                ],
+            },
+            FakeTurn {
+                steps: vec![
+                    FakeStep::TextDelta {
+                        text: "README.md\nsrc/lib.rs".to_owned(),
+                        delay_ms: 0,
+                    },
+                    FakeStep::Complete {
+                        usage: Some(Usage {
+                            input_tokens: 20,
+                            output_tokens: 5,
+                        }),
+                        delay_ms: 0,
+                    },
+                ],
+            },
+            FakeTurn {
+                steps: vec![
+                    FakeStep::TextDelta {
+                        text: "Synthèse finale".to_owned(),
+                        delay_ms: 0,
+                    },
+                    FakeStep::Complete {
+                        usage: Some(Usage {
+                            input_tokens: 7,
+                            output_tokens: 3,
+                        }),
+                        delay_ms: 0,
+                    },
+                ],
+            },
+        ],
+    };
+    let test = TestRuntime::start(scenario).await;
+    let project_id = test.store.load_projections().await.unwrap().projects[0].id;
+    let thread_id = test
+        .create_thread_with_agent(project_id, "fake", Some("orchestrator"))
+        .await;
+    test.orchestrator
+        .send_message(thread_id, "Quels fichiers existent ?")
+        .await
+        .unwrap();
+
+    let detail = wait_detail(&test.store, thread_id, |detail| {
+        detail.summary.status == ThreadStatus::Idle
+            && detail.runs.len() == 1
+            && detail.runs[0].status == RunStatus::Completed
+            && detail.messages.len() == 2
+    })
+    .await;
+
+    // Un seul run domaine, un seul message assistant final, sans balise brute.
+    assert_eq!(detail.runs.len(), 1);
+    assert_eq!(detail.messages[1].content, "Synthèse finale");
+    assert!(!detail.messages[1].content.contains("<rucher-delegation>"));
+    // Usage agrégé des trois tours (orchestrateur + sous-agent + synthèse).
+    assert_eq!(
+        detail.runs[0].usage,
+        Some(Usage {
+            input_tokens: 37,
+            output_tokens: 12,
+        })
+    );
+
+    assert_eq!(detail.subagents.len(), 1);
+    let subagent = &detail.subagents[0];
+    assert_eq!(subagent.name, "explorer");
+    assert_eq!(subagent.status, SubagentStatus::Completed);
+    assert!(
+        subagent.summary.as_deref().is_some_and(|s| !s.is_empty()),
+        "résumé du sous-agent attendu: {subagent:?}"
+    );
+    assert_eq!(subagent.transcript.len(), 2);
+    assert!(
+        subagent.transcript[0]
+            .content
+            .contains("Lister les fichiers")
+    );
+    assert!(subagent.transcript[1].content.contains("README.md"));
+
+    let stored = test
+        .store
+        .get_meta(format!("provider_session:{thread_id}"))
+        .await
+        .unwrap()
+        .expect("meta provider_session persistée");
+    let stored_value: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(stored_value["providerId"], "fake");
+    assert_eq!(stored_value["agentId"], "orchestrator");
+
+    wait_sessions_drained(&test).await;
+    test.stop_all().await;
+}
+
+#[tokio::test]
+async fn subagent_permission_is_routed_to_the_parent_run() {
+    use rucher_protocol::SubagentStatus;
+
+    let scenario = FakeScenario {
+        turns: vec![
+            FakeTurn {
+                steps: vec![
+                    FakeStep::TextDelta {
+                        text: delegation_block("coder", "Écrire le code"),
+                        delay_ms: 0,
+                    },
+                    FakeStep::Complete {
+                        usage: None,
+                        delay_ms: 0,
+                    },
+                ],
+            },
+            FakeTurn {
+                steps: vec![
+                    FakeStep::PermissionRequest {
+                        id: "p-coder".to_owned(),
+                        tool: "shell".to_owned(),
+                        detail: "cargo test".to_owned(),
+                        delay_ms: 0,
+                    },
+                    FakeStep::TextDelta {
+                        text: "code écrit".to_owned(),
+                        delay_ms: 0,
+                    },
+                    FakeStep::Complete {
+                        usage: None,
+                        delay_ms: 0,
+                    },
+                ],
+            },
+            FakeTurn {
+                steps: vec![
+                    FakeStep::TextDelta {
+                        text: "Synthèse après code".to_owned(),
+                        delay_ms: 0,
+                    },
+                    FakeStep::Complete {
+                        usage: None,
+                        delay_ms: 0,
+                    },
+                ],
+            },
+        ],
+    };
+    let test = TestRuntime::start(scenario).await;
+    let project_id = test.store.load_projections().await.unwrap().projects[0].id;
+    let thread_id = test
+        .create_thread_with_agent(project_id, "fake", Some("orchestrator"))
+        .await;
+    test.orchestrator
+        .send_message(thread_id, "Fais le code puis vérifie")
+        .await
+        .unwrap();
+
+    let waiting = wait_detail(&test.store, thread_id, |detail| {
+        detail.summary.status == ThreadStatus::WaitingPermission
+            && detail.pending_permissions.len() == 1
+    })
+    .await;
+    let permission = waiting.pending_permissions[0].clone();
+    assert!(
+        permission.detail.starts_with("[coder]"),
+        "détail préfixé attendu: {}",
+        permission.detail
+    );
+
+    test.orchestrator
+        .respond_permission(thread_id, permission.id, PermissionDecision::AllowOnce)
+        .await
+        .unwrap();
+
+    let detail = wait_detail(&test.store, thread_id, |detail| {
+        detail.summary.status == ThreadStatus::Idle
+            && detail.runs.iter().all(|run| run.status.is_terminal())
+            && detail.messages.len() == 2
+    })
+    .await;
+    assert_eq!(detail.runs.len(), 1);
+    assert_eq!(detail.runs[0].status, RunStatus::Completed);
+    assert_eq!(detail.messages[1].content, "Synthèse après code");
+    assert!(detail.pending_permissions.is_empty());
+    assert_eq!(detail.subagents.len(), 1);
+    assert_eq!(detail.subagents[0].name, "coder");
+    assert_eq!(detail.subagents[0].status, SubagentStatus::Completed);
+
+    wait_sessions_drained(&test).await;
+    test.stop_all().await;
+}
+
+#[tokio::test]
+async fn non_delegating_agent_output_is_not_parsed() {
+    let block = delegation_block("explorer", "Ne doit pas être exécuté");
+    let scenario = FakeScenario {
+        turns: vec![FakeTurn {
+            steps: vec![
+                FakeStep::TextDelta {
+                    text: block.clone(),
+                    delay_ms: 0,
+                },
+                FakeStep::Complete {
+                    usage: None,
+                    delay_ms: 0,
+                },
+            ],
+        }],
+    };
+    let test = TestRuntime::start(scenario).await;
+    let project_id = test.store.load_projections().await.unwrap().projects[0].id;
+    let thread_id = test
+        .create_thread_with_agent(project_id, "fake", Some("coder"))
+        .await;
+    test.orchestrator
+        .send_message(thread_id, "Montre un exemple")
+        .await
+        .unwrap();
+
+    let detail = wait_detail(&test.store, thread_id, |detail| {
+        detail.summary.status == ThreadStatus::Idle
+            && detail.runs.iter().all(|run| run.status.is_terminal())
+            && detail.messages.len() == 2
+    })
+    .await;
+    assert!(detail.subagents.is_empty());
+    assert_eq!(detail.messages[1].content, block);
+    test.stop_all().await;
+}
+
+#[tokio::test]
+async fn plan_and_available_commands_are_persisted_and_notified() {
+    use rucher_protocol::{PlanEntry, PlanEntryStatus, ProviderCommand};
+
+    let plan = vec![
+        PlanEntry {
+            content: "Analyser le code".to_owned(),
+            status: PlanEntryStatus::Completed,
+            priority: None,
+        },
+        PlanEntry {
+            content: "Corriger le bug".to_owned(),
+            status: PlanEntryStatus::InProgress,
+            priority: Some("high".to_owned()),
+        },
+    ];
+    let commands = vec![
+        ProviderCommand {
+            name: "compact".to_owned(),
+            description: "Résumer la conversation".to_owned(),
+            input_hint: Some("<instructions>".to_owned()),
+        },
+        ProviderCommand {
+            name: "help".to_owned(),
+            description: "Afficher l'aide".to_owned(),
+            input_hint: None,
+        },
+    ];
+    let scenario = FakeScenario {
+        turns: vec![FakeTurn {
+            steps: vec![
+                FakeStep::Plan {
+                    entries: plan.clone(),
+                    delay_ms: 0,
+                },
+                FakeStep::AvailableCommands {
+                    commands: commands.clone(),
+                    delay_ms: 0,
+                },
+                FakeStep::TextDelta {
+                    text: "fait".to_owned(),
+                    delay_ms: 0,
+                },
+                FakeStep::Complete {
+                    usage: None,
+                    delay_ms: 0,
+                },
+            ],
+        }],
+    };
+    let test = TestRuntime::start(scenario).await;
+    let mut rx = test.orchestrator.subscribe();
+    let project_id = test.store.load_projections().await.unwrap().projects[0].id;
+    let thread_id = test.create_thread(project_id, "fake").await;
+    test.orchestrator
+        .send_message(thread_id, "Va")
+        .await
+        .unwrap();
+
+    let plan_note = wait_for(&mut rx, |notification| {
+        notification.method == NotificationMethod::PlanUpdated
+    })
+    .await;
+    let plan_payload = plan_note
+        .params_as::<rucher_protocol::PlanUpdated>()
+        .unwrap();
+    assert_eq!(plan_payload.thread_id, thread_id);
+    assert_eq!(plan_payload.entries, plan);
+
+    let commands_note = wait_for(&mut rx, |notification| {
+        notification.method == NotificationMethod::AvailableCommandsUpdated
+    })
+    .await;
+    let commands_payload = commands_note
+        .params_as::<rucher_protocol::AvailableCommandsUpdated>()
+        .unwrap();
+    assert_eq!(commands_payload.thread_id, thread_id);
+    assert_eq!(commands_payload.commands, commands);
+
+    // Persistés : relus via meta et via le détail du thread.
+    let detail = wait_detail(&test.store, thread_id, |detail| {
+        detail.summary.status == ThreadStatus::Idle && detail.plan == plan
+    })
+    .await;
+    assert_eq!(detail.available_commands, commands);
+    let stored_plan = test
+        .store
+        .get_meta(format!("thread_plan:{thread_id}"))
+        .await
+        .unwrap()
+        .expect("meta thread_plan persistée");
+    let parsed_plan: Vec<PlanEntry> = serde_json::from_str(&stored_plan).unwrap();
+    assert_eq!(parsed_plan, plan);
+    let stored_commands = test
+        .store
+        .get_meta(format!("thread_commands:{thread_id}"))
+        .await
+        .unwrap()
+        .expect("meta thread_commands persistée");
+    let parsed_commands: Vec<ProviderCommand> = serde_json::from_str(&stored_commands).unwrap();
+    assert_eq!(parsed_commands, commands);
+    test.stop_all().await;
 }

@@ -136,6 +136,7 @@ fn thread_summary() -> ThreadSummary {
         provider_id: "fake".to_owned(),
         model_id: "fake-fast".to_owned(),
         model_variant: None,
+        agent_id: None,
         runtime_mode: RuntimeMode::Auto,
         status: ThreadStatus::Running,
         worktree: Some(WorktreeInfo {
@@ -188,6 +189,8 @@ fn thread_detail() -> ThreadDetail {
         checkpoints: vec![checkpoint()],
         queue: Vec::new(),
         subagents: Vec::new(),
+        plan: Vec::new(),
+        available_commands: Vec::new(),
     }
 }
 
@@ -271,6 +274,7 @@ fn all_protocol_types_round_trip() {
         provider_id: "fake".to_owned(),
         model_id: "fake-fast".to_owned(),
         model_variant: None,
+        agent_id: None,
         runtime_mode: RuntimeMode::Auto,
         use_worktree: true,
         reuse_worktree_path: None,
@@ -646,9 +650,24 @@ fn v2_types_and_methods_round_trip() {
         Method::SettingsGet,
         Method::SettingsUpdate,
         Method::AgentRestartSession,
+        Method::AgentList,
     ] {
         assert_eq!(Method::from_name(method.as_str()), method);
     }
+    assert_eq!(Method::AgentList.as_str(), "agent.list");
+    assert_eq!(rucher_protocol::ORCHESTRATOR_AGENT_ID, "orchestrator");
+    assert_round_trip(&rucher_protocol::AgentListResult {
+        agents: vec![rucher_protocol::AgentInfo {
+            id: "orchestrator".to_owned(),
+            name: "Orchestrator".to_owned(),
+            description: "Agent de base".to_owned(),
+            provider_id: None,
+            model_id: None,
+            model_variant: None,
+            runtime_mode: None,
+            delegates: true,
+        }],
+    });
     assert!(method_names::ALL.contains(&method_names::THREAD_UPDATE));
     assert!(notification_names::ALL.contains(&notification_names::TERMINAL_OUTPUT));
     assert_round_trip(&RuntimeMode::AutoAcceptEdits);
@@ -658,6 +677,7 @@ fn v2_types_and_methods_round_trip() {
         provider_id: Some("fake".to_owned()),
         model_id: Some("fake-fast".to_owned()),
         model_variant: Some("default".to_owned()),
+        agent_id: None,
         runtime_mode: Some(RuntimeMode::FullAccess),
     });
     assert_round_trip(&ThreadOrganizeParams {
@@ -751,6 +771,165 @@ fn v2_types_and_methods_round_trip() {
         summary: Some("analyse".to_owned()),
         transcript: Vec::new(),
     });
+    // Nouveaux types : plan, commandes, export et opérations fs.
+    assert_eq!(rucher_protocol::DEFAULT_THREAD_TITLE, "Nouveau thread");
+    assert_round_trip(&PlanEntry {
+        content: "Étape 1".to_owned(),
+        status: PlanEntryStatus::Pending,
+        priority: Some("high".to_owned()),
+    });
+    assert_round_trip(&PlanEntry {
+        content: "Étape 2".to_owned(),
+        status: PlanEntryStatus::InProgress,
+        priority: None,
+    });
+    let plan_json = serde_json::to_value(PlanEntry {
+        content: "x".to_owned(),
+        status: PlanEntryStatus::Completed,
+        priority: None,
+    })
+    .unwrap();
+    assert_eq!(plan_json["status"], "completed");
+    let default_entry: PlanEntry = serde_json::from_value(json!({"content": "x"})).unwrap();
+    assert_eq!(default_entry.status, PlanEntryStatus::Pending);
+    assert_round_trip(&ProviderCommand {
+        name: "compact".to_owned(),
+        description: "Résumer".to_owned(),
+        input_hint: Some("<instructions>".to_owned()),
+    });
+    assert_round_trip(&ExportFormat::Markdown);
+    assert_round_trip(&ExportFormat::Json);
+    assert_eq!(
+        serde_json::to_value(ExportFormat::Markdown).unwrap(),
+        json!("markdown")
+    );
+    assert_round_trip(&FileSearchMatch {
+        path: "src/lib.rs".to_owned(),
+        line_number: 3,
+        column: 5,
+        line: "foo bar".to_owned(),
+    });
+    let mut detailed = thread_detail();
+    detailed.plan = vec![PlanEntry {
+        content: "Étape".to_owned(),
+        status: PlanEntryStatus::Completed,
+        priority: None,
+    }];
+    detailed.available_commands = vec![ProviderCommand {
+        name: "help".to_owned(),
+        description: String::new(),
+        input_hint: None,
+    }];
+    assert_round_trip(&detailed);
+    assert_round_trip(&ThreadExportParams {
+        thread_id: thread_id(),
+        format: ExportFormat::Json,
+    });
+    assert_round_trip(&ThreadExportResult {
+        format: ExportFormat::Markdown,
+        filename: "thread.md".to_owned(),
+        content: "# Titre".to_owned(),
+    });
+    assert_round_trip(&FsMkdirParams {
+        thread_id: thread_id(),
+        path: "src/nouveau".to_owned(),
+    });
+    assert_round_trip(&FsMkdirResult {
+        path: "src/nouveau".to_owned(),
+    });
+    assert_round_trip(&FsRenameParams {
+        thread_id: thread_id(),
+        path: "a.txt".to_owned(),
+        new_path: "b.txt".to_owned(),
+    });
+    assert_round_trip(&FsRenameResult {
+        from: "a.txt".to_owned(),
+        to: "b.txt".to_owned(),
+    });
+    assert_round_trip(&FsMoveParams {
+        thread_id: thread_id(),
+        from: "a.txt".to_owned(),
+        to: "dossier/b.txt".to_owned(),
+    });
+    assert_round_trip(&FsMoveResult {
+        from: "a.txt".to_owned(),
+        to: "dossier/b.txt".to_owned(),
+    });
+    assert_round_trip(&FsDeleteParams {
+        thread_id: thread_id(),
+        path: "a.txt".to_owned(),
+        recursive: true,
+    });
+    assert_round_trip(&FsDeleteResult {
+        path: "a.txt".to_owned(),
+    });
+    assert_round_trip(&FsSearchParams {
+        thread_id: thread_id(),
+        query: "foo".to_owned(),
+        path: Some("src".to_owned()),
+        case_sensitive: Some(false),
+        regex: false,
+        max_results: Some(10),
+    });
+    let search_defaults: FsSearchParams =
+        serde_json::from_value(json!({"threadId": thread_id(), "query": "foo"})).unwrap();
+    assert!(search_defaults.regex);
+    assert_eq!(search_defaults.case_sensitive, None);
+    assert_round_trip(&FsSearchResult {
+        matches: vec![FileSearchMatch {
+            path: "a.txt".to_owned(),
+            line_number: 1,
+            column: 1,
+            line: "foo".to_owned(),
+        }],
+        truncated: true,
+        files_scanned: 4,
+    });
+    assert_round_trip(&PlanUpdated {
+        thread_id: thread_id(),
+        entries: vec![PlanEntry {
+            content: "Étape".to_owned(),
+            status: PlanEntryStatus::Pending,
+            priority: None,
+        }],
+    });
+    assert_round_trip(&AvailableCommandsUpdated {
+        thread_id: thread_id(),
+        commands: vec![ProviderCommand {
+            name: "help".to_owned(),
+            description: "Aide".to_owned(),
+            input_hint: None,
+        }],
+    });
+    for method in [
+        Method::ThreadExport,
+        Method::FsMkdir,
+        Method::FsRename,
+        Method::FsMove,
+        Method::FsDelete,
+        Method::FsSearch,
+    ] {
+        assert_eq!(Method::from_name(method.as_str()), method);
+        assert!(method_names::ALL.contains(&method.as_str()));
+    }
+    assert_eq!(Method::ThreadExport.as_str(), "thread.export");
+    assert_eq!(Method::FsMkdir.as_str(), "fs.mkdir");
+    assert_eq!(Method::FsRename.as_str(), "fs.rename");
+    assert_eq!(Method::FsMove.as_str(), "fs.move");
+    assert_eq!(Method::FsDelete.as_str(), "fs.delete");
+    assert_eq!(Method::FsSearch.as_str(), "fs.search");
+    for note in [
+        NotificationMethod::PlanUpdated,
+        NotificationMethod::AvailableCommandsUpdated,
+    ] {
+        assert_eq!(NotificationMethod::from_name(note.as_str()), note);
+        assert!(notification_names::ALL.contains(&note.as_str()));
+    }
+    assert_eq!(NotificationMethod::PlanUpdated.as_str(), "plan.updated");
+    assert_eq!(
+        NotificationMethod::AvailableCommandsUpdated.as_str(),
+        "available_commands.updated"
+    );
 }
 
 /// Parseur d'enveloppes JSON-RPC : entrées aléatoires/mutées ne doivent jamais

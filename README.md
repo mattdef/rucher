@@ -83,10 +83,13 @@ Prérequis : Rust stable `1.99.1` (épinglé par `rust-toolchain.toml` et lu par
 
 ## État / limites connues
 
-- Version `0.2.0` : protocole v2, TUI parité cœur, providers ACP (OpenCode, Mistral Vibe,
+- Version `0.3.0` : protocole v2, TUI parité cœur, providers ACP (OpenCode, Mistral Vibe,
   Google Antigravity via `agy acp`) et Codex avec catalogue dynamique, sous-agents et stderr
   dans l'activité, rollback conversationnel natif Codex, rewind ACP par reconstruction de
   contexte borné, terminal PTY serveur.
+- Agents spécialisés natifs : catalogue intégré (dont `orchestrator` délégant), configuration
+  `[agents.<id>]`, orchestration par délégation dans le superviseur provider — voir
+  [docs/config.md#agents-spécialisés](docs/config.md#agents-spécialisés).
 - Expérience : streaming throttlé (deltas bufferisés au tick 120 ms + cache Markdown par
   run), ouverture externe des fichiers (`o` dans le panneau Fichiers), aide contextuelle et
   rechargement à chaud de `theme.toml`/`keybindings.toml`, `rucher setup` (config

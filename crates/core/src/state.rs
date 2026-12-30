@@ -30,6 +30,8 @@ pub struct ThreadConfig {
     pub model_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_variant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     pub runtime_mode: RuntimeMode,
     /// Worktree Git associé (créé par le serveur avant l'émission de l'événement).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,6 +113,7 @@ impl ThreadState {
                 provider_id,
                 model_id,
                 model_variant,
+                agent_id,
                 runtime_mode,
                 ..
             } => {
@@ -119,6 +122,7 @@ impl ThreadState {
                     config.provider_id = provider_id.clone();
                     config.model_id = model_id.clone();
                     config.model_variant = model_variant.clone();
+                    config.agent_id = agent_id.clone();
                     config.runtime_mode = *runtime_mode;
                 }
             }

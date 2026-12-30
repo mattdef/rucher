@@ -16,6 +16,7 @@ fn config() -> ThreadConfig {
         provider_id: "fake".to_owned(),
         model_id: "fake-fast".to_owned(),
         model_variant: None,
+        agent_id: None,
         runtime_mode: RuntimeMode::Auto,
         worktree: Some(WorktreeInfo {
             path: "/tmp/rucher/worktrees/test".to_owned(),
@@ -1241,4 +1242,85 @@ fn events_and_effects_serialize_with_stable_tags() {
     assert_eq!(back, effects[0]);
     assert_eq!(effects[0].kind(), "captureCheckpoint");
     assert_eq!(effects[0].thread_id(), harness.state.id.unwrap());
+}
+
+fn update_agent(
+    harness: &mut Harness,
+    agent_id: Option<String>,
+) -> Result<Vec<Event>, DomainError> {
+    harness.try_execute(Command::UpdateThread {
+        title: None,
+        provider_id: None,
+        model_id: None,
+        model_variant: None,
+        runtime_mode: None,
+        agent_id,
+    })
+}
+
+#[test]
+fn agent_id_empty_is_rejected_on_create_and_update() {
+    let mut blank = config();
+    blank.agent_id = Some("   ".to_owned());
+    let err = decide(
+        &ThreadState::new(),
+        Command::CreateThread { config: blank },
+        &CommandContext::new(START),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        DomainError::InvalidConfig("agentId must not be empty".to_owned())
+    );
+
+    let mut harness = Harness::with_thread();
+    assert_eq!(
+        update_agent(&mut harness, Some(String::new())).unwrap_err(),
+        DomainError::InvalidConfig("agentId must not be empty".to_owned())
+    );
+    // L'échec ne modifie pas l'état.
+    assert_eq!(harness.state.config.as_ref().unwrap().agent_id, None);
+}
+
+#[test]
+fn update_thread_sets_agent_id_and_apply_updates_config() {
+    let mut harness = Harness::with_thread();
+    let events = update_agent(&mut harness, Some("  orchestrator  ".to_owned())).unwrap();
+    assert!(matches!(
+        events.as_slice(),
+        [Event::ThreadUpdated { agent_id: Some(id), .. }] if id == "orchestrator"
+    ));
+    assert_eq!(
+        harness.state.config.as_ref().unwrap().agent_id.as_deref(),
+        Some("orchestrator")
+    );
+
+    // `None` = inchangé : aucun événement si rien d'autre ne change.
+    let events = update_agent(&mut harness, None).unwrap();
+    assert!(events.is_empty());
+    assert_eq!(
+        harness.state.config.as_ref().unwrap().agent_id.as_deref(),
+        Some("orchestrator")
+    );
+
+    // Même valeur après trim : no-op.
+    let events = update_agent(&mut harness, Some("orchestrator".to_owned())).unwrap();
+    assert!(events.is_empty());
+}
+
+#[test]
+fn thread_updated_event_serializes_agent_id_in_camel_case() {
+    let mut harness = Harness::with_thread();
+    let events = update_agent(&mut harness, Some("explorer".to_owned())).unwrap();
+    let value = serde_json::to_value(&events[0]).unwrap();
+    assert_eq!(value["type"], "threadUpdated");
+    assert_eq!(value["agentId"], "explorer");
+    let back: Event = serde_json::from_value(value).unwrap();
+    assert_eq!(back, events[0]);
+
+    // Un ancien événement sans `agentId` reste déserialisable (agent None).
+    let mut legacy: serde_json::Value = serde_json::to_value(&events[0]).unwrap();
+    legacy.as_object_mut().unwrap().remove("agentId");
+    let back: Event = serde_json::from_value(legacy).unwrap();
+    assert!(matches!(back, Event::ThreadUpdated { agent_id: None, .. }));
 }

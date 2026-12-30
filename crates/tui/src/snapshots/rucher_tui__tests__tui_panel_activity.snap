@@ -7,15 +7,15 @@ expression: render_snapshot(&mut app)
 │   Actifs · 1               │ │ ● Vous                                     │ │  Tout   Outils   Erreurs   3           │
 │ ▎ ○ Thread de test         │ │ ▎ Ajoute un test                           │ │                                        │
 │                            │ │                                            │ │ ▎ Outil        outil edit_file         │
-│                            │ │ ✦ Assistant   120↓ 48↑                     │ │ (call-1) démarré : src/lib.rs          │
-│                            │ │   Test ajouté.                             │ │   Erreur       erreur simulée          │
+│                            │ │   ⚙ Sous-agents                            │ │ (call-1) démarré : src/lib.rs          │
+│                            │ │   ✓ explorer  terminé — analyse terminée   │ │   Erreur       erreur simulée          │
 │                            │ │                                            │ │   Checkpoint   Checkpoint enregistré   │
+│                            │ │ ✦ Assistant   120↓ 48↑                     │ │                                        │
+│                            │ │   Test ajouté.                             │ │                                        │
+│                            │ │                                            │ │                                        │
 │                            │ │   ╭─ rust ────────────────────────         │ │                                        │
 │                            │ │   │ assert!(true);                         │ │                                        │
 │                            │ │   ╰───────────────────────────────         │ │                                        │
-│                            │ │                                            │ │                                        │
-│                            │ │                                            │ │                                        │
-│                            │ │                                            │ │                                        │
 │                            │ │                                            │ │                                        │
 │                            │ │                                            │ │                                        │
 │                            │ │                                            │ │                                        │

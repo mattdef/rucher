@@ -33,9 +33,15 @@ pub mod method_names {
     pub const THREAD_COMMIT: &str = "thread.commit";
     pub const THREAD_PUSH: &str = "thread.push";
     pub const THREAD_PR: &str = "thread.pr";
+    pub const THREAD_EXPORT: &str = "thread.export";
     pub const FS_LIST: &str = "fs.list";
     pub const FS_READ: &str = "fs.read";
     pub const FS_WRITE: &str = "fs.write";
+    pub const FS_MKDIR: &str = "fs.mkdir";
+    pub const FS_RENAME: &str = "fs.rename";
+    pub const FS_MOVE: &str = "fs.move";
+    pub const FS_DELETE: &str = "fs.delete";
+    pub const FS_SEARCH: &str = "fs.search";
     pub const TERMINAL_LIST: &str = "terminal.list";
     pub const TERMINAL_CREATE: &str = "terminal.create";
     pub const TERMINAL_INPUT: &str = "terminal.input";
@@ -44,6 +50,7 @@ pub mod method_names {
     pub const SETTINGS_GET: &str = "settings.get";
     pub const SETTINGS_UPDATE: &str = "settings.update";
     pub const AGENT_RESTART_SESSION: &str = "agent.restartSession";
+    pub const AGENT_LIST: &str = "agent.list";
     pub const ACTIVITY_LIST: &str = "activity.list";
 
     /// Toutes les méthodes connues, dans l'ordre de déclaration.
@@ -77,9 +84,15 @@ pub mod method_names {
         THREAD_COMMIT,
         THREAD_PUSH,
         THREAD_PR,
+        THREAD_EXPORT,
         FS_LIST,
         FS_READ,
         FS_WRITE,
+        FS_MKDIR,
+        FS_RENAME,
+        FS_MOVE,
+        FS_DELETE,
+        FS_SEARCH,
         TERMINAL_LIST,
         TERMINAL_CREATE,
         TERMINAL_INPUT,
@@ -88,6 +101,7 @@ pub mod method_names {
         SETTINGS_GET,
         SETTINGS_UPDATE,
         AGENT_RESTART_SESSION,
+        AGENT_LIST,
         ACTIVITY_LIST,
     ];
 }
@@ -106,6 +120,8 @@ pub mod notification_names {
     pub const TERMINAL_EXITED: &str = "terminal.exited";
     pub const SUBAGENT_UPDATED: &str = "subagent.updated";
     pub const SERVER_STOPPING: &str = "server.stopping";
+    pub const PLAN_UPDATED: &str = "plan.updated";
+    pub const AVAILABLE_COMMANDS_UPDATED: &str = "available_commands.updated";
 
     /// Toutes les notifications connues, dans l'ordre de déclaration.
     pub const ALL: &[&str] = &[
@@ -121,6 +137,8 @@ pub mod notification_names {
         TERMINAL_EXITED,
         SUBAGENT_UPDATED,
         SERVER_STOPPING,
+        PLAN_UPDATED,
+        AVAILABLE_COMMANDS_UPDATED,
     ];
 }
 
@@ -156,9 +174,15 @@ pub enum Method {
     ThreadCommit,
     ThreadPush,
     ThreadPr,
+    ThreadExport,
     FsList,
     FsRead,
     FsWrite,
+    FsMkdir,
+    FsRename,
+    FsMove,
+    FsDelete,
+    FsSearch,
     TerminalList,
     TerminalCreate,
     TerminalInput,
@@ -167,6 +191,7 @@ pub enum Method {
     SettingsGet,
     SettingsUpdate,
     AgentRestartSession,
+    AgentList,
     ActivityList,
     Unknown(String),
 }
@@ -204,9 +229,15 @@ impl Method {
             method_names::THREAD_COMMIT => Self::ThreadCommit,
             method_names::THREAD_PUSH => Self::ThreadPush,
             method_names::THREAD_PR => Self::ThreadPr,
+            method_names::THREAD_EXPORT => Self::ThreadExport,
             method_names::FS_LIST => Self::FsList,
             method_names::FS_READ => Self::FsRead,
             method_names::FS_WRITE => Self::FsWrite,
+            method_names::FS_MKDIR => Self::FsMkdir,
+            method_names::FS_RENAME => Self::FsRename,
+            method_names::FS_MOVE => Self::FsMove,
+            method_names::FS_DELETE => Self::FsDelete,
+            method_names::FS_SEARCH => Self::FsSearch,
             method_names::TERMINAL_LIST => Self::TerminalList,
             method_names::TERMINAL_CREATE => Self::TerminalCreate,
             method_names::TERMINAL_INPUT => Self::TerminalInput,
@@ -215,6 +246,7 @@ impl Method {
             method_names::SETTINGS_GET => Self::SettingsGet,
             method_names::SETTINGS_UPDATE => Self::SettingsUpdate,
             method_names::AGENT_RESTART_SESSION => Self::AgentRestartSession,
+            method_names::AGENT_LIST => Self::AgentList,
             method_names::ACTIVITY_LIST => Self::ActivityList,
             other => Self::Unknown(other.to_owned()),
         }
@@ -252,9 +284,15 @@ impl Method {
             Self::ThreadCommit => method_names::THREAD_COMMIT,
             Self::ThreadPush => method_names::THREAD_PUSH,
             Self::ThreadPr => method_names::THREAD_PR,
+            Self::ThreadExport => method_names::THREAD_EXPORT,
             Self::FsList => method_names::FS_LIST,
             Self::FsRead => method_names::FS_READ,
             Self::FsWrite => method_names::FS_WRITE,
+            Self::FsMkdir => method_names::FS_MKDIR,
+            Self::FsRename => method_names::FS_RENAME,
+            Self::FsMove => method_names::FS_MOVE,
+            Self::FsDelete => method_names::FS_DELETE,
+            Self::FsSearch => method_names::FS_SEARCH,
             Self::TerminalList => method_names::TERMINAL_LIST,
             Self::TerminalCreate => method_names::TERMINAL_CREATE,
             Self::TerminalInput => method_names::TERMINAL_INPUT,
@@ -263,6 +301,7 @@ impl Method {
             Self::SettingsGet => method_names::SETTINGS_GET,
             Self::SettingsUpdate => method_names::SETTINGS_UPDATE,
             Self::AgentRestartSession => method_names::AGENT_RESTART_SESSION,
+            Self::AgentList => method_names::AGENT_LIST,
             Self::ActivityList => method_names::ACTIVITY_LIST,
             Self::Unknown(name) => name.as_str(),
         }
@@ -303,6 +342,8 @@ pub enum NotificationMethod {
     TerminalExited,
     SubagentUpdated,
     ServerStopping,
+    PlanUpdated,
+    AvailableCommandsUpdated,
     Unknown(String),
 }
 
@@ -322,6 +363,8 @@ impl NotificationMethod {
             notification_names::TERMINAL_EXITED => Self::TerminalExited,
             notification_names::SUBAGENT_UPDATED => Self::SubagentUpdated,
             notification_names::SERVER_STOPPING => Self::ServerStopping,
+            notification_names::PLAN_UPDATED => Self::PlanUpdated,
+            notification_names::AVAILABLE_COMMANDS_UPDATED => Self::AvailableCommandsUpdated,
             other => Self::Unknown(other.to_owned()),
         }
     }
@@ -341,6 +384,8 @@ impl NotificationMethod {
             Self::TerminalExited => notification_names::TERMINAL_EXITED,
             Self::SubagentUpdated => notification_names::SUBAGENT_UPDATED,
             Self::ServerStopping => notification_names::SERVER_STOPPING,
+            Self::PlanUpdated => notification_names::PLAN_UPDATED,
+            Self::AvailableCommandsUpdated => notification_names::AVAILABLE_COMMANDS_UPDATED,
             Self::Unknown(name) => name.as_str(),
         }
     }

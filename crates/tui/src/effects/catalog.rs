@@ -88,6 +88,32 @@ pub(super) fn apply_catalog(app: &mut App, fetch: CatalogFetch) {
                             })
                         })
                         .unwrap_or(0);
+                    // Modèle/variant configurés de l'agent sélectionné (si
+                    // présents dans le catalogue chargé) priment sur la
+                    // préservation ci-dessus. Le mode n'est jamais touché ici.
+                    if let Some(agent) = app.agents.get(app.new_thread.agent).cloned() {
+                        let mut model_changed = false;
+                        if let Some(model_id) = agent.model_id.as_deref()
+                            && let Some(index) = app
+                                .new_thread_models
+                                .iter()
+                                .position(|model| model.id == model_id)
+                        {
+                            model_changed = index != app.new_thread.model;
+                            app.new_thread.model = index;
+                        }
+                        let agent_variant = agent.model_variant.as_deref().and_then(|variant| {
+                            let choices = app.variant_choices();
+                            choices
+                                .iter()
+                                .position(|(candidate, _)| candidate.as_deref() == Some(variant))
+                        });
+                        match agent_variant {
+                            Some(index) => app.new_thread.variant = index,
+                            None if model_changed => app.new_thread.variant = 0,
+                            None => {}
+                        }
+                    }
                 }
                 Ok(_) => {
                     let message =

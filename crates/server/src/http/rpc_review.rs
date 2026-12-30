@@ -25,6 +25,12 @@ pub(super) fn handles(method: &Method) -> bool {
             | Method::ThreadPush
             | Method::ThreadPr
             | Method::ActivityList
+            | Method::ThreadExport
+            | Method::FsMkdir
+            | Method::FsRename
+            | Method::FsMove
+            | Method::FsDelete
+            | Method::FsSearch
     )
 }
 
@@ -95,6 +101,7 @@ pub(super) async fn dispatch(
                 provider_id: source.summary.provider_id.clone(),
                 model_id: source.summary.model_id.clone(),
                 model_variant: source.summary.model_variant.clone(),
+                agent_id: source.summary.agent_id.clone(),
                 runtime_mode: source.summary.runtime_mode,
                 worktree,
                 conversation_rollback,
@@ -164,10 +171,14 @@ pub(super) async fn dispatch(
             // 2) Rollback conversationnel provider AVANT la restauration des
             //    fichiers (même ordre que `VcsExecutor::rollback`) : son
             //    échec ne doit pas laisser les fichiers déjà restaurés.
+            // Un thread piloté par un agent délégant n'a pas de rollback
+            // conversationnel natif (plusieurs tours provider par run) : il
+            // passe par la reconstruction de contexte (handoff) ci-dessous.
             let native_rollback = state
                 .registry
                 .get(&detail.summary.provider_id)
-                .is_some_and(|provider| provider.info().capabilities.conversation_rollback);
+                .is_some_and(|provider| provider.info().capabilities.conversation_rollback)
+                && !agent_delegates(state, detail.summary.agent_id.as_deref());
             if let Some(provider) = state.registry.get(&detail.summary.provider_id)
                 && native_rollback
             {
@@ -516,6 +527,89 @@ pub(super) async fn dispatch(
                 )
                 .await
                 .map_err(vcs_error)?;
+            to_value(&result)
+        }
+        Method::ThreadExport => {
+            check_scopes(scopes, Scopes::READ)?;
+            let params: ThreadExportParams = parse_params(request)?;
+            let detail = thread_detail(state, params.thread_id).await?;
+            let project = state
+                .store
+                .get_project(detail.summary.project_id)
+                .await
+                .map_err(store_error)?;
+            let activity = state
+                .store
+                .list_activity(Some(params.thread_id), None)
+                .await
+                .map_err(store_error)?;
+            let result =
+                crate::export::export_thread(&detail, project.as_ref(), &activity, params.format);
+            to_value(&result)
+        }
+        Method::FsMkdir => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: FsMkdirParams = parse_params(request)?;
+            let root = thread_workspace(state, params.thread_id).await?;
+            let path = tokio::task::spawn_blocking(move || fs_ops::create_dir(&root, &params.path))
+                .await
+                .map_err(|err| blocking_join_error("fs.mkdir", err))?
+                .map_err(|err| protocol_error(ErrorCode::InvalidParams, err))?;
+            to_value(&FsMkdirResult { path })
+        }
+        Method::FsRename => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: FsRenameParams = parse_params(request)?;
+            let root = thread_workspace(state, params.thread_id).await?;
+            let (from, to) = tokio::task::spawn_blocking(move || {
+                fs_ops::rename_entry(&root, &params.path, &params.new_path)
+            })
+            .await
+            .map_err(|err| blocking_join_error("fs.rename", err))?
+            .map_err(|err| protocol_error(ErrorCode::InvalidParams, err))?;
+            to_value(&FsRenameResult { from, to })
+        }
+        Method::FsMove => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: FsMoveParams = parse_params(request)?;
+            let root = thread_workspace(state, params.thread_id).await?;
+            let (from, to) = tokio::task::spawn_blocking(move || {
+                fs_ops::move_entry(&root, &params.from, &params.to)
+            })
+            .await
+            .map_err(|err| blocking_join_error("fs.move", err))?
+            .map_err(|err| protocol_error(ErrorCode::InvalidParams, err))?;
+            to_value(&FsMoveResult { from, to })
+        }
+        Method::FsDelete => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: FsDeleteParams = parse_params(request)?;
+            let root = thread_workspace(state, params.thread_id).await?;
+            let path = tokio::task::spawn_blocking(move || {
+                fs_ops::delete_entry(&root, &params.path, params.recursive)
+            })
+            .await
+            .map_err(|err| blocking_join_error("fs.delete", err))?
+            .map_err(|err| protocol_error(ErrorCode::InvalidParams, err))?;
+            to_value(&FsDeleteResult { path })
+        }
+        Method::FsSearch => {
+            check_scopes(scopes, Scopes::READ)?;
+            let params: FsSearchParams = parse_params(request)?;
+            let root = thread_workspace(state, params.thread_id).await?;
+            let result = tokio::task::spawn_blocking(move || {
+                fs_ops::search_files(
+                    &root,
+                    &params.query,
+                    params.path.as_deref(),
+                    params.case_sensitive,
+                    params.regex,
+                    params.max_results.unwrap_or(200) as usize,
+                )
+            })
+            .await
+            .map_err(|err| blocking_join_error("fs.search", err))?
+            .map_err(|err| protocol_error(ErrorCode::InvalidParams, err))?;
             to_value(&result)
         }
         Method::ActivityList => {

@@ -35,6 +35,7 @@ fn config(project_id: ProjectId) -> ThreadConfig {
         provider_id: "fake".to_owned(),
         model_id: "fake-fast".to_owned(),
         model_variant: Some("high".to_owned()),
+        agent_id: None,
         runtime_mode: RuntimeMode::Auto,
         worktree: Some(WorktreeInfo {
             path: "/worktrees/demo".to_owned(),
@@ -267,6 +268,237 @@ async fn migration_from_v2_adds_model_variant_without_losing_threads() {
         .unwrap();
     assert_eq!(title, "ancien");
     assert_eq!(variant, None);
+}
+
+#[tokio::test]
+async fn migration_from_v5_adds_agent_id_without_losing_threads() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    let thread_id = ThreadId::new();
+    let project_id = ProjectId::new();
+    {
+        let conn = raw_connection(&path);
+        conn.execute_batch(&format!(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                provider_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                runtime_mode TEXT NOT NULL,
+                worktree_path TEXT,
+                branch TEXT,
+                conversation_rollback INTEGER NOT NULL DEFAULT 0,
+                active_run_id TEXT,
+                archived INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                model_variant TEXT,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                settled INTEGER NOT NULL DEFAULT 0,
+                snoozed_until INTEGER,
+                last_read_at INTEGER,
+                unread INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO threads
+                (id, project_id, title, provider_id, model_id, runtime_mode, created_at, updated_at)
+            VALUES ('{thread_id}', '{project_id}', 'ancien v5', 'fake', 'fake-fast', 'auto', 1, 1);
+            CREATE TABLE runs (
+                id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL, error TEXT,
+                usage_input INTEGER, usage_output INTEGER, created_at INTEGER NOT NULL,
+                started_at INTEGER, finished_at INTEGER, queue_position INTEGER
+            );
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, role TEXT NOT NULL,
+                content TEXT NOT NULL, usage_input INTEGER, usage_output INTEGER,
+                created_at INTEGER NOT NULL, attachments TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE permissions (
+                id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT NOT NULL,
+                tool TEXT NOT NULL, detail TEXT NOT NULL, risk TEXT, created_at INTEGER NOT NULL
+            );
+            CREATE TABLE checkpoints (
+                id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT NOT NULL,
+                git_ref TEXT NOT NULL, commit_hash TEXT NOT NULL, created_at INTEGER NOT NULL
+            );
+            CREATE TABLE subagents (
+                id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, parent_run_id TEXT,
+                name TEXT NOT NULL, status TEXT NOT NULL, summary TEXT,
+                transcript TEXT NOT NULL DEFAULT '[]', updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE projects (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE,
+                created_at INTEGER NOT NULL, is_git INTEGER NOT NULL DEFAULT 1
+            );
+            PRAGMA user_version = 5;"
+        ))
+        .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    let conn = raw_connection(&path);
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, schema::LATEST_SCHEMA_VERSION);
+    let agent_id: Option<String> = conn
+        .query_row(
+            "SELECT agent_id FROM threads WHERE id = ?1",
+            [thread_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(agent_id, None);
+    drop(conn);
+
+    let detail = store
+        .load_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .expect("thread migré");
+    assert_eq!(detail.summary.title, "ancien v5");
+    assert_eq!(detail.summary.agent_id, None);
+    let states = store.load_thread_states().await.unwrap();
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0].config.as_ref().unwrap().agent_id, None);
+}
+
+#[tokio::test]
+async fn thread_with_agent_id_persists_after_commit_and_reload() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    let store = Store::open(&path).unwrap();
+    let project = new_project("/repos/agent");
+    store.insert_project(project.clone()).await.unwrap();
+
+    let mut thread_config = config(project.id);
+    thread_config.agent_id = Some("orchestrator".to_owned());
+    let ctx = CommandContext::new(T0);
+    let events = decide(
+        &ThreadState::new(),
+        Command::CreateThread {
+            config: thread_config,
+        },
+        &ctx,
+    )
+    .unwrap();
+    let thread_id = match &events[0] {
+        Event::ThreadCreated { thread_id, .. } => *thread_id,
+        other => panic!("événement inattendu: {other:?}"),
+    };
+    store
+        .commit(
+            CommitBatch::new(thread_id, T0)
+                .with_events(events.clone())
+                .with_effects(effects_for(&events)),
+        )
+        .await
+        .unwrap();
+    let detail = store
+        .load_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .expect("thread créé");
+    assert_eq!(detail.summary.agent_id.as_deref(), Some("orchestrator"));
+    assert_eq!(
+        store.load_thread_states().await.unwrap()[0]
+            .config
+            .as_ref()
+            .unwrap()
+            .agent_id
+            .as_deref(),
+        Some("orchestrator")
+    );
+    drop(store);
+
+    let reopened = Store::open(&path).unwrap();
+    let detail = reopened
+        .load_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .expect("thread relu après réouverture");
+    assert_eq!(detail.summary.agent_id.as_deref(), Some("orchestrator"));
+    let states = reopened.load_thread_states().await.unwrap();
+    assert_eq!(
+        states[0].config.as_ref().unwrap().agent_id.as_deref(),
+        Some("orchestrator")
+    );
+}
+
+#[tokio::test]
+async fn upsert_subagent_ne_resurrecte_pas_un_statut_terminal() {
+    use rucher_protocol::{SubagentInfo, SubagentStatus};
+
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(db_path(&dir)).unwrap();
+    let project = new_project("/repos/subagent-guard");
+    store.insert_project(project.clone()).await.unwrap();
+    let harness = Harness::create(store.clone(), project.id).await;
+    let thread_id = harness.thread_id;
+    let run_id = RunId::new();
+    let base = SubagentInfo {
+        id: "rucher-guard-1".to_owned(),
+        parent_run_id: Some(run_id),
+        name: "explorer".to_owned(),
+        status: SubagentStatus::Running,
+        summary: Some("en cours".to_owned()),
+        transcript: Vec::new(),
+    };
+    store
+        .upsert_subagent(thread_id, base.clone(), T0)
+        .await
+        .unwrap();
+
+    let mut completed = base.clone();
+    completed.status = SubagentStatus::Completed;
+    completed.summary = Some("terminé".to_owned());
+    store
+        .upsert_subagent(thread_id, completed, T0 + 1)
+        .await
+        .unwrap();
+
+    // Une mise à jour tardive `running` ne doit pas ressusciter le sous-agent.
+    let mut late_running = base;
+    late_running.summary = Some("résurrection".to_owned());
+    store
+        .upsert_subagent(thread_id, late_running, T0 + 2)
+        .await
+        .unwrap();
+
+    let detail = store
+        .load_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .expect("thread");
+    assert_eq!(detail.subagents.len(), 1);
+    assert_eq!(detail.subagents[0].status, SubagentStatus::Completed);
+    assert_eq!(detail.subagents[0].summary.as_deref(), Some("terminé"));
+
+    // Terminal -> même terminal reste possible (mise à jour du résumé).
+    let mut completed_again = detail.subagents[0].clone();
+    completed_again.summary = Some("terminé (revu)".to_owned());
+    store
+        .upsert_subagent(thread_id, completed_again, T0 + 3)
+        .await
+        .unwrap();
+    let detail = store
+        .load_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .expect("thread");
+    assert_eq!(detail.subagents[0].status, SubagentStatus::Completed);
+    assert_eq!(
+        detail.subagents[0].summary.as_deref(),
+        Some("terminé (revu)")
+    );
+
+    // `complete_subagents` ne renvoie que les lignes effectivement modifiées.
+    assert!(
+        store
+            .complete_subagents(thread_id, run_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -1104,4 +1336,78 @@ async fn raw_effect_helpers_remain_consistent() {
     );
     assert_eq!(Lane::Provider.to_string(), "provider");
     assert_eq!(Lane::Vcs.to_string(), "vcs");
+}
+
+#[tokio::test]
+async fn plan_and_commands_are_loaded_from_meta() {
+    use rucher_protocol::{PlanEntry, PlanEntryStatus, ProviderCommand};
+
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(db_path(&dir)).unwrap();
+    let project = new_project("/repos/plan-commands");
+    store.insert_project(project.clone()).await.unwrap();
+    let harness = Harness::create(store.clone(), project.id).await;
+    let thread_id = harness.thread_id;
+
+    // Sans meta : listes vides par défaut.
+    let detail = store
+        .load_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .expect("thread");
+    assert!(detail.plan.is_empty());
+    assert!(detail.available_commands.is_empty());
+
+    let plan = vec![
+        PlanEntry {
+            content: "Première étape".to_owned(),
+            status: PlanEntryStatus::Completed,
+            priority: None,
+        },
+        PlanEntry {
+            content: "Deuxième étape".to_owned(),
+            status: PlanEntryStatus::InProgress,
+            priority: Some("high".to_owned()),
+        },
+    ];
+    let commands = vec![ProviderCommand {
+        name: "compact".to_owned(),
+        description: "Résumer la conversation".to_owned(),
+        input_hint: Some("<instructions>".to_owned()),
+    }];
+    store
+        .set_meta(
+            format!("thread_plan:{thread_id}"),
+            serde_json::to_string(&plan).unwrap(),
+        )
+        .await
+        .unwrap();
+    store
+        .set_meta(
+            format!("thread_commands:{thread_id}"),
+            serde_json::to_string(&commands).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let detail = store
+        .load_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .expect("thread");
+    assert_eq!(detail.plan, plan);
+    assert_eq!(detail.available_commands, commands);
+
+    // JSON invalide dans meta : repli silencieux sur les listes vides.
+    store
+        .set_meta(format!("thread_plan:{thread_id}"), "pas-du-json".to_owned())
+        .await
+        .unwrap();
+    let detail = store
+        .load_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .expect("thread");
+    assert!(detail.plan.is_empty());
+    assert_eq!(detail.available_commands, commands);
 }

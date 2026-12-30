@@ -269,6 +269,17 @@ impl<'a> TranscriptBuilder<'a> {
             }
         }
 
+        let mut subagents_by_run: HashMap<RunId, Vec<&'a SubagentInfo>> = HashMap::new();
+        let mut orphan_subagents: Vec<&'a SubagentInfo> = Vec::new();
+        for subagent in &detail.subagents {
+            match subagent.parent_run_id {
+                Some(run_id) if known_runs.contains_key(&run_id) => {
+                    subagents_by_run.entry(run_id).or_default().push(subagent);
+                }
+                _ => orphan_subagents.push(subagent),
+            }
+        }
+
         let mut tools_by_run: HashMap<RunId, Vec<&'a ActivityEntry>> = HashMap::new();
         let mut orphan_tools: Vec<&'a ActivityEntry> = Vec::new();
         for entry in &app.activity.entries {
@@ -312,16 +323,34 @@ impl<'a> TranscriptBuilder<'a> {
                     } else {
                         &[]
                     };
+                    let subagents = if !app.zen_mode {
+                        subagents_by_run
+                            .get(&run.id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[])
+                    } else {
+                        &[]
+                    };
                     let mut tools_pending = !tools.is_empty();
+                    let mut subagents_pending = !subagents.is_empty();
                     for message in messages {
-                        if tools_pending && message.role != MessageRole::User {
-                            self.push_tools(tools);
-                            tools_pending = false;
+                        if message.role != MessageRole::User {
+                            if tools_pending {
+                                self.push_tools(tools);
+                                tools_pending = false;
+                            }
+                            if subagents_pending {
+                                self.push_subagents(subagents);
+                                subagents_pending = false;
+                            }
                         }
                         self.push_message(message);
                     }
                     if tools_pending {
                         self.push_tools(tools);
+                    }
+                    if subagents_pending {
+                        self.push_subagents(subagents);
                     }
                     self.push_run_activity(run);
                 }
@@ -330,6 +359,9 @@ impl<'a> TranscriptBuilder<'a> {
 
         if app.show_tool_calls && !app.zen_mode && !orphan_tools.is_empty() {
             self.push_tools(&orphan_tools);
+        }
+        if !app.zen_mode && !orphan_subagents.is_empty() {
+            self.push_subagents(&orphan_subagents);
         }
         self.lines
     }
@@ -424,6 +456,66 @@ impl<'a> TranscriptBuilder<'a> {
                 Span::styled("⚙ ", Style::default().fg(theme.accent)),
                 Span::styled(entry.message.clone(), theme.muted_style()),
             ]));
+        }
+    }
+
+    fn push_subagents(&mut self, subagents: &[&SubagentInfo]) {
+        let app = self.app;
+        let theme = &app.theme;
+        if subagents.is_empty() {
+            return;
+        }
+        self.push_blank();
+        const MAX_SUBAGENTS: usize = 30;
+        self.lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled("⚙ ", Style::default().fg(theme.accent)),
+            Span::styled(
+                "Sous-agents",
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        if subagents.len() > MAX_SUBAGENTS {
+            self.lines.push(Line::from(Span::styled(
+                format!(
+                    "  … {} sous-agents plus tôt (panneau Sous-agents)",
+                    subagents.len() - MAX_SUBAGENTS
+                ),
+                theme.muted_style(),
+            )));
+        }
+        for subagent in subagents
+            .iter()
+            .skip(subagents.len().saturating_sub(MAX_SUBAGENTS))
+        {
+            let (icon, label, color) = match subagent.status {
+                SubagentStatus::Running => (spinner(app), "en cours", theme.accent),
+                SubagentStatus::Completed => ("✓", "terminé", theme.success),
+                SubagentStatus::Failed => ("✕", "échoué", theme.error),
+                SubagentStatus::Cancelled => ("○", "annulé", theme.muted),
+            };
+            let mut spans = vec![
+                Span::raw("  "),
+                Span::styled(format!("{icon} "), Style::default().fg(color)),
+                Span::styled(
+                    subagent.name.clone(),
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  {label}"), Style::default().fg(color)),
+            ];
+            let summary: String = subagent
+                .summary
+                .as_deref()
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !summary.is_empty() {
+                let summary = truncate_width(&summary, 120);
+                spans.push(Span::styled(" — ", theme.muted_style()));
+                spans.push(Span::styled(summary, theme.muted_style()));
+            }
+            self.lines.push(Line::from(spans));
         }
     }
 

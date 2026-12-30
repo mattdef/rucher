@@ -10,7 +10,7 @@ mod thread_setup;
 
 use confirm::{handle_commit_key, handle_confirm_key, handle_permission_key};
 use editors::{
-    handle_diff_find_key, handle_rename_key, handle_review_comment_key,
+    handle_diff_find_key, handle_file_prompt_key, handle_rename_key, handle_review_comment_key,
     handle_transcript_search_key,
 };
 use message_actions::handle_message_actions_key;
@@ -44,5 +44,6 @@ pub(super) async fn handle_overlay_key(app: &mut App, key: KeyEvent, client: &Cl
         Overlay::ReviewComment => handle_review_comment_key(app, key, client).await,
         Overlay::DiffFind => handle_diff_find_key(app, key, client).await,
         Overlay::TranscriptSearch => handle_transcript_search_key(app, key, client).await,
+        Overlay::FilePrompt => handle_file_prompt_key(app, key, client).await,
     }
 }

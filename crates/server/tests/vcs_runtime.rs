@@ -136,6 +136,7 @@ async fn fake_run_captures_checkpoint_on_hidden_git_ref() {
                 provider_id: "fake".to_owned(),
                 model_id: "fake-fast".to_owned(),
                 model_variant: None,
+                agent_id: None,
                 runtime_mode: RuntimeMode::Auto,
                 worktree: Some(worktree.clone()),
                 conversation_rollback: true,

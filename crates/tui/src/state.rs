@@ -4,13 +4,15 @@ use std::time::Instant;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use rucher_protocol::{
-    ActivityEntry, ActivityKind, CheckpointId, DeltaKind, DiffScope, DiffSummary, FileContent,
-    FileEntry, MessageAttachment, ModelInfo, ModelVariant, PermissionRequest, Project, ProjectId,
-    ProviderInfo, QueuedTurn, RunId, RuntimeMode, SettingsResult, SubagentInfo, TerminalInfo,
-    ThreadDetail, ThreadId, ThreadSearchResult, ThreadSummary,
+    ActivityEntry, ActivityKind, AgentInfo, CheckpointId, DeltaKind, DiffScope, DiffSummary,
+    FileContent, FileEntry, FileSearchMatch, MessageAttachment, ModelInfo, ModelVariant,
+    PermissionRequest, PlanEntry, Project, ProjectId, ProviderCommand, ProviderInfo, QueuedTurn,
+    RunId, RuntimeMode, SettingsResult, SubagentInfo, TerminalInfo, ThreadDetail, ThreadId,
+    ThreadSearchResult, ThreadSummary,
 };
 
 use crate::keymap::Keymap;
+use crate::notify::NotificationPrefs;
 use crate::selection::{RenderedTextArea, SelectionArea, TextSelection, selection_text};
 use crate::theme::Theme;
 
@@ -32,6 +34,7 @@ pub enum Overlay {
     ReviewComment,
     DiffFind,
     TranscriptSearch,
+    FilePrompt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +175,11 @@ pub enum ConfirmAction {
     CloseTerminal {
         thread_id: ThreadId,
         terminal_id: String,
+    },
+    DeleteFile {
+        thread_id: ThreadId,
+        path: String,
+        recursive: bool,
     },
 }
 
@@ -548,6 +556,22 @@ pub struct FileState {
     pub editing: bool,
     /// Décalage vertical du contenu affiché dans le panneau Fichiers.
     pub scroll: u16,
+    /// Répertoire courant affiché (mis à jour par `load_files`, utilisé pour recharger).
+    pub dir: Option<String>,
+    /// Requête de recherche de code (`/` dans le panneau Fichiers).
+    pub search_input: String,
+    /// La vue de recherche est affichée dans le panneau Fichiers.
+    pub search_active: bool,
+    /// La requête de recherche est en cours de saisie.
+    pub search_editing: bool,
+    /// Résultats de la dernière recherche (`fs.search`).
+    pub search_results: Vec<FileSearchMatch>,
+    /// Résultat sélectionné dans la vue de recherche.
+    pub search_selected: usize,
+    /// Dernière recherche tronquée par le serveur.
+    pub search_truncated: bool,
+    /// Nombre de fichiers scannés par la dernière recherche.
+    pub search_files_scanned: u32,
 }
 
 #[derive(Default)]
@@ -581,9 +605,23 @@ pub struct RenameState {
     pub input: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilePromptAction {
+    NewFolder,
+    Rename { from: String },
+    Move { from: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct FilePromptState {
+    pub action: FilePromptAction,
+    pub input: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ThreadSettingsState {
     pub field: usize,
+    pub agent: usize,
     pub provider: usize,
     pub model: usize,
     pub variant: usize,
@@ -597,6 +635,7 @@ pub struct ThreadSettingsState {
 #[derive(Debug, Clone)]
 pub struct NewThreadState {
     pub project: usize,
+    pub agent: usize,
     pub provider: usize,
     pub model: usize,
     pub variant: usize,
@@ -612,6 +651,7 @@ impl Default for NewThreadState {
     fn default() -> Self {
         Self {
             project: 0,
+            agent: 0,
             provider: 0,
             model: 0,
             variant: 0,
@@ -705,6 +745,7 @@ impl LayoutState {
 /// État de l'application TUI (sans I/O pour le rendu).
 pub struct App {
     pub providers: Vec<ProviderInfo>,
+    pub agents: Vec<AgentInfo>,
     pub projects: Vec<Project>,
     /// Projet dont les threads sont affichés dans la TUI.
     pub current_project_id: Option<ProjectId>,
@@ -712,6 +753,12 @@ pub struct App {
     pub project_selection: usize,
     pub threads: Vec<ThreadSummary>,
     pub detail: Option<ThreadDetail>,
+    /// Dernier plan annoncé par le provider du thread courant.
+    pub plan: Vec<PlanEntry>,
+    /// Dernières commandes annoncées par le provider du thread courant.
+    pub provider_commands: Vec<ProviderCommand>,
+    /// Commandes slash personnalisées (gabarits Markdown locaux).
+    pub templates: Vec<crate::templates::PromptTemplate>,
     pub selected: usize,
     pub marked: HashSet<ThreadId>,
     pub streaming: HashMap<RunId, String>,
@@ -753,6 +800,7 @@ pub struct App {
     pub thread_settings: ThreadSettingsState,
     pub message_actions: MessageActionsState,
     pub rename: RenameState,
+    pub file_prompt: Option<FilePromptState>,
     pub confirm: Option<ConfirmState>,
     pub review_comment: Option<ReviewCommentState>,
     pub toasts: Vec<Toast>,
@@ -762,6 +810,7 @@ pub struct App {
     pub quit: bool,
     pub keymap: Keymap,
     pub theme: Theme,
+    pub notifications: NotificationPrefs,
     pub zen_mode: bool,
     pub show_tool_calls: bool,
     pub show_thinking: bool,
@@ -781,11 +830,15 @@ impl App {
     pub fn new() -> Self {
         Self {
             providers: Vec::new(),
+            agents: Vec::new(),
             projects: Vec::new(),
             current_project_id: None,
             project_selection: 0,
             threads: Vec::new(),
             detail: None,
+            plan: Vec::new(),
+            provider_commands: Vec::new(),
+            templates: Vec::new(),
             selected: 0,
             marked: HashSet::new(),
             streaming: HashMap::new(),
@@ -828,6 +881,7 @@ impl App {
             thread_settings: ThreadSettingsState::default(),
             message_actions: MessageActionsState::default(),
             rename: RenameState::default(),
+            file_prompt: None,
             confirm: None,
             review_comment: None,
             toasts: Vec::new(),
@@ -837,6 +891,13 @@ impl App {
             quit: false,
             keymap: Keymap::load_default(),
             theme: Theme::load_default(),
+            // Bureau désactivé par défaut : les tests unitaires ne doivent
+            // lancer aucune commande système (`run_attach` charge les vraies
+            // préférences via `notify::load()`).
+            notifications: NotificationPrefs {
+                desktop: false,
+                ..Default::default()
+            },
             zen_mode: false,
             show_tool_calls: false,
             show_thinking: false,
@@ -886,6 +947,8 @@ impl App {
         self.search_result = None;
         self.pending_permission = None;
         self.detail = None;
+        self.plan.clear();
+        self.provider_commands.clear();
         self.queue.clear();
         self.queue_selected = 0;
         self.queue_edit_run = None;
@@ -903,6 +966,7 @@ impl App {
         self.terminals = Default::default();
         self.terminals.parsers.clear();
         self.message_actions = MessageActionsState::default();
+        self.file_prompt = None;
         self.checkpoints.selected = 0;
         self.streaming.clear();
         self.thinking.clear();

@@ -1,3 +1,5 @@
+use rucher_protocol::ProviderCommand;
+
 use crate::state::{App, Focus, Overlay, PaletteItem, PaletteItemKind, PaletteMode};
 
 /// Registre central des commandes (source de vérité pour la palette et l'aide).
@@ -32,10 +34,11 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("commit", "Committer les modifications"),
     ("push", "Push de la branche"),
     ("pr", "Créer une pull request"),
+    ("export", "Exporter le thread (Markdown/JSON)"),
     ("refresh", "Recharger projets / providers / threads"),
     (
         "search",
-        "Rechercher dans le projet courant (threads & messages)",
+        "Rechercher dans tous les projets (threads & messages)",
     ),
     ("search-transcript", "Rechercher dans le transcript"),
     ("rename", "Renommer le thread"),
@@ -63,8 +66,10 @@ pub enum SlashAction {
     Command(&'static str),
     /// Panneau Diff, avec le périmètre passé en argument.
     Diff,
-    /// Recherche dans le projet courant, avec la requête passée en argument.
+    /// Recherche dans tous les projets, avec la requête passée en argument.
     Search,
+    /// Export du thread courant, format passé en argument (`json` ou Markdown).
+    Export,
 }
 
 /// Définition d'une commande slash reconnue dans le composer.
@@ -197,7 +202,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         "search",
         &[],
         Some("<requête>"),
-        "Rechercher dans le projet courant",
+        "Rechercher dans tous les projets",
         SlashAction::Search,
     ),
     slash(
@@ -220,6 +225,13 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         None,
         "Basculer le mode Zen",
         SlashAction::Command("toggle-zen"),
+    ),
+    slash(
+        "export",
+        &[],
+        Some("[md|json]"),
+        "Exporter le thread (Markdown/JSON)",
+        SlashAction::Export,
     ),
 ];
 
@@ -245,6 +257,34 @@ pub fn slash_menu_query(app: &App) -> Option<&str> {
     slash_query(&app.composer.text)
 }
 
+/// Origine d'une suggestion du menu slash (priorité décroissante dans cet ordre).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlashSource {
+    Builtin,
+    Template,
+    Provider,
+}
+
+impl SlashSource {
+    fn order(self) -> u8 {
+        match self {
+            Self::Builtin => 0,
+            Self::Template => 1,
+            Self::Provider => 2,
+        }
+    }
+}
+
+/// Suggestion présentée dans le menu slash du composer (type possédé, toutes sources).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashSuggestion {
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub args: Option<String>,
+    pub description: String,
+    pub source: SlashSource,
+}
+
 fn slash_match_rank(name: &str, needle: &str) -> Option<u8> {
     if needle.is_empty() {
         return Some(0);
@@ -263,24 +303,112 @@ fn slash_match_rank(name: &str, needle: &str) -> Option<u8> {
     }
 }
 
-/// Commandes slash correspondant à la requête, triées par pertinence puis ordre du registre.
-pub fn slash_suggestions(query: &str) -> Vec<&'static SlashCommand> {
+/// Normalise un nom de commande slash : trim, `/` initial toléré, minuscules.
+fn normalize_slash_name(name: &str) -> String {
+    name.trim().trim_start_matches('/').trim().to_lowercase()
+}
+
+/// Suggestions du menu slash pour la requête : commandes intégrées, gabarits
+/// locaux et commandes du provider, filtrées/triées par pertinence
+/// (exact/préfixe/contient/fuzzy), dédupliquées par nom avec priorité
+/// Builtin > Template > Provider, puis triées par (rang, ordre source, index).
+pub fn slash_suggestions(app: &App, query: &str) -> Vec<SlashSuggestion> {
     let needle = query.trim().trim_start_matches('/').to_lowercase();
-    let mut matches: Vec<(u8, usize, &'static SlashCommand)> = SLASH_COMMANDS
-        .iter()
-        .enumerate()
-        .filter_map(|(index, command)| {
-            let mut best = slash_match_rank(command.name, &needle);
-            for alias in command.aliases {
-                if let Some(rank) = slash_match_rank(alias, &needle) {
-                    best = Some(best.map_or(rank, |current| current.min(rank)));
-                }
+    // (rang, ordre source, index, suggestion) ; collectés dans l'ordre de priorité.
+    let mut candidates: Vec<(u8, u8, usize, SlashSuggestion)> = Vec::new();
+    for (index, command) in SLASH_COMMANDS.iter().enumerate() {
+        let mut best = slash_match_rank(command.name, &needle);
+        for alias in command.aliases {
+            if let Some(rank) = slash_match_rank(alias, &needle) {
+                best = Some(best.map_or(rank, |current| current.min(rank)));
             }
-            best.map(|rank| (rank, index, command))
-        })
+        }
+        if let Some(rank) = best {
+            candidates.push((
+                rank,
+                SlashSource::Builtin.order(),
+                index,
+                SlashSuggestion {
+                    name: command.name.to_owned(),
+                    aliases: command
+                        .aliases
+                        .iter()
+                        .map(|alias| alias.to_string())
+                        .collect(),
+                    args: command.args.map(str::to_owned),
+                    description: command.description.to_owned(),
+                    source: SlashSource::Builtin,
+                },
+            ));
+        }
+    }
+    for (index, template) in app.templates.iter().enumerate() {
+        if let Some(rank) = slash_match_rank(&template.name, &needle) {
+            candidates.push((
+                rank,
+                SlashSource::Template.order(),
+                index,
+                SlashSuggestion {
+                    name: template.name.clone(),
+                    aliases: Vec::new(),
+                    args: template.argument_hint.clone(),
+                    description: template.description.clone(),
+                    source: SlashSource::Template,
+                },
+            ));
+        }
+    }
+    for (index, command) in app.provider_commands.iter().enumerate() {
+        let name = command
+            .name
+            .trim()
+            .trim_start_matches('/')
+            .trim()
+            .to_owned();
+        if let Some(rank) = slash_match_rank(&name, &needle) {
+            candidates.push((
+                rank,
+                SlashSource::Provider.order(),
+                index,
+                SlashSuggestion {
+                    name,
+                    aliases: Vec::new(),
+                    args: command.input_hint.clone(),
+                    description: command.description.clone(),
+                    source: SlashSource::Provider,
+                },
+            ));
+        }
+    }
+    // Déduplication par nom (insensible à la casse) : la collecte suit déjà
+    // l'ordre de priorité, le premier candidat retenu gagne.
+    let mut seen = std::collections::HashSet::new();
+    let mut retained: Vec<(u8, u8, usize, SlashSuggestion)> = candidates
+        .into_iter()
+        .filter(|(_, _, _, suggestion)| seen.insert(suggestion.name.to_lowercase()))
         .collect();
-    matches.sort_by_key(|(rank, index, _)| (*rank, *index));
-    matches.into_iter().map(|(_, _, command)| command).collect()
+    retained.sort_by_key(|(rank, order, index, _)| (*rank, *order, *index));
+    retained
+        .into_iter()
+        .map(|(_, _, _, suggestion)| suggestion)
+        .collect()
+}
+
+/// Retrouve un gabarit par son nom (insensible à la casse, `/` initial toléré).
+pub fn find_template<'a>(app: &'a App, name: &str) -> Option<&'a crate::templates::PromptTemplate> {
+    let needle = normalize_slash_name(name);
+    app.templates
+        .iter()
+        .find(|template| normalize_slash_name(&template.name) == needle)
+}
+
+/// Retrouve une commande du provider par son nom (insensible à la casse,
+/// `/` initial toléré, dans la requête comme dans le nom annoncé).
+pub fn find_provider_command<'a>(app: &'a App, name: &str) -> Option<&'a ProviderCommand> {
+    let needle = normalize_slash_name(name);
+    app.provider_commands
+        .iter()
+        .find(|command| normalize_slash_name(&command.name) == needle)
 }
 
 /// Retrouve une commande slash par son nom ou un alias (avec ou sans `/`).
@@ -349,26 +477,43 @@ pub fn palette_items(app: &App) -> Vec<PaletteItem> {
             if !query.is_empty() {
                 items.push(PaletteItem {
                     label: format!(
-                        "Rechercher dans le projet courant : « {} »",
+                        "Rechercher dans tous les projets : « {} »",
                         app.palette.query.trim()
                     ),
-                    detail: "recherche projet".to_owned(),
+                    detail: "recherche globale".to_owned(),
                     kind: PaletteItemKind::SearchAll(app.palette.query.trim().to_owned()),
                 });
             }
         }
         PaletteMode::Search => {
             if let Some(result) = &app.search_result {
-                for hit in &result.hits {
-                    let title = app
+                // Résumé d'un thread de résultat : d'abord ceux de la recherche
+                // (tous projets), puis ceux du projet courant.
+                let summary_for = |thread_id: rucher_protocol::ThreadId| {
+                    result
                         .threads
                         .iter()
-                        .find(|thread| thread.id == hit.thread_id)
+                        .find(|thread| thread.id == thread_id)
+                        .or_else(|| app.threads.iter().find(|thread| thread.id == thread_id))
+                };
+                let project_label = |project_id: rucher_protocol::ProjectId| {
+                    app.projects
+                        .iter()
+                        .find(|project| project.id == project_id)
+                        .map(|project| project.name.clone())
+                };
+                for hit in &result.hits {
+                    let summary = summary_for(hit.thread_id);
+                    let title = summary
                         .map(|thread| thread.title.clone())
                         .unwrap_or_else(|| hit.thread_id.to_string());
+                    let detail = match summary.and_then(|thread| project_label(thread.project_id)) {
+                        Some(project) => format!("{:?} · {project}", hit.kind),
+                        None => format!("{:?}", hit.kind),
+                    };
                     items.push(PaletteItem {
                         label: format!("{title} — {}", hit.snippet),
-                        detail: format!("{:?}", hit.kind),
+                        detail,
                         kind: PaletteItemKind::SearchHit(hit.thread_id, hit.message_id),
                     });
                 }
@@ -376,9 +521,13 @@ pub fn palette_items(app: &App) -> Vec<PaletteItem> {
                     if !items.iter().any(|item| {
                         matches!(item.kind, PaletteItemKind::SearchHit(id, _) if id == thread.id)
                     }) {
+                        let detail = match project_label(thread.project_id) {
+                            Some(project) => format!("thread · {project}"),
+                            None => "thread".to_owned(),
+                        };
                         items.push(PaletteItem {
                             label: thread.title.clone(),
-                            detail: "thread".to_owned(),
+                            detail,
                             kind: PaletteItemKind::Thread(thread.id),
                         });
                     }

@@ -228,7 +228,7 @@ pub(super) fn palette_view(app: &mut App) -> OverlayView {
         if items.is_empty() {
             lines.push(Line::from(Span::styled(
                 if app.palette.mode == PaletteMode::Search {
-                    "  Tapez une requête puis Entrée pour rechercher dans le projet courant."
+                    "  Tapez une requête puis Entrée pour rechercher dans tous les projets."
                 } else {
                     "  Aucun résultat"
                 },
@@ -277,7 +277,7 @@ pub(super) fn palette_view(app: &mut App) -> OverlayView {
         let mode_label = if app.palette.mode == PaletteMode::Commands {
             "Palette de commandes"
         } else {
-            "Recherche du projet courant"
+            "Recherche globale"
         };
         OverlayView {
             title: mode_label.to_owned(),

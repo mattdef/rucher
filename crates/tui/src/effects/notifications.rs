@@ -35,6 +35,7 @@ pub(super) async fn handle_notification(
         }
         NotificationMethod::RunCompleted => {
             if let Ok(payload) = notification.params_as::<RunCompleted>() {
+                let notifications = app.notifications;
                 upsert_thread(app, payload.thread.clone());
                 app.streaming.remove(&payload.run.id);
                 app.thinking.remove(&payload.run.id);
@@ -50,6 +51,13 @@ pub(super) async fn handle_notification(
                 } else {
                     notify_bell();
                     app.info(format!("Thread terminé : {}", payload.thread.title));
+                }
+                // Notification bureau des runs longs, même si le thread est
+                // sélectionné (la modale/toast ne suffit pas à attirer l'œil).
+                if crate::notify::should_notify_desktop_run(&notifications, &payload.run) {
+                    let (title, body) =
+                        crate::notify::format_run_notification(&payload.thread.title, &payload.run);
+                    crate::notify::desktop_notification(&title, &body);
                 }
             }
         }
@@ -67,6 +75,20 @@ pub(super) async fn handle_notification(
                         "Permission demandée dans un autre thread ({})",
                         permission.tool
                     ));
+                    if app.notifications.desktop && app.notifications.notify_permission {
+                        let thread_title = app
+                            .threads
+                            .iter()
+                            .find(|thread| thread.id == permission.thread_id)
+                            .map(|thread| thread.title.clone())
+                            .unwrap_or_else(|| permission.thread_id.to_string());
+                        let (title, body) = crate::notify::format_permission_notification(
+                            &thread_title,
+                            &permission.tool,
+                            &permission.detail,
+                        );
+                        crate::notify::desktop_notification(&title, &body);
+                    }
                 }
             }
         }
@@ -163,6 +185,42 @@ pub(super) async fn handle_notification(
         }
         NotificationMethod::ServerStopping => {
             app.info("Serveur en cours d'arrêt.");
+        }
+        NotificationMethod::PlanUpdated => {
+            if let Ok(payload) = notification.params_as::<PlanUpdated>()
+                && (app
+                    .selected_thread()
+                    .is_some_and(|thread| thread.id == payload.thread_id)
+                    || app
+                        .detail
+                        .as_ref()
+                        .is_some_and(|detail| detail.summary.id == payload.thread_id))
+            {
+                app.plan = payload.entries.clone();
+                if let Some(detail) = app.detail.as_mut()
+                    && detail.summary.id == payload.thread_id
+                {
+                    detail.plan = payload.entries;
+                }
+            }
+        }
+        NotificationMethod::AvailableCommandsUpdated => {
+            if let Ok(payload) = notification.params_as::<AvailableCommandsUpdated>()
+                && (app
+                    .selected_thread()
+                    .is_some_and(|thread| thread.id == payload.thread_id)
+                    || app
+                        .detail
+                        .as_ref()
+                        .is_some_and(|detail| detail.summary.id == payload.thread_id))
+            {
+                app.provider_commands = payload.commands.clone();
+                if let Some(detail) = app.detail.as_mut()
+                    && detail.summary.id == payload.thread_id
+                {
+                    detail.available_commands = payload.commands;
+                }
+            }
         }
         NotificationMethod::Unknown(_) => {}
     }

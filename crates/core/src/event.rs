@@ -24,6 +24,8 @@ pub enum Event {
         provider_id: String,
         model_id: String,
         model_variant: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
         runtime_mode: RuntimeMode,
         at: i64,
     },

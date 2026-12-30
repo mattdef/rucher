@@ -132,6 +132,99 @@ pub(super) async fn handle_diff_find_key(app: &mut App, key: KeyEvent, client: &
     let _ = client;
 }
 
+pub(super) async fn handle_file_prompt_key(app: &mut App, key: KeyEvent, client: &Client) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Esc => {
+            app.overlay = Overlay::None;
+            app.file_prompt = None;
+        }
+        KeyCode::Backspace => {
+            if let Some(prompt) = app.file_prompt.as_mut() {
+                prompt.input.pop();
+            }
+        }
+        KeyCode::Char('u') if ctrl => {
+            if let Some(prompt) = app.file_prompt.as_mut() {
+                prompt.input.clear();
+            }
+        }
+        KeyCode::Char(ch) if is_text_input(key.modifiers) => {
+            if let Some(prompt) = app.file_prompt.as_mut() {
+                prompt.input.push(ch);
+            }
+        }
+        KeyCode::Enter => {
+            let input = match app.file_prompt.as_ref() {
+                Some(prompt) => prompt.input.trim().to_owned(),
+                None => {
+                    app.overlay = Overlay::None;
+                    return;
+                }
+            };
+            if input.is_empty() {
+                app.error("Chemin vide");
+                return;
+            }
+            let Some(thread) = app.selected_thread() else {
+                app.error("Aucun thread sélectionné");
+                return;
+            };
+            let Some(state) = app.file_prompt.take() else {
+                app.overlay = Overlay::None;
+                return;
+            };
+            let result = match &state.action {
+                FilePromptAction::NewFolder => {
+                    let params = FsMkdirParams {
+                        thread_id: thread.id,
+                        path: input.clone(),
+                    };
+                    client.call(Method::FsMkdir, params_value(&params)).await
+                }
+                FilePromptAction::Rename { from } => {
+                    let params = FsRenameParams {
+                        thread_id: thread.id,
+                        path: from.clone(),
+                        new_path: input.clone(),
+                    };
+                    client.call(Method::FsRename, params_value(&params)).await
+                }
+                FilePromptAction::Move { from } => {
+                    let params = FsMoveParams {
+                        thread_id: thread.id,
+                        from: from.clone(),
+                        to: input.clone(),
+                    };
+                    client.call(Method::FsMove, params_value(&params)).await
+                }
+            };
+            match result {
+                Ok(_) => {
+                    app.overlay = Overlay::None;
+                    match &state.action {
+                        FilePromptAction::Rename { from } | FilePromptAction::Move { from } => {
+                            adapt_open_file_after_move(app, from, &input);
+                        }
+                        FilePromptAction::NewFolder => {}
+                    }
+                    load_files(app, client, app.files.dir.clone()).await;
+                    app.success(match state.action {
+                        FilePromptAction::NewFolder => "Dossier créé",
+                        FilePromptAction::Rename { .. } => "Renommé",
+                        FilePromptAction::Move { .. } => "Déplacé",
+                    });
+                }
+                Err(err) => {
+                    app.error(format!("Opération fichier échouée: {err}"));
+                    app.file_prompt = Some(state);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(super) async fn handle_transcript_search_key(app: &mut App, key: KeyEvent, client: &Client) {
     match key.code {
         KeyCode::Esc => app.overlay = Overlay::None,

@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 use rucher_protocol::{
-    ModelInfo, PermissionDecision, ProviderInfo, RunId, RuntimeMode, SubagentStatus, ThreadId,
-    Usage,
+    ModelInfo, PermissionDecision, PlanEntry, ProviderCommand, ProviderInfo, RunId, RuntimeMode,
+    SubagentStatus, ThreadId, Usage,
 };
 use tokio::sync::mpsc;
 
@@ -69,6 +69,10 @@ pub enum ProviderEvent {
         status: SubagentStatus,
         summary: Option<String>,
     },
+    /// Plan complet annoncé par le provider (liste possiblement vide : effacement).
+    PlanUpdated { entries: Vec<PlanEntry> },
+    /// Commandes disponibles annoncées par le provider.
+    AvailableCommandsUpdated { commands: Vec<ProviderCommand> },
     /// Ligne de stderr émise par le process provider (diagnostic).
     Stderr(String),
     /// Le process/sous-processus provider s'est arrêté.

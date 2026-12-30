@@ -67,9 +67,9 @@ fn load_thread_row(
 ) -> Result<Option<ThreadRow>, StoreError> {
     let raw = conn
         .query_row(
-            "SELECT id, project_id, title, provider_id, model_id, model_variant, runtime_mode, \
-             worktree_path, branch, conversation_rollback, active_run_id, archived, created_at, \
-             updated_at, pinned, settled, snoozed_until, last_read_at, unread \
+            "SELECT id, project_id, title, provider_id, model_id, model_variant, agent_id, \
+             runtime_mode, worktree_path, branch, conversation_rollback, active_run_id, archived, \
+             created_at, updated_at, pinned, settled, snoozed_until, last_read_at, unread \
              FROM threads WHERE id = ?1",
             params![thread_id.to_string()],
             |row| {
@@ -80,19 +80,20 @@ fn load_thread_row(
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, Option<String>>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, String>(7)?,
                     row.get::<_, Option<String>>(8)?,
-                    row.get::<_, i64>(9)?,
-                    row.get::<_, Option<String>>(10)?,
-                    row.get::<_, i64>(11)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, i64>(10)?,
+                    row.get::<_, Option<String>>(11)?,
                     row.get::<_, i64>(12)?,
                     row.get::<_, i64>(13)?,
                     row.get::<_, i64>(14)?,
                     row.get::<_, i64>(15)?,
-                    row.get::<_, Option<i64>>(16)?,
+                    row.get::<_, i64>(16)?,
                     row.get::<_, Option<i64>>(17)?,
-                    row.get::<_, i64>(18)?,
+                    row.get::<_, Option<i64>>(18)?,
+                    row.get::<_, i64>(19)?,
                 ))
             },
         )
@@ -104,6 +105,7 @@ fn load_thread_row(
         provider_id,
         model_id,
         model_variant,
+        agent_id,
         runtime_mode,
         worktree_path,
         branch,
@@ -128,6 +130,7 @@ fn load_thread_row(
         provider_id,
         model_id,
         model_variant,
+        agent_id,
         runtime_mode: enum_from_db(&runtime_mode)?,
         worktree_path,
         branch,
@@ -317,6 +320,22 @@ fn load_checkpoints(conn: &Connection, thread_id: ThreadId) -> Result<Vec<Checkp
     Ok(checkpoints)
 }
 
+/// Charge une valeur JSON depuis la table `meta` ; repli sur la valeur par
+/// défaut si la clé est absente ou le JSON invalide.
+fn load_meta_json<T: DeserializeOwned + Default>(conn: &Connection, key: &str) -> T {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            rusqlite::params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    raw.and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or_default()
+}
+
 fn build_detail(conn: &Connection, row: ThreadRow) -> Result<ThreadDetail, StoreError> {
     let runs = load_runs(conn, row.id)?;
     let active_run = row
@@ -337,6 +356,7 @@ fn build_detail(conn: &Connection, row: ThreadRow) -> Result<ThreadDetail, Store
         provider_id: row.provider_id,
         model_id: row.model_id,
         model_variant: row.model_variant,
+        agent_id: row.agent_id,
         runtime_mode: row.runtime_mode,
         status,
         worktree,
@@ -363,6 +383,8 @@ fn build_detail(conn: &Connection, row: ThreadRow) -> Result<ThreadDetail, Store
         checkpoints,
         queue,
         subagents: load_subagents(conn, thread_id)?,
+        plan: load_meta_json(conn, &format!("thread_plan:{thread_id}")),
+        available_commands: load_meta_json(conn, &format!("thread_commands:{thread_id}")),
     })
 }
 
@@ -420,7 +442,9 @@ pub(crate) fn upsert_subagent(
          name = CASE WHEN excluded.name <> subagents.id THEN excluded.name ELSE subagents.name END, \
          status = excluded.status, summary = COALESCE(excluded.summary, subagents.summary), \
          transcript = CASE WHEN excluded.transcript <> '[]' THEN excluded.transcript ELSE subagents.transcript END, \
-         updated_at = excluded.updated_at",
+         updated_at = excluded.updated_at \
+         WHERE subagents.thread_id = excluded.thread_id \
+         AND (subagents.status = 'running' OR excluded.status = subagents.status)",
         params![
             subagent.id,
             thread_id.to_string(),
@@ -506,6 +530,7 @@ pub(crate) fn load_thread_states(conn: &Connection) -> Result<Vec<ThreadState>, 
             provider_id: row.provider_id.clone(),
             model_id: row.model_id.clone(),
             model_variant: row.model_variant.clone(),
+            agent_id: row.agent_id.clone(),
             runtime_mode: row.runtime_mode,
             worktree,
             conversation_rollback: row.conversation_rollback,

@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rucher_protocol::{Project, ProjectId};
-use rucher_providers::{ProviderRegistry, ProvidersConfig};
+use rucher_providers::{AgentCatalog, AgentsConfig, ProviderRegistry, ProvidersConfig};
 use rucher_server::{
-    AppState, AuthState, EffectWorker, InstanceLock, Orchestrator, ProviderRuntime, ServerInfo,
-    VcsExecutor, WorkerConfig, now_ms, publish_stopping, read_server_info, serve_with_shutdown,
-    server_json_path, write_server_info,
+    AppState, AuthState, EffectWorker, InstanceLock, NotificationsConfig, Orchestrator,
+    ProviderRuntime, ServerInfo, VcsExecutor, WorkerConfig, now_ms, publish_stopping,
+    read_server_info, serve_with_shutdown, server_json_path, spawn_webhook_dispatcher,
+    write_server_info,
 };
 use rucher_store::{Store, StoreError, database_path, resolve_config_path, resolve_data_dir};
 use rucher_vcs::Vcs;
@@ -56,6 +57,7 @@ struct LocalServer {
     shutdown: CancellationToken,
     admin_token: String,
     info_path: PathBuf,
+    webhook_handle: Option<tokio::task::JoinHandle<()>>,
     _lock: InstanceLock,
 }
 
@@ -66,12 +68,31 @@ async fn start_local_server(
 ) -> Result<LocalServer, Box<dyn Error>> {
     let lock = InstanceLock::acquire(&data_dir)?;
     let config_path = resolve_config_path()?;
-    let providers_config = if config_path.exists() {
-        ProvidersConfig::from_toml_str(&std::fs::read_to_string(&config_path)?)?
+    // Le fichier de configuration est lu une seule fois et parsé pour les
+    // sections `[providers]` comme `[agents.<id>]`.
+    let (providers_config, agents_config, notifications_config) = if config_path.exists() {
+        let source = std::fs::read_to_string(&config_path)?;
+        let notifications_config =
+            NotificationsConfig::from_toml_str(&source).unwrap_or_else(|err| {
+                eprintln!("notifications invalides: {err}");
+                NotificationsConfig::default()
+            });
+        (
+            ProvidersConfig::from_toml_str(&source)?,
+            AgentsConfig::from_toml_str(&source)?,
+            notifications_config,
+        )
     } else {
-        ProvidersConfig::default()
+        (
+            ProvidersConfig::default(),
+            AgentsConfig::default(),
+            NotificationsConfig::default(),
+        )
     };
-    let registry = Arc::new(ProviderRegistry::from_config(&providers_config)?);
+    let agent_catalog = AgentCatalog::from_configs(&agents_config.agents)?;
+    let mut registry = ProviderRegistry::from_config(&providers_config)?;
+    registry.set_agents(agent_catalog);
+    let registry = Arc::new(registry);
     if registry.is_empty() {
         eprintln!(
             "Aucun provider actif : configurez {} ou définissez RUCHER_FAKE_PROVIDER=1.",
@@ -82,6 +103,8 @@ async fn start_local_server(
     let store = Store::open(database_path(&data_dir))?;
     let vcs = Arc::new(Vcs::new(data_dir.join("worktrees")));
     let orchestrator = Orchestrator::start(store.clone()).await?;
+    let webhook_handle =
+        spawn_webhook_dispatcher(orchestrator.clone(), store.clone(), notifications_config);
     let runtime = Arc::new(ProviderRuntime::new(
         registry.clone(),
         orchestrator.clone(),
@@ -142,6 +165,7 @@ async fn start_local_server(
         shutdown,
         admin_token,
         info_path,
+        webhook_handle,
         _lock: lock,
     })
 }
@@ -169,6 +193,7 @@ impl LocalServer {
             vcs_handles,
             shutdown,
             info_path,
+            webhook_handle,
             _lock,
             ..
         } = self;
@@ -205,6 +230,9 @@ impl LocalServer {
         let serve_result = serve_with_shutdown(listener, state, wait_shutdown).await;
         provider_handles.shutdown().await;
         vcs_handles.shutdown().await;
+        if let Some(webhook_handle) = webhook_handle {
+            webhook_handle.abort();
+        }
         let _ = orchestrator.shutdown().await;
         let _ = std::fs::remove_file(&info_path);
         drop(_lock);

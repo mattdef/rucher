@@ -4,20 +4,26 @@
 //! event-sourced et les workers d'effets à deux voies.
 
 mod auth;
+pub mod delegation;
 mod error;
+mod export;
 mod fs_ops;
 mod http;
+mod notifications;
 mod orchestrator;
 mod private_fs;
 mod provider_runtime;
 mod server_info;
 mod terminal;
+mod title;
 mod vcs_runtime;
 mod worker;
 
 pub use auth::{AuthError, AuthState, Scopes};
+pub use delegation::{Delegation, ParsedDelegations, parse_delegations};
 pub use error::OrchestratorError;
 pub use http::{AppState, publish_stopping, router, serve, serve_with_shutdown};
+pub use notifications::{NotificationsConfig, spawn_webhook_dispatcher};
 pub use orchestrator::{Orchestrator, SubmitOutcome};
 pub use private_fs::write_private_file;
 pub use provider_runtime::ProviderRuntime;

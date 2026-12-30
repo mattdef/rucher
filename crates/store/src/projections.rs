@@ -140,13 +140,14 @@ pub(crate) fn apply_event(
             provider_id,
             model_id,
             model_variant,
+            agent_id,
             runtime_mode,
             at,
         } => {
             let mode = enum_to_db(runtime_mode)?;
             let changed = tx.execute(
                 "UPDATE threads SET title = ?2, provider_id = ?3, model_id = ?4, \
-                 model_variant = ?5, runtime_mode = ?6, updated_at = MAX(updated_at, ?7) \
+                 model_variant = ?5, agent_id = ?6, runtime_mode = ?7, updated_at = MAX(updated_at, ?8) \
                  WHERE id = ?1",
                 params![
                     thread_id.to_string(),
@@ -154,6 +155,7 @@ pub(crate) fn apply_event(
                     provider_id,
                     model_id,
                     model_variant,
+                    agent_id,
                     mode,
                     at
                 ],
@@ -289,6 +291,13 @@ pub(crate) fn apply_event(
                         )
                         .optional()?;
                     let cutoff = run_created.unwrap_or(created_at);
+                    // `parent_run_id` n'a pas de FK : supprimer aussi les
+                    // sous-agents des runs effacés par le rewind.
+                    tx.execute(
+                        "DELETE FROM subagents WHERE thread_id = ?1 AND parent_run_id IN \
+                         (SELECT id FROM runs WHERE thread_id = ?1 AND created_at >= ?2)",
+                        params![thread_id.to_string(), cutoff],
+                    )?;
                     tx.execute(
                         "DELETE FROM runs WHERE thread_id = ?1 AND created_at >= ?2",
                         params![thread_id.to_string(), cutoff],
@@ -464,10 +473,10 @@ fn insert_thread(
     };
     tx.execute(
         "INSERT INTO threads \
-         (id, project_id, title, provider_id, model_id, model_variant, runtime_mode, \
+         (id, project_id, title, provider_id, model_id, model_variant, agent_id, runtime_mode, \
           worktree_path, branch, conversation_rollback, active_run_id, archived, created_at, \
           updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 0, ?11, ?11)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, 0, ?12, ?12)",
         params![
             thread_id.to_string(),
             config.project_id.to_string(),
@@ -475,6 +484,7 @@ fn insert_thread(
             config.provider_id,
             config.model_id,
             config.model_variant,
+            config.agent_id,
             runtime_mode,
             worktree_path,
             branch,
@@ -583,6 +593,7 @@ struct ThreadRow {
     provider_id: String,
     model_id: String,
     model_variant: Option<String>,
+    agent_id: Option<String>,
     runtime_mode: RuntimeMode,
     worktree_path: Option<String>,
     branch: Option<String>,
@@ -721,18 +732,46 @@ fn finish_running_subagents(
 ) -> Result<Vec<SubagentInfo>, StoreError> {
     let running = enum_to_db(&SubagentStatus::Running)?;
     let target = enum_to_db(&target)?;
+    // Lignes effectivement modifiées : capturées avant la mise à jour, pour
+    // ne renvoyer (et donc notifier) que les sous-agents qui ont changé.
+    let changed_ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM subagents WHERE thread_id = ?1 AND parent_run_id = ?2 AND status = ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                thread_id.to_string(),
+                parent_run_id.to_string(),
+                running.clone()
+            ],
+            |row| row.get::<_, String>(0),
+        )?;
+        rows.collect::<Result<_, _>>()?
+    };
+    if changed_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0);
     conn.execute(
-        "UPDATE subagents SET status = ?3 WHERE thread_id = ?1 AND parent_run_id = ?2 AND status = ?4",
+        "UPDATE subagents SET status = ?3, updated_at = MAX(updated_at, ?4) \
+         WHERE thread_id = ?1 AND parent_run_id = ?2 AND status = ?5",
         params![
             thread_id.to_string(),
             parent_run_id.to_string(),
             target,
+            now,
             running
         ],
     )?;
     let subagents = load_subagents(conn, thread_id)?;
     Ok(subagents
         .into_iter()
-        .filter(|subagent| subagent.parent_run_id == Some(parent_run_id))
+        .filter(|subagent| {
+            subagent.parent_run_id == Some(parent_run_id)
+                && changed_ids.iter().any(|id| id == &subagent.id)
+        })
         .collect())
 }

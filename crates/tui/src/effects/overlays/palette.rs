@@ -36,7 +36,7 @@ pub(super) async fn handle_palette_key(app: &mut App, key: KeyEvent, client: &Cl
                 }
                 let params = ThreadSearchParams {
                     query,
-                    project_id: app.current_project_id,
+                    project_id: None,
                     include_archived: true,
                     limit: Some(50),
                 };
@@ -66,22 +66,10 @@ pub(super) async fn handle_palette_key(app: &mut App, key: KeyEvent, client: &Cl
                     switch_project(app, client, project_id).await;
                 }
                 PaletteItemKind::Thread(thread_id) => {
-                    if let Some(index) =
-                        app.threads.iter().position(|thread| thread.id == thread_id)
-                    {
-                        select_thread(app, client, index).await;
-                    } else {
-                        load_thread(app, client, thread_id).await;
-                    }
+                    open_palette_thread(app, client, thread_id).await;
                 }
                 PaletteItemKind::SearchHit(thread_id, _) => {
-                    if let Some(index) =
-                        app.threads.iter().position(|thread| thread.id == thread_id)
-                    {
-                        select_thread(app, client, index).await;
-                    } else {
-                        load_thread(app, client, thread_id).await;
-                    }
+                    open_palette_thread(app, client, thread_id).await;
                 }
                 PaletteItemKind::SearchAll(query) => {
                     app.overlay = Overlay::Palette;
@@ -92,5 +80,33 @@ pub(super) async fn handle_palette_key(app: &mut App, key: KeyEvent, client: &Cl
             }
         }
         _ => {}
+    }
+}
+
+/// Ouvre le thread choisi dans la palette (éventuellement d'un autre projet,
+/// via la recherche globale) ; repli sur un chargement direct si le résumé
+/// du thread est introuvable.
+async fn open_palette_thread(app: &mut App, client: &Client, thread_id: ThreadId) {
+    let project_id = app
+        .search_result
+        .as_ref()
+        .and_then(|result| {
+            result
+                .threads
+                .iter()
+                .find(|thread| thread.id == thread_id)
+                .map(|thread| thread.project_id)
+        })
+        .or_else(|| {
+            app.threads
+                .iter()
+                .find(|thread| thread.id == thread_id)
+                .map(|thread| thread.project_id)
+        });
+    match project_id {
+        Some(project_id) => {
+            open_thread_in_project(app, client, project_id, thread_id).await;
+        }
+        None => load_thread(app, client, thread_id).await,
     }
 }

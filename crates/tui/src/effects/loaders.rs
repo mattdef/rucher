@@ -47,6 +47,37 @@ pub(super) async fn switch_project(app: &mut App, client: &Client, project_id: P
     }
 }
 
+/// Ouvre un thread pouvant appartenir à un autre projet que le projet courant
+/// (résultat de recherche globale) : bascule le projet si nécessaire.
+pub(super) async fn open_thread_in_project(
+    app: &mut App,
+    client: &Client,
+    project_id: ProjectId,
+    thread_id: ThreadId,
+) {
+    if app.current_project_id == Some(project_id) {
+        if let Some(index) = app.threads.iter().position(|thread| thread.id == thread_id) {
+            select_thread(app, client, index).await;
+        } else {
+            load_thread(app, client, thread_id).await;
+        }
+        return;
+    }
+    match fetch_project_threads(client, Some(project_id)).await {
+        Ok(threads) => {
+            adopt_project_threads(app, project_id, threads, Some(thread_id));
+            // Le thread cible est sélectionné s'il est présent dans le nouveau
+            // projet ; sinon on le charge directement.
+            load_thread(app, client, thread_id).await;
+            app.overlay = Overlay::None;
+        }
+        Err(err) => {
+            app.overlay = Overlay::None;
+            app.error(format!("Threads du projet indisponibles: {err}"));
+        }
+    }
+}
+
 pub(super) async fn load_thread(
     app: &mut App,
     client: &Client,
@@ -71,6 +102,8 @@ pub(super) async fn load_thread(
                     .checkpoints
                     .selected
                     .min(detail.checkpoints.len().saturating_sub(1));
+                app.plan = detail.plan.clone();
+                app.provider_commands = detail.available_commands.clone();
                 app.detail = Some(detail);
                 if !same_thread {
                     app.transcript.follow = true;
@@ -169,6 +202,7 @@ pub(super) async fn load_files(app: &mut App, client: &Client, path: Option<Stri
         app.error("Aucun thread sélectionné");
         return;
     };
+    let dir = path.clone();
     let params = FsListParams {
         thread_id: thread.id,
         path,
@@ -177,8 +211,15 @@ pub(super) async fn load_files(app: &mut App, client: &Client, path: Option<Stri
         Ok(value) => match serde_json::from_value::<FsListResult>(value) {
             Ok(list) => {
                 app.files.entries = list.entries;
+                app.files.dir = dir;
                 app.files.selected = 0;
                 app.files.scroll = 0;
+                app.files.search_active = false;
+                app.files.search_editing = false;
+                app.files.search_results.clear();
+                app.files.search_selected = 0;
+                app.files.search_truncated = false;
+                app.files.search_files_scanned = 0;
                 app.panel = Panel::Files;
                 app.focus = Focus::Panel;
             }

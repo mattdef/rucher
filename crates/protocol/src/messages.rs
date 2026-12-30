@@ -4,9 +4,10 @@ use crate::PROTOCOL_VERSION;
 use crate::error::{ErrorCode, RpcError};
 use crate::ids::{CheckpointId, MessageId, PermissionId, ProjectId, RunId, ThreadId};
 use crate::types::{
-    ActivityEntry, CommitInfo, DiffScope, DiffSummary, FileEntry, Message, MessageAttachment,
-    ModelInfo, PermissionDecision, PermissionRequest, Project, ProviderInfo, Run, RuntimeMode,
-    SettingsDefaults, SubagentInfo, TerminalInfo, ThreadSummary,
+    ActivityEntry, AgentInfo, CommitInfo, DiffScope, DiffSummary, ExportFormat, FileEntry,
+    FileSearchMatch, Message, MessageAttachment, ModelInfo, PermissionDecision, PermissionRequest,
+    PlanEntry, Project, ProviderCommand, ProviderInfo, Run, RuntimeMode, SettingsDefaults,
+    SubagentInfo, TerminalInfo, ThreadSummary,
 };
 
 // --- initialize -----------------------------------------------------------
@@ -92,6 +93,14 @@ pub struct ProviderModelsResult {
     pub models: Vec<ModelInfo>,
 }
 
+// --- agent.list --------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentListResult {
+    pub agents: Vec<AgentInfo>,
+}
+
 // --- project.add / project.list -------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +134,8 @@ pub struct ThreadCreateParams {
     /// Réutilise un worktree existant (chemin) au lieu d'en créer un nouveau.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reuse_worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +235,8 @@ pub struct ThreadUpdateParams {
     pub model_variant: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_mode: Option<RuntimeMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
 }
 
 // --- thread.organize / search ----------------------------------------------
@@ -459,6 +472,113 @@ pub struct FsWriteResult {
     pub hash: String,
 }
 
+// --- thread.export --------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadExportParams {
+    pub thread_id: ThreadId,
+    #[serde(default)]
+    pub format: ExportFormat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadExportResult {
+    pub format: ExportFormat,
+    pub filename: String,
+    pub content: String,
+}
+
+// --- fs.mkdir / fs.rename / fs.move / fs.delete / fs.search ----------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsMkdirParams {
+    pub thread_id: ThreadId,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsMkdirResult {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsRenameParams {
+    pub thread_id: ThreadId,
+    pub path: String,
+    pub new_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsRenameResult {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsMoveParams {
+    pub thread_id: ThreadId,
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsMoveResult {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsDeleteParams {
+    pub thread_id: ThreadId,
+    pub path: String,
+    #[serde(default)]
+    pub recursive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsDeleteResult {
+    pub path: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsSearchParams {
+    pub thread_id: ThreadId,
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub case_sensitive: Option<bool>,
+    #[serde(default = "default_true")]
+    pub regex: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_results: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsSearchResult {
+    pub matches: Vec<FileSearchMatch>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub files_scanned: u32,
+}
+
 // --- terminal (serveur) ----------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -674,6 +794,22 @@ pub struct QueueUpdated {
 pub struct SubagentUpdated {
     pub thread_id: ThreadId,
     pub subagent: SubagentInfo,
+}
+
+/// Payload de `plan.updated` : dernier plan annoncé par le provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanUpdated {
+    pub thread_id: ThreadId,
+    pub entries: Vec<PlanEntry>,
+}
+
+/// Payload de `available_commands.updated` : commandes annoncées par le provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AvailableCommandsUpdated {
+    pub thread_id: ThreadId,
+    pub commands: Vec<ProviderCommand>,
 }
 
 #[cfg(test)]

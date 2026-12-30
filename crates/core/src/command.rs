@@ -35,6 +35,8 @@ pub enum Command {
         model_id: Option<String>,
         model_variant: Option<Option<String>>,
         runtime_mode: Option<RuntimeMode>,
+        /// `None` = inchangé.
+        agent_id: Option<String>,
     },
     OrganizeThread {
         title: Option<String>,

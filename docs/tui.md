@@ -15,6 +15,8 @@ par la commande palette « Changer de projet courant », les entrées `Projet : 
 palette et `/projet`). Changer de projet recharge ses threads et réinitialise l'état du
 thread précédent ; créer un thread dans un autre projet bascule automatiquement le projet
 courant. Le nom du projet courant est visible dans l'en-tête et la liste des threads.
+Pour un thread piloté par un agent spécialisé, l'en-tête affiche aussi l'**agent**,
+à droite avant le modèle (voir « Agents spécialisés » dans [docs/config.md](config.md)).
 
 ## Saisie et navigation
 
@@ -34,7 +36,7 @@ caractère revient en édition.
 | `Échap` | En édition → navigation · En navigation → effacer le statut / fermer overlay |
 | `F4` puis `↑` / `↓`, `Entrée` | Choisir un thread dans la liste puis ouvrir le composer (`Ctrl+K` permet aussi de chercher un thread) |
 | Souris | Clic sur un thread pour l'ouvrir, clic sur une zone pour lui donner le focus, glisser dans le transcript ou le composer pour sélectionner et copier du texte, molette pour défiler le transcript ou la liste des threads. Panneaux Diff, Fichiers et Activité : clic sur un fichier, le périmètre de diff, une entrée ou un onglet de filtre ; molette pour défiler le diff / le fichier ouvert ou déplacer la sélection |
-| `Ctrl+N` | Nouveau thread (projet courant par défaut, provider, modèle, variant, mode ReadOnly/AutoAcceptEdits/Auto/FullAccess selon le provider, worktree si dépôt Git) |
+| `Ctrl+N` | Nouveau thread (projet courant par défaut, agent spécialisé, provider, modèle, variant, mode ReadOnly/AutoAcceptEdits/Auto/FullAccess selon le provider, worktree si dépôt Git) ; l'agent préremplit provider/modèle/variant/mode selon sa configuration |
 | `Ctrl+P` | Ajouter un projet (chemin d'un dépôt Git ou d'un répertoire local), depuis la TUI principale ou `Ctrl+N` |
 | `Ctrl+E` | Changer de projet courant (sélecteur de projets) |
 | `r` | Recharger projets, providers et threads (navigation) |
@@ -59,6 +61,30 @@ description et leurs alias. La liste se filtre au fur et à mesure de la saisie
 `Tab` complète la commande sélectionnée et `Entrée` l'exécute (ou la complète
 d'abord si la commande tapée est encore incomplète). Le menu se ferme dès que la
 commande est suivie d'un argument (espace) ou avec `Échap`.
+
+Le menu fusionne trois sources (dédoublonnées, priorité built-in > template >
+provider) :
+
+- les commandes intégrées (`/help`, `/diff`, `/model`, `/export [md|json]`, …) ;
+- les **templates Markdown** de `~/.config/rucher/commands/*.md` (suffixe
+  `· template`, voir [docs/config.md](config.md#tui-keybindings-thème-et-templates)) :
+  l'argument est substitué dans `$ARGUMENTS` / `$1..$9` puis le prompt est envoyé ;
+- les **commandes du provider** annoncées par ACP (`available_commands_update`, suffixe
+  `· provider`) : elles sont envoyées telles quelles (`/nom args`) au provider.
+
+### Plan de l'agent
+
+Quand le provider annonce un plan (ACP `plan`, notification `plan.updated`), une
+checklist « Plan » s'affiche au-dessus du composer : `[x]` terminé, `[~]` en cours
+(en gras), `[ ]` en attente, avec compteur `faits/total` (les plans longs sont
+tronqués avec `… +N autre(s)`). Le plan est persisté par thread et rechargé avec lui.
+
+### Recherche globale
+
+La palette (`Ctrl+K`, onglet `Tab` recherche) et `/search <q>` recherchent dans **tous
+les projets** (titres, branches, projets et messages via `thread.search` sans
+`projectId`). Les résultats affichent le projet ; ouvrir un résultat d'un autre projet
+bascule automatiquement le projet courant et sélectionne le thread.
 
 ### Transcript
 
@@ -88,7 +114,13 @@ Le texte du transcript et du composer peut être copié de plusieurs façons :
 - **Diff** : clic sur un fichier pour afficher son patch, clic sur le périmètre en tête pour
   passer au suivant, molette pour défiler.
 - **Fichiers** : clic sur une entrée pour ouvrir un fichier ou entrer dans un dossier ;
-  molette pour déplacer la sélection dans la liste ou défiler le fichier ouvert.
+  molette pour déplacer la sélection dans la liste ou défiler le fichier ouvert. Touche
+  `/` : recherche de code récursive dans le workspace (type ripgrep : regex par défaut,
+  smart-case, dossiers `.git`/`node_modules`/`target` et binaires ignorés) ; `↑`/`↓`
+  sélectionnent un résultat, `Entrée` ouvre le fichier à la ligne, `Échap` revient à la
+  liste. Opérations fichiers : `n` nouveau dossier, `R` renommer, `m` déplacer, `d` /
+  `Suppr` supprimer (confirmation ; dossier = récursif). Toutes passent par `fs.*`
+  (chemins validés dans le workspace).
 - **Activité** : clic sur les onglets `Tout` / `Outils` / `Erreurs` pour filtrer, clic sur
   une entrée outil pour ouvrir son diff, molette pour déplacer la sélection.
 
@@ -97,18 +129,20 @@ Le texte du transcript et du composer peut être copié de plusieurs façons :
 La TUI couvre le cœur du pilotage d'agents :
 
 - **Palette `Ctrl+K`** (commandes, projets, threads du projet courant) et **recherche
-  ciblée `Ctrl+F`** limitée au projet courant (threads, branches, messages via `thread.search`).
+  globale `Ctrl+F`** dans tous les projets (threads, branches, projets, messages via
+  `thread.search` sans `projectId`, bascule de projet à l'ouverture d'un résultat).
 - **Panneaux/onglets** (`F2`/`F3`, `F7`) : Diff, Fichiers, Activité, Terminal serveur,
   Sous-agents, Checkpoints, Paramètres.
-- **Contrôle du thread** : `Ctrl+M` change provider/modèle/variant/mode à chaud
+- **Contrôle du thread** : `Ctrl+M` change agent/provider/modèle/variant/mode à chaud
   (`thread.update`, handoff texte borné si changement de provider) ; `Ctrl+Q` gère la file
   (éditer, supprimer, promouvoir) ; `Ctrl+O` fork/rewind/citation de message ; rollback par
   checkpoint depuis le panneau Checkpoints.
 - **Composer** : rappel du prompt (`↑` vide), stash (`Ctrl+S`), slash commands avec menu
   overlay filtrant en direct au-dessus du composer (`/help`, `/new`, `/projet`, `/diff`,
   `/files`, `/activity`, `/terminal`, `/settings`, `/model`, `/mode`, `/stop`, `/queue`,
-  `/fork`, `/rewind`, `/rollback`, `/search <q>`, etc.), mentions `@fichier`, pièces
-  jointes et citations avec commentaire de revue.
+  `/fork`, `/rewind`, `/rollback`, `/search <q>`, `/export [md|json]`, etc.), templates
+  Markdown personnalisés (`~/.config/rucher/commands/`) et commandes du provider ACP,
+  mentions `@fichier`, pièces jointes et citations avec commentaire de revue.
 - **Revue** : diff par périmètre (`non commité`, `dernier tour`, `branche vs base`, `commit`),
   filtre de diff, commentaires inline, visualiseur/éditeur de fichiers (`fs.*`, conflit par
   hash, chemins validés) et checkpoints/rollback.
@@ -121,8 +155,11 @@ La TUI couvre le cœur du pilotage d'agents :
   redémarrage de session agent).
 - **Personnalisation** : `~/.config/rucher/keybindings.toml` (`[keys] action = "ctrl+k"`),
   `~/.config/rucher/theme.toml` (couleurs), rechargement à chaud des deux fichiers (sans
-  relancer la TUI), respect de `NO_COLOR`, toasts, confirmations et notifications
-  optionnelles (`RUCHER_TUI_BELL=1`).
+  relancer la TUI), `~/.config/rucher/commands/*.md` (templates), respect de `NO_COLOR`,
+  toasts, confirmations et notifications : bureau natives pour les runs longs et
+  permissions (`[notifications]` dans `config.toml`, `RUCHER_TUI_DESKTOP=0` pour
+  désactiver), bip terminal optionnel (`RUCHER_TUI_BELL=1`) et webhooks serveur
+  (Slack/Discord/Telegram/ntfy).
 - **Aide contextuelle** : `?` affiche en tête de l'aide les raccourcis du contexte courant
   (panneau ouvert, liste des threads, transcript, composer), avec les touches effectives
   de `keybindings.toml`, puis la liste complète des actions.
@@ -131,10 +168,10 @@ La TUI couvre le cœur du pilotage d'agents :
 
 | Touche | Action |
 |---|---|
-| `Ctrl+K` / `Ctrl+F` | Palette de commandes / recherche du projet courant |
-| `Ctrl+N` | Nouveau thread (défauts des Paramètres appliqués) |
+| `Ctrl+K` / `Ctrl+F` | Palette de commandes / recherche globale (tous projets) |
+| `Ctrl+N` | Nouveau thread (défauts des Paramètres appliqués, agent spécialisé sélectionnable) |
 | `Ctrl+E` | Changer de projet courant |
-| `Ctrl+M` | Modifier provider / modèle / variant / mode du thread |
+| `Ctrl+M` | Modifier agent / provider / modèle / variant / mode du thread |
 | `Ctrl+Q` | File de messages (éditer / supprimer / promouvoir) |
 | `Ctrl+O` | Actions sur les messages (fork, rewind, citer, copier) |
 | `Ctrl+Y` | Copier le texte du composer |

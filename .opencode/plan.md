@@ -532,3 +532,13 @@ rucher/
 - `project.add` RPC et CLI `rucher project add|list` enregistrent les deux types ; `list` affiche `git`/`local`.
 - Thread sur projet local : provider exécuté directement dans le projet (`use_worktree=false`), `useWorktree=true` refusé avec message explicite ; TUI affiche `[répertoire local]` et désactive worktree ; actions `thread.diff/commit/push/pr` renvoient une erreur claire « thread sans worktree Git » ; checkpoints/rollback réservés aux worktrees Git.
 - Tests : migration/stockage projet local, résolution VCS local/fichier, RPC bout-en-bout projet local (création thread, agent fake, refus worktree, diff indisponible), rendu TUI projet local.
+
+## Lot 2026-12-30 — Titres auto, notifications, templates, plan ACP, recherche code, fs.*, export
+
+- **Titres automatiques** : constante `DEFAULT_THREAD_TITLE = "Nouveau thread"` ; au premier message utilisateur d'un thread encore nommé « Nouveau thread », le serveur dérive un titre (60 chars max) via `organize_thread` avant l'envoi. Un titre explicite n'est jamais écrasé.
+- **Notifications** : config `[notifications]` (desktop, long_run_seconds, notify_permission, slack_url, discord_url, telegram_bot_token/chat_id, ntfy_url/topic/token). Côté TUI : notification bureau native (Windows PowerShell NotifyIcon, macOS osascript, Linux notify-send) + bip existant ; côté serveur : webhooks HTTP (Slack, Discord, Telegram, ntfy) déclenchés sur fin de run long et demandes de permission.
+- **Templates / slash commands** : chargement des fichiers Markdown de `~/.config/rucher/commands/` (frontmatter optionnel `description`/`argument-hint`, corps avec `$ARGUMENTS`/`$1..$9`) ; fusionnés dans le menu slash du composer et exécutés comme prompts.
+- **Plan ACP & commandes provider** : parsing de `plan` et `available_commands_update` dans l'adaptateur ACP → événements provider → persistance meta + notifications `plan.updated`/`available_commands.updated` ; checklist du plan affichée dans la TUI au-dessus du composer et commandes du provider intégrées au menu slash.
+- **Recherche globale & code** : `thread.search` sans `projectId` depuis la palette (tous projets, saut de projet au clic) ; `fs.search` (regex/littéral, smart-case, dossiers ignorés, binaire exclu) dans le panneau Fichiers.
+- **Opérations fichiers** : `fs.mkdir`, `fs.rename`, `fs.move`, `fs.delete` (scope operate, validation workspace, refus liens/racine) + actions dans le panneau Fichiers.
+- **Export** : `thread.export` Markdown/JSON (métadonnées, runs, plan, messages, sous-agents, checkpoints, activité) ; commande `/export [md|json]` qui écrit dans `~/.rucher/exports/`.

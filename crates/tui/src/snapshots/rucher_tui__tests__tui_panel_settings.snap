@@ -7,15 +7,15 @@ expression: render_snapshot(&mut app)
 │   Actifs · 1               │ │ ● Vous                                     │ │ ▎ Suivi par défaut       file          │
 │ ▎ ○ Thread de test         │ │ ▎ Ajoute un test                           │ │ d'attente (queue)                      │
 │                            │ │                                            │ │   Mode par défaut        auto          │
-│                            │ │ ✦ Assistant   120↓ 48↑                     │ │ (sandbox/permissions)                  │
-│                            │ │   Test ajouté.                             │ │   Worktree par défaut    non           │
+│                            │ │   ⚙ Sous-agents                            │ │ (sandbox/permissions)                  │
+│                            │ │   ✓ explorer  terminé — analyse terminée   │ │   Worktree par défaut    non           │
 │                            │ │                                            │ │   Provider par défaut    fake          │
-│                            │ │   ╭─ rust ────────────────────────         │ │   Modèle par défaut      fake-fast     │
+│                            │ │ ✦ Assistant   120↓ 48↑                     │ │   Modèle par défaut      fake-fast     │
+│                            │ │   Test ajouté.                             │ │                                        │
+│                            │ │                                            │ │  Providers                             │
+│                            │ │   ╭─ rust ────────────────────────         │ │    ● fake                              │
 │                            │ │   │ assert!(true);                         │ │                                        │
-│                            │ │   ╰───────────────────────────────         │ │  Providers                             │
-│                            │ │                                            │ │    ● fake                              │
-│                            │ │                                            │ │                                        │
-│                            │ │                                            │ │  Données : C:\Users\demo\.rucher       │
+│                            │ │   ╰───────────────────────────────         │ │  Données : C:\Users\demo\.rucher       │
 │                            │ │                                            │ │  Config  :                             │
 │                            │ │                                            │ │ C:\Users\demo\.config\rucher\config.to │
 │                            │ │                                            │ │ ml                                     │

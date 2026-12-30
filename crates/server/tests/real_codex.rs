@@ -111,6 +111,7 @@ async fn real_codex_run_creates_file_captures_checkpoint_and_commits() {
                 provider_id: "codex".to_owned(),
                 model_id: "codex-default".to_owned(),
                 model_variant: None,
+                agent_id: None,
                 runtime_mode: RuntimeMode::FullAccess,
                 worktree: Some(worktree.clone()),
                 conversation_rollback: true,

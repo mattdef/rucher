@@ -59,7 +59,7 @@ pub(super) async fn handle_add_project_key(app: &mut App, key: KeyEvent, client:
 }
 
 pub(super) async fn handle_new_thread_key(app: &mut App, key: KeyEvent, client: &Client) {
-    const FIELDS: usize = 6;
+    const FIELDS: usize = 7;
     match key.code {
         KeyCode::Esc => {
             app.new_thread.request_id = app.catalog_request_id.wrapping_add(1);
@@ -87,6 +87,35 @@ pub(super) async fn handle_new_thread_key(app: &mut App, key: KeyEvent, client: 
                     }
                 }
                 1 => {
+                    let count = app.agents.len().max(1) as isize;
+                    let next = ((app.new_thread.agent as isize + delta).rem_euclid(count)) as usize;
+                    if next != app.new_thread.agent {
+                        app.new_thread.agent = next;
+                        if let Some(agent) = app.agents.get(next).cloned() {
+                            if let Some(provider_id) = agent.provider_id.as_deref()
+                                && let Some(index) = app
+                                    .providers
+                                    .iter()
+                                    .position(|provider| provider.id == provider_id)
+                            {
+                                app.new_thread.provider = index;
+                                app.new_thread_models.clear();
+                                app.new_thread.model = 0;
+                                app.new_thread.variant = 0;
+                            }
+                            if let Some(mode) = agent.runtime_mode {
+                                let modes = app.provider_modes(app.new_thread.provider);
+                                if modes.contains(&mode) {
+                                    app.new_thread.runtime_mode = mode;
+                                }
+                            }
+                        }
+                        // Toujours recharger le catalogue : `apply_catalog`
+                        // appliquera modèle/variant configurés de l'agent.
+                        request_catalog(app, client, CatalogTarget::NewThread);
+                    }
+                }
+                2 => {
                     let count = app.providers.len().max(1) as isize;
                     let next =
                         ((app.new_thread.provider as isize + delta).rem_euclid(count)) as usize;
@@ -98,7 +127,7 @@ pub(super) async fn handle_new_thread_key(app: &mut App, key: KeyEvent, client: 
                         request_catalog(app, client, CatalogTarget::NewThread);
                     }
                 }
-                2 => {
+                3 => {
                     let count = app.models_for_provider().len().max(1) as isize;
                     let next = ((app.new_thread.model as isize + delta).rem_euclid(count)) as usize;
                     if next != app.new_thread.model {
@@ -106,12 +135,12 @@ pub(super) async fn handle_new_thread_key(app: &mut App, key: KeyEvent, client: 
                         app.new_thread.variant = 0;
                     }
                 }
-                3 => {
+                4 => {
                     let count = app.variant_choices().len().max(1) as isize;
                     app.new_thread.variant =
                         ((app.new_thread.variant as isize + delta).rem_euclid(count)) as usize;
                 }
-                4 => {
+                5 => {
                     let modes = app.provider_modes(app.new_thread.provider);
                     app.new_thread.runtime_mode =
                         cycle_runtime_mode_in(&modes, app.new_thread.runtime_mode, delta);
@@ -177,6 +206,10 @@ pub(super) async fn handle_new_thread_key(app: &mut App, key: KeyEvent, client: 
                 provider_id: provider.id,
                 model_id,
                 model_variant,
+                agent_id: app
+                    .agents
+                    .get(app.new_thread.agent)
+                    .map(|agent| agent.id.clone()),
                 runtime_mode: app.new_thread.runtime_mode,
                 use_worktree: app.new_thread.worktree && project.is_git,
                 reuse_worktree_path,
@@ -230,7 +263,7 @@ pub(super) async fn handle_new_thread_key(app: &mut App, key: KeyEvent, client: 
 }
 
 pub(super) async fn handle_thread_settings_key(app: &mut App, key: KeyEvent, client: &Client) {
-    const FIELDS: usize = 4;
+    const FIELDS: usize = 5;
     match key.code {
         KeyCode::Esc => app.overlay = Overlay::None,
         KeyCode::Tab | KeyCode::Down => {
@@ -243,6 +276,12 @@ pub(super) async fn handle_thread_settings_key(app: &mut App, key: KeyEvent, cli
             let delta: isize = if key.code == KeyCode::Right { 1 } else { -1 };
             match app.thread_settings.field {
                 0 => {
+                    // Agent seul : ne pas écraser provider/modèle/mode.
+                    let count = app.agents.len().max(1) as isize;
+                    app.thread_settings.agent =
+                        ((app.thread_settings.agent as isize + delta).rem_euclid(count)) as usize;
+                }
+                1 => {
                     let count = app.providers.len().max(1) as isize;
                     let next = ((app.thread_settings.provider as isize + delta).rem_euclid(count))
                         as usize;
@@ -254,7 +293,7 @@ pub(super) async fn handle_thread_settings_key(app: &mut App, key: KeyEvent, cli
                         request_catalog(app, client, CatalogTarget::ThreadSettings);
                     }
                 }
-                1 => {
+                2 => {
                     let count = app.settings_models().len().max(1) as isize;
                     let next =
                         ((app.thread_settings.model as isize + delta).rem_euclid(count)) as usize;
@@ -263,7 +302,7 @@ pub(super) async fn handle_thread_settings_key(app: &mut App, key: KeyEvent, cli
                         app.thread_settings.variant = 0;
                     }
                 }
-                2 => {
+                3 => {
                     let count = app.settings_variant_choices().len().max(1) as isize;
                     app.thread_settings.variant =
                         ((app.thread_settings.variant as isize + delta).rem_euclid(count)) as usize;
@@ -301,6 +340,10 @@ pub(super) async fn handle_thread_settings_key(app: &mut App, key: KeyEvent, cli
                 provider_id: Some(provider.id.clone()),
                 model_id: Some(model_id),
                 model_variant: Some(variant.unwrap_or_else(|| "default".to_owned())),
+                agent_id: app
+                    .agents
+                    .get(app.thread_settings.agent)
+                    .map(|agent| agent.id.clone()),
                 runtime_mode: Some(app.thread_settings.runtime_mode),
             };
             match client

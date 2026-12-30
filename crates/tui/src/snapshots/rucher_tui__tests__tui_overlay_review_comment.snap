@@ -7,14 +7,14 @@ expression: render_snapshot(&mut app)
 │   Actifs · 1               │ │ ● Vous                                                                                │
 │ ▎ ○ Thread de test         │ │ ▎ Ajoute un test                                                                      │
 │                            │ │                                                                                       │
+│                            │ │   ⚙ Sous-agents                                                                       │
+│                            │ │   ✓ explorer  terminé — analyse terminée                                              │
+│                            │ │                                                                                       │
 │                            │ │ ✦ Assistant   120↓ 48↑                                                                │
 │                            │ │   Test ajouté.                                                                        │
 │                            │ │                                                                                       │
 │                            │ │   ╭─ rust ────────────────────────                                                    │
 │                            │ │   │ assert!(true);                                                                    │
-│                            │ │   ╰───────────────────────────────                                                    │
-│                            │ │                                                                                       │
-│                            │ │                                                                                       │
 │                      ╭ Commentaire de revue ──────────────────────────────────────────────────╮                      │
 │                      │  src/lib.rs lignes 2-4                                                 │                      │
 │                      │ +nouvelle ligne                                                        │                      │
