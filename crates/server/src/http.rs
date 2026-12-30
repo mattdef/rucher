@@ -13,9 +13,9 @@ use futures_util::{SinkExt, StreamExt};
 use rucher_core::DomainError;
 use rucher_protocol::{
     ActivityListParams, ActivityListResult, AgentRestartSessionParams, AgentRestartSessionResult,
-    DiffScope, ErrorCode, FsDeleteParams, FsDeleteResult, FsListParams, FsListResult,
-    FsMkdirParams, FsMkdirResult, FsMoveParams, FsMoveResult, FsReadParams, FsRenameParams,
-    FsRenameResult, FsSearchParams, FsWriteParams, FsWriteResult, InitializeParams,
+    AttachmentUploadParams, DiffScope, ErrorCode, FsDeleteParams, FsDeleteResult, FsListParams,
+    FsListResult, FsMkdirParams, FsMkdirResult, FsMoveParams, FsMoveResult, FsReadParams,
+    FsRenameParams, FsRenameResult, FsSearchParams, FsWriteParams, FsWriteResult, InitializeParams,
     InitializeResult, MessageRole, Method, NotificationMethod, PROTOCOL_VERSION,
     PermissionRespondParams, PermissionRespondResult, Project, ProjectAddParams, ProjectId,
     ProjectListResult, ProviderListResult, ProviderModelsParams, ProviderModelsResult, Request,
@@ -213,10 +213,13 @@ async fn ws_handler(
     else {
         return http_error(StatusCode::UNAUTHORIZED, "valid bearer token required");
     };
-    ws.max_message_size(2 * 1024 * 1024)
-        .max_frame_size(2 * 1024 * 1024)
+    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES)
         .on_upgrade(move |socket| connection_loop(socket, state, scopes))
 }
+
+/// Taille maximale d'un message WebSocket (16 Mio : images base64 incluses).
+const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Nombre maximal de requêtes traitées simultanément par connexion WebSocket.
 const MAX_IN_FLIGHT_REQUESTS: usize = 64;

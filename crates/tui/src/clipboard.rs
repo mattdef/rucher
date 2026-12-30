@@ -23,6 +23,41 @@ pub fn copy_text(text: &str) -> Result<(), String> {
     })
 }
 
+/// Contenu lu dans le presse-papiers système.
+#[derive(Debug, Clone)]
+pub enum ClipboardPayload {
+    Image {
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+    },
+    Text(String),
+    Empty,
+}
+
+/// Lit le presse-papiers : image d'abord, sinon texte non vide, sinon vide.
+pub fn read() -> Result<ClipboardPayload, String> {
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|err| format!("presse-papiers indisponible : {err}"))?;
+    match clipboard.get_image() {
+        Ok(image) => {
+            return Ok(ClipboardPayload::Image {
+                width: image.width,
+                height: image.height,
+                rgba: image.bytes.into_owned(),
+            });
+        }
+        Err(arboard::Error::ContentNotAvailable) => {}
+        Err(err) => return Err(format!("lecture de l'image du presse-papiers : {err}")),
+    }
+    match clipboard.get_text() {
+        Ok(text) if !text.is_empty() => Ok(ClipboardPayload::Text(text)),
+        Ok(_) => Ok(ClipboardPayload::Empty),
+        Err(arboard::Error::ContentNotAvailable) => Ok(ClipboardPayload::Empty),
+        Err(err) => Err(format!("lecture du presse-papiers : {err}")),
+    }
+}
+
 fn write_osc52(text: &str) -> io::Result<()> {
     let mut stdout = io::stdout();
     crossterm::execute!(

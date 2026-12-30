@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::*;
-use crate::traits::{ProviderEvent, ProviderSession};
+use crate::traits::{ProviderEvent, ProviderSession, TurnPrompt};
 
 fn params(resume_id: Option<&str>) -> StartSessionParams {
     StartSessionParams {
@@ -148,7 +148,7 @@ async fn fixture_streams_deltas_tools_approval_and_usage() {
     let session = CodexSession::connect(connection(client_stream), None, tx, &params(None))
         .await
         .unwrap();
-    session.send_turn("Salut".to_owned()).await.unwrap();
+    session.send_turn(TurnPrompt::text("Salut")).await.unwrap();
 
     let mut events = Vec::new();
     loop {
@@ -274,7 +274,7 @@ async fn fixture_cancel_sends_turn_interrupt() {
     let session = CodexSession::connect(connection(client_stream), None, tx, &params(None))
         .await
         .unwrap();
-    session.send_turn("Long".to_owned()).await.unwrap();
+    session.send_turn(TurnPrompt::text("Long")).await.unwrap();
     // Laisse la réponse turn/start être traitée pour connaître turnId (optionnel).
     tokio::time::sleep(Duration::from_millis(30)).await;
     session.cancel().await.unwrap();
@@ -314,7 +314,7 @@ async fn fixture_turn_failed_maps_error_message() {
     let session = CodexSession::connect(connection(client_stream), None, tx, &params(None))
         .await
         .unwrap();
-    session.send_turn("Salut".to_owned()).await.unwrap();
+    session.send_turn(TurnPrompt::text("Salut")).await.unwrap();
     assert_eq!(
         next_event(&mut rx).await,
         ProviderEvent::TurnFailed {
@@ -507,7 +507,7 @@ async fn real_codex_simple_turn() {
         .await
         .expect("start_session codex réel");
     session
-        .send_turn("Réponds uniquement par le mot OK.".to_owned())
+        .send_turn(TurnPrompt::text("Réponds uniquement par le mot OK."))
         .await
         .expect("send_turn");
     let mut events = Vec::new();
@@ -569,11 +569,10 @@ async fn real_codex_tool_command_on_machine() {
         .await
         .expect("start_session codex réel");
     session
-        .send_turn(
+        .send_turn(TurnPrompt::text(
             "Dans le répertoire courant, crée le fichier codex_real_test.txt contenant exactement OK \
-             (utilise une commande shell), puis réponds DONE."
-                .to_owned(),
-        )
+             (utilise une commande shell), puis réponds DONE.",
+        ))
         .await
         .expect("send_turn");
     let mut approvals = 0usize;

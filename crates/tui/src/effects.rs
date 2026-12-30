@@ -32,6 +32,7 @@ use crate::update::Effect;
 
 mod catalog;
 mod composer;
+pub(crate) mod images;
 mod keys;
 mod loaders;
 mod modes;
@@ -42,6 +43,7 @@ mod overlays;
 pub(super) mod panels;
 mod terminal_keys;
 
+pub use images::{handle_paste, paste_image_clipboard};
 pub use loaders::load_settings;
 pub use modes::{cycle_runtime_mode, cycle_runtime_mode_in, runtime_mode_label};
 pub use mouse::handle_mouse;

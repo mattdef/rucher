@@ -428,9 +428,7 @@ async fn handle_files_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
         KeyCode::Char('a') => {
             if let Some(path) = app.files.path.clone() {
                 if is_image_path(&path) {
-                    app.info(
-                        "Images non prises en charge par le provider : le chemin est joint comme fichier.",
-                    );
+                    app.info("Image jointe comme fichier : le chemin est transmis à l'agent.");
                 }
                 app.composer
                     .chips

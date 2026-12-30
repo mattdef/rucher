@@ -1,6 +1,6 @@
 # TUI Rucher
 
-La TUI (ratatui/crossterm) est un client mince du protocole JSON-RPC v2. Elle est
+La TUI (ratatui/crossterm) est un client mince du protocole JSON-RPC v3. Elle est
 organisée en modules : `state`, `update`, `render` (sous-modules `panels`, `overlays`),
 `effects` (sous-modules `overlays`, `panels`, `composer`), `keymap`, `theme`,
 `commands`, `markdown`, `transcript`.
@@ -32,6 +32,7 @@ caractère revient en édition.
 | `←` / `→` / `Home` / `End` / `Ctrl+←` / `Ctrl+→` | Déplacer le curseur dans le composer (mot par mot avec `Ctrl`) |
 | `Ctrl+W` / `Ctrl+U` | Effacer le mot précédent / depuis le début de la ligne dans le composer |
 | `Ctrl+Y` | Copier tout le contenu du composer dans le presse-papiers |
+| `Ctrl+V` | Coller : image du presse-papiers jointe au message (si le modèle la prend en charge), sinon texte inséré au curseur (raccourci `pasteImage`, personnalisable dans `keybindings.toml`) |
 | `y` (transcript) | Copier la dernière réponse de l'assistant dans le presse-papiers |
 | `Échap` | En édition → navigation · En navigation → effacer le statut / fermer overlay |
 | `F4` puis `↑` / `↓`, `Entrée` | Choisir un thread dans la liste puis ouvrir le composer (`Ctrl+K` permet aussi de chercher un thread) |
@@ -108,6 +109,27 @@ Le texte du transcript et du composer peut être copié de plusieurs façons :
   réponse de l'assistant ; `Ctrl+O` puis `y` copie le message sélectionné (contenu brut).
 - La copie passe par le presse-papiers natif (`arboard`) et bascule sur OSC 52 si la session
   n'y a pas accès (SSH/tmux/terminal distant).
+
+### Collage d'images et glisser-déposer
+
+- **Collage (`Ctrl+V`)** : si le presse-papiers contient une image, elle est jointe au
+  prochain message (les images trop grandes sont redimensionnées/ré-encodées) ; s'il
+  contient du texte, il est inséré au curseur. Le raccourci est personnalisable dans
+  `~/.config/rucher/keybindings.toml` (action `pasteImage`, par ex. `alt+v` si le
+  terminal intercepte `Ctrl+V`).
+- **Glisser-déposer** : glisser un ou plusieurs fichiers image sur le terminal colle
+  leurs chemins ; s'il s'agit uniquement de fichiers images existants (PNG, JPEG, GIF,
+  WebP, BMP), ils sont joints comme pièces jointes plutôt que d'insérer le chemin en
+  texte. Un message peut ne contenir qu'une image (texte vide accepté dans ce cas).
+- Si le modèle sélectionné n'annonce pas le support des images (`supports_images`),
+  le chemin glissé-déposé est joint comme fichier classique et le chemin est transmis
+  à l'agent. Une image collée depuis le presse-papiers est en revanche refusée avec
+  un message (« Le modèle sélectionné ne prend pas en charge les images »), sans
+  upload : choisissez alors un modèle compatible.
+- Limite : **8 Mio** par image après préparation (les grosses images sont
+  redimensionnées, côté maximal 1568 px, et ré-encodées PNG/JPEG si nécessaire).
+  Formats acceptés : PNG, JPEG, GIF, WebP et BMP (le BMP est ré-encodé en PNG/JPEG
+  côté TUI ; le serveur n'accepte que PNG, JPEG, GIF et WebP).
 
 ### Panneaux à la souris
 

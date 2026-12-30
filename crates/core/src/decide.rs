@@ -203,7 +203,10 @@ fn send_message(
 ) -> Result<Vec<Event>, DomainError> {
     require_active(state)?;
     let thread_id = require_thread_id(state)?;
-    if content.trim().is_empty() {
+    let has_image = attachments
+        .iter()
+        .any(|a| matches!(a, rucher_protocol::MessageAttachment::Image { .. }));
+    if content.trim().is_empty() && !has_image {
         return Err(DomainError::EmptyMessage);
     }
 

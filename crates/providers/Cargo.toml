@@ -12,6 +12,7 @@ description = "Providers d'agents de code (ACP, Codex, fake) et supervision pour
 workspace = true
 
 [dependencies]
+base64.workspace = true
 rucher-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -69,6 +69,10 @@ impl ModelVariant {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Modèle exposé par un provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,6 +83,8 @@ pub struct ModelInfo {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<ModelVariant>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub supports_images: bool,
 }
 
 impl ModelInfo {
@@ -88,11 +94,17 @@ impl ModelInfo {
             name: name.into(),
             description: None,
             variants: Vec::new(),
+            supports_images: false,
         }
     }
 
     pub fn with_variants(mut self, variants: Vec<ModelVariant>) -> Self {
         self.variants = variants;
+        self
+    }
+
+    pub fn with_images(mut self, supports: bool) -> Self {
+        self.supports_images = supports;
         self
     }
 }
@@ -236,6 +248,14 @@ pub enum MessageAttachment {
     },
     PullRequest {
         reference: String,
+    },
+    Image {
+        blob: String,
+        mime_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default)]
+        size: u64,
     },
 }
 

@@ -144,6 +144,15 @@ fn attachment_summary(attachment: &MessageAttachment) -> String {
             path,
         } => format!("projet : {name} ({path}, {project_id})"),
         MessageAttachment::PullRequest { reference } => format!("pull request : {reference}"),
+        MessageAttachment::Image {
+            mime_type,
+            label,
+            size,
+            ..
+        } => format!(
+            "image : {} ({mime_type}, {size} octets)",
+            label.as_deref().unwrap_or("image")
+        ),
     }
 }
 

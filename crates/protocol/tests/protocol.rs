@@ -627,7 +627,7 @@ fn snapshot_thread_diff_response() {
 #[test]
 fn v2_types_and_methods_round_trip() {
     use rucher_protocol::*;
-    assert_eq!(PROTOCOL_VERSION, 2);
+    assert_eq!(PROTOCOL_VERSION, 3);
     for method in [
         Method::ThreadUpdate,
         Method::ThreadFork,
@@ -763,6 +763,37 @@ fn v2_types_and_methods_round_trip() {
     assert_round_trip(&MessageAttachment::PullRequest {
         reference: "#42".to_owned(),
     });
+    assert_round_trip(&MessageAttachment::Image {
+        blob: "a".repeat(64),
+        mime_type: "image/png".to_owned(),
+        label: Some("capture.png".to_owned()),
+        size: 123,
+    });
+    assert_round_trip(&AttachmentUploadParams {
+        data: "aGVsbG8=".to_owned(),
+        label: Some("capture.png".to_owned()),
+    });
+    assert_round_trip(&AttachmentUploadParams {
+        data: "aGVsbG8=".to_owned(),
+        label: None,
+    });
+    assert_round_trip(&AttachmentUploadResult {
+        blob: "b".repeat(64),
+        mime_type: "image/jpeg".to_owned(),
+        size: 456,
+    });
+    assert_eq!(
+        Method::from_name(method_names::ATTACHMENT_UPLOAD),
+        Method::AttachmentUpload
+    );
+    assert_eq!(Method::AttachmentUpload.as_str(), "attachment.upload");
+    let model_with_images = ModelInfo::new("m", "M").with_images(true);
+    assert!(model_with_images.supports_images);
+    assert_round_trip(&model_with_images);
+    let model_json = serde_json::to_value(&model_with_images).unwrap();
+    assert_eq!(model_json["supportsImages"], true);
+    let model_without: ModelInfo = serde_json::from_value(json!({"id": "m", "name": "M"})).unwrap();
+    assert!(!model_without.supports_images);
     assert_round_trip(&SubagentInfo {
         id: "sub-1".to_owned(),
         parent_run_id: Some(run_id()),

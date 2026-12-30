@@ -693,6 +693,25 @@ pub struct ActivityListResult {
     pub entries: Vec<ActivityEntry>,
 }
 
+// --- attachment.upload -------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentUploadParams {
+    /// Données base64 standard, sans préfixe `data:`.
+    pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentUploadResult {
+    pub blob: String,
+    pub mime_type: String,
+    pub size: u64,
+}
+
 // --- Payloads de notifications --------------------------------------------
 
 /// Payload de `run.started` : résumé du thread et run démarré.

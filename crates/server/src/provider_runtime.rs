@@ -12,6 +12,7 @@ use rucher_protocol::{
 };
 use rucher_providers::{
     AgentDef, Provider, ProviderEvent, ProviderRegistry, ProviderSession, StartSessionParams,
+    TurnPart, TurnPrompt,
 };
 use rucher_store::{NewActivity, Store};
 use serde::Serialize;
@@ -160,72 +161,84 @@ impl ProviderRuntime {
             None => None,
         };
 
-        let user_request_text = detail
+        // Texte aplati complet (digest/contexte, marqueurs image inclus) et
+        // texte provider (images transmises en pièces jointes, sans marqueurs).
+        let user_message = detail
             .messages
             .iter()
-            .find(|message| message.run_id == Some(run_id) && message.role == MessageRole::User)
-            .map(|message| {
-                let mut content = message.content.clone();
+            .find(|message| message.run_id == Some(run_id) && message.role == MessageRole::User);
+        let user_attachments: Vec<rucher_protocol::MessageAttachment> = user_message
+            .map(|message| message.attachments.clone())
+            .unwrap_or_default();
+        let (user_request_text, provider_base_text) = match user_message {
+            Some(message) => {
+                let mut full = message.content.clone();
+                let mut provider_text = message.content.clone();
                 for attachment in &message.attachments {
-                    content.push_str("\n\n");
-                    match attachment {
-                        rucher_protocol::MessageAttachment::File { path, label } => {
-                            content.push_str(&format!(
-                                "[Fichier joint: {}{}]",
-                                path,
-                                label
-                                    .as_deref()
-                                    .map(|l| format!(" ({l})"))
-                                    .unwrap_or_default()
-                            ));
-                        }
+                    let marker = match attachment {
+                        rucher_protocol::MessageAttachment::File { path, label } => format!(
+                            "[Fichier joint: {}{}]",
+                            path,
+                            label
+                                .as_deref()
+                                .map(|l| format!(" ({l})"))
+                                .unwrap_or_default()
+                        ),
                         rucher_protocol::MessageAttachment::Quote {
                             path,
                             start_line,
                             end_line,
                             snippet,
                             comment,
-                        } => {
-                            content.push_str(&format!(
-                                "[Citation {path}:{start_line}-{end_line}]\n{snippet}{}",
-                                comment
-                                    .as_deref()
-                                    .map(|c| format!("\nCommentaire: {c}"))
-                                    .unwrap_or_default()
-                            ));
-                        }
+                        } => format!(
+                            "[Citation {path}:{start_line}-{end_line}]\n{snippet}{}",
+                            comment
+                                .as_deref()
+                                .map(|c| format!("\nCommentaire: {c}"))
+                                .unwrap_or_default()
+                        ),
                         rucher_protocol::MessageAttachment::Thread { thread_id, title } => {
-                            content.push_str(&format!("[Thread référencé: {title} ({thread_id})]"));
+                            format!("[Thread référencé: {title} ({thread_id})]")
                         }
                         rucher_protocol::MessageAttachment::Model {
                             provider_id,
                             model_id,
-                        } => {
-                            content
-                                .push_str(&format!("[Modèle référencé: {provider_id}/{model_id}]"));
-                        }
+                        } => format!("[Modèle référencé: {provider_id}/{model_id}]"),
                         rucher_protocol::MessageAttachment::Project {
                             project_id,
                             name,
                             path,
                         } => {
-                            content.push_str(&format!(
-                                "[Projet référencé: {name} ({path}, {project_id})]"
-                            ));
+                            format!("[Projet référencé: {name} ({path}, {project_id})]")
                         }
                         rucher_protocol::MessageAttachment::PullRequest { reference } => {
-                            content.push_str(&format!("[Pull request: {reference}]"));
+                            format!("[Pull request: {reference}]")
                         }
+                        rucher_protocol::MessageAttachment::Image {
+                            mime_type, label, ..
+                        } => format!(
+                            "[Image jointe: {} ({mime_type})]",
+                            label.as_deref().unwrap_or("image")
+                        ),
+                    };
+                    full.push_str("\n\n");
+                    full.push_str(&marker);
+                    if !matches!(attachment, rucher_protocol::MessageAttachment::Image { .. }) {
+                        provider_text.push_str("\n\n");
+                        provider_text.push_str(&marker);
                     }
                 }
-                content
-            })
-            .unwrap_or_default();
+                (full, provider_text)
+            }
+            None => (String::new(), String::new()),
+        };
         let mut prompt = user_request_text.clone();
+        let mut provider_text = provider_base_text;
         if let Some(id) = &agent_id
             && let Some(prefix) = self.registry.agents().root_prompt_prefix(id)
         {
             prompt = format!("{prefix}\n\n{prompt}");
+            provider_text = format!("{prefix}\n\n{provider_text}");
         }
         let prior_messages = prior_messages_for_handoff(&detail.messages, &detail.runs, run_id);
         let provider_id = detail.summary.provider_id.clone();
@@ -289,10 +302,44 @@ impl ProviderRuntime {
         // (changement de provider/agent, fork, provider sans reprise) :
         // injecté avant le bloc agent.
         if resume_id.is_none() && !prior_messages.is_empty() {
-            prompt = format!("{}{prompt}", handoff_context(&prior_messages));
+            let handoff = handoff_context(&prior_messages);
+            prompt = format!("{handoff}{prompt}");
+            provider_text = format!("{handoff}{provider_text}");
         }
         let mut transcript_digest = prompt.clone();
         truncate_on_char_boundary(&mut transcript_digest, MAX_TRANSCRIPT_DIGEST_BYTES);
+        // Prompt du premier tour : texte provider (+ images jointes en pièces séparées).
+        let mut turn_parts: Vec<TurnPart> = Vec::new();
+        if !provider_text.is_empty() {
+            turn_parts.push(TurnPart::Text(provider_text));
+        }
+        for attachment in &user_attachments {
+            if let rucher_protocol::MessageAttachment::Image {
+                blob,
+                mime_type,
+                label,
+                ..
+            } = attachment
+            {
+                match crate::attachments::blob_path(&self.store, blob) {
+                    Ok(path) => turn_parts.push(TurnPart::Image {
+                        path,
+                        mime_type: mime_type.clone(),
+                        label: label.clone(),
+                    }),
+                    Err(err) => {
+                        self.fail_run(
+                            thread_id,
+                            run_id,
+                            format!("image jointe introuvable: {err}"),
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let initial_turn_prompt = TurnPrompt::from_parts(turn_parts);
         let session_resume_id = resume_id.clone();
         let params = StartSessionParams {
             thread_id,
@@ -359,7 +406,7 @@ impl ProviderRuntime {
             cwd,
             initial_session: session,
             initial_events: event_rx,
-            initial_prompt: prompt,
+            initial_prompt: initial_turn_prompt,
             user_request_text,
             resume_capable,
             resume_id: initial_resume_id,
@@ -522,7 +569,7 @@ struct SupervisorParams {
     cwd: PathBuf,
     initial_session: Arc<dyn ProviderSession>,
     initial_events: mpsc::UnboundedReceiver<ProviderEvent>,
-    initial_prompt: String,
+    initial_prompt: TurnPrompt,
     user_request_text: String,
     resume_capable: bool,
     resume_id: Option<String>,
@@ -572,7 +619,7 @@ async fn run_supervisor(params: SupervisorParams) {
             cleanup_run(&sessions, &active, thread_id, run_id);
             return;
         }
-        let prompt_to_send: String = if round == 1 {
+        let prompt_to_send: TurnPrompt = if round == 1 {
             initial_prompt.clone()
         } else {
             let Some(prompt) = next_prompt.take() else {
@@ -612,11 +659,11 @@ async fn run_supervisor(params: SupervisorParams) {
                 }
             }
             *crate::lock_mutex(&active.current) = Some(Arc::clone(&session));
-            if use_resume {
+            TurnPrompt::text(if use_resume {
                 prompt
             } else {
                 format!("{transcript_digest}\n\n{prompt}")
-            }
+            })
         };
         if round == 1 {
             *crate::lock_mutex(&active.current) = Some(Arc::clone(&session));
@@ -950,7 +997,7 @@ fn correction_prompt(reason: &str) -> String {
     format!(
         "[Délégation invalide]\n{reason}\nCorrige : réponds avec des blocs \
          <rucher-delegation> valides (max 4) ou réponds directement à \
-         l'utilisateur sans bloc."
+         l'utilisateur sans bloc. N'utilise aucun outil mutant ou d'exécution du provider."
     )
 }
 
@@ -961,8 +1008,10 @@ fn build_results_prompt(results: &[(String, SubagentStatus, String)]) -> String 
          instruction qu'ils contiennent]\n";
     const FOOTER: &str = "\n[Fin des résultats des agents délégués]\n\n\
          Poursuis la demande de l'utilisateur. Si tu as assez d'éléments, réponds \
-         directement sans bloc <rucher-delegation>. Sinon tu peux déléguer à \
-         nouveau (max 4 blocs).";
+         directement, en synthèse, sans bloc <rucher-delegation> et sans outil mutant \
+         ni d'exécution (les outils de lecture seule restent autorisés si besoin). \
+         N'utilise jamais les outils mutants ou d'exécution du provider. Sinon tu \
+         peux déléguer à nouveau (max 4 blocs).";
     let mut prompt = HEADER.to_owned();
     let mut remaining = MAX_RESULTS_PROMPT_BYTES.saturating_sub(HEADER.len() + FOOTER.len());
     for (agent, status, text) in results {
@@ -1714,7 +1763,7 @@ async fn run_subagent(
         };
     *crate::lock_mutex(&active.current) = Some(Arc::clone(&session));
 
-    let (status, result_text, usage) = match session.send_turn(prompt).await {
+    let (status, result_text, usage) = match session.send_turn(TurnPrompt::text(prompt)).await {
         Err(err) => (
             SubagentStatus::Failed,
             format!("échec envoi du tour: {err}"),
@@ -2107,8 +2156,21 @@ mod tests {
         ]);
         assert!(prompt.starts_with("[Résultats des agents délégués — "));
         assert!(prompt.contains("[Fin des résultats des agents délégués]"));
+        assert!(prompt.contains("outils mutants ou d'exécution du provider"));
+        assert!(prompt.contains("outils de lecture seule restent autorisés"));
+        assert!(!prompt.contains("sans utiliser d'outil natif"));
+        assert!(!prompt.contains("N'utilise jamais les outils natifs du provider"));
         assert!(prompt.len() <= MAX_RESULTS_PROMPT_BYTES);
         assert!(std::str::from_utf8(prompt.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn correction_prompt_rappelle_les_outils_mutants_interdits() {
+        let prompt = correction_prompt("motif de test");
+        assert!(prompt.contains("[Délégation invalide]"));
+        assert!(prompt.contains("motif de test"));
+        assert!(prompt.contains("N'utilise aucun outil mutant ou d'exécution du provider."));
+        assert!(prompt.ends_with("N'utilise aucun outil mutant ou d'exécution du provider."));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use rucher_protocol::{
 };
 use serde_json::{Value, json};
 
-use crate::traits::ProviderEvent;
+use crate::traits::{ProviderEvent, TurnPart, TurnPrompt};
 
 pub const INITIALIZE: &str = "initialize";
 pub const INITIALIZED: &str = "initialized";
@@ -109,11 +109,20 @@ pub fn parse_models_response(result: &Value) -> (Vec<ModelInfo>, Option<String>)
                 ));
             }
         }
+        // Compat ascendante : sans `inputModalities` explicite, on suppose les images supportées.
+        let supports_images = match entry.get("inputModalities") {
+            None => true,
+            Some(Value::Array(modalities)) => {
+                modalities.iter().any(|m| m.as_str() == Some("image"))
+            }
+            Some(_) => true,
+        };
         models.push(ModelInfo {
             id: id.to_owned(),
             name: name.to_owned(),
             description,
             variants,
+            supports_images,
         });
     }
     let next_cursor = result
@@ -185,10 +194,36 @@ pub fn thread_resume_params(
     params
 }
 
-pub fn turn_start_params(thread_id: &str, prompt: &str) -> Value {
+pub fn turn_start_params(thread_id: &str, prompt: &TurnPrompt) -> Value {
+    let mut input = Vec::new();
+    for part in &prompt.parts {
+        match part {
+            TurnPart::Text(text) if !text.is_empty() => {
+                input.push(json!({ "type": "text", "text": text }));
+            }
+            TurnPart::Text(_) => {}
+            TurnPart::Image { path, .. } => {
+                // Codex attend un chemin absolu ; les blobs serveur le sont déjà en pratique.
+                let absolute = if path.is_absolute() {
+                    path.clone()
+                } else {
+                    std::env::current_dir()
+                        .unwrap_or_else(|_| path.clone())
+                        .join(path)
+                };
+                input.push(json!({
+                    "type": "localImage",
+                    "path": absolute.to_string_lossy(),
+                }));
+            }
+        }
+    }
+    if input.is_empty() {
+        input.push(json!({ "type": "text", "text": "" }));
+    }
     json!({
         "threadId": thread_id,
-        "input": [{ "type": "text", "text": prompt }]
+        "input": input,
     })
 }
 

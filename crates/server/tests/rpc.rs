@@ -3,10 +3,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use rucher_protocol::{ModelInfo, ProviderCapabilities, ProviderInfo, RuntimeMode, SubagentStatus};
+use rucher_protocol::{
+    ModelInfo, PROTOCOL_VERSION, ProviderCapabilities, ProviderInfo, RuntimeMode, SubagentStatus,
+};
 use rucher_providers::{
     FakeScenario, FakeStep, FakeTurn, Provider, ProviderError, ProviderEvent, ProviderFuture,
-    ProviderRegistry, ProviderSession, StartSessionParams,
+    ProviderRegistry, ProviderSession, StartSessionParams, TurnPrompt,
 };
 use rucher_server::{
     AppState, AuthState, EffectWorker, Orchestrator, ProviderRuntime, Scopes, VcsExecutor,
@@ -321,7 +323,7 @@ async fn connect_ws(
 async fn malformed_jsonrpc_messages_keep_server_responsive() {
     let server = start_server().await;
     let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
-    ws.call("initialize", json!({"protocolVersion": 2}))
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
         .await
         .unwrap();
 
@@ -424,11 +426,11 @@ async fn pairing_flow_ws_auth_and_fake_run_over_rpc() {
     let init = ws
         .call(
             "initialize",
-            json!({"protocolVersion": 2, "clientName": "test"}),
+            json!({"protocolVersion": PROTOCOL_VERSION, "clientName": "test"}),
         )
         .await
         .unwrap();
-    assert_eq!(init["protocolVersion"], 2);
+    assert_eq!(init["protocolVersion"], PROTOCOL_VERSION);
     assert_eq!(init["serverName"], "rucher");
 
     let providers = ws.call("provider.list", json!({})).await.unwrap();
@@ -578,7 +580,7 @@ async fn pairing_flow_ws_auth_and_fake_run_over_rpc() {
     let read_only = server.auth.issue_token(Scopes::READ).unwrap();
     let mut read_ws = connect_ws(server.addr, &read_only).await.unwrap();
     read_ws
-        .call("initialize", json!({"protocolVersion": 2}))
+        .call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
         .await
         .unwrap();
     let denied = read_ws
@@ -646,6 +648,7 @@ async fn rpc_scopes_are_enforced_for_every_known_method() {
         "terminal.close",
         "settings.update",
         "agent.restartSession",
+        "attachment.upload",
     ];
     let mut classified: Vec<&str> = READ_METHODS
         .iter()
@@ -667,7 +670,7 @@ async fn rpc_scopes_are_enforced_for_every_known_method() {
 
     let mut read_ws = connect_ws(server.addr, &read_token).await.unwrap();
     read_ws
-        .call("initialize", json!({"protocolVersion": 2}))
+        .call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
         .await
         .unwrap();
     for method in READ_METHODS {
@@ -691,7 +694,7 @@ async fn rpc_scopes_are_enforced_for_every_known_method() {
 
     let mut operate_ws = connect_ws(server.addr, &operate_token).await.unwrap();
     operate_ws
-        .call("initialize", json!({"protocolVersion": 2}))
+        .call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
         .await
         .unwrap();
     for method in READ_METHODS.iter().chain(OPERATE_METHODS) {
@@ -726,7 +729,7 @@ async fn rpc_scopes_are_enforced_for_every_known_method() {
 async fn agent_list_returns_builtin_catalog() {
     let server = start_server().await;
     let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
-    ws.call("initialize", json!({"protocolVersion": 2}))
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
         .await
         .unwrap();
 
@@ -763,7 +766,7 @@ async fn agent_list_returns_builtin_catalog() {
 async fn thread_create_and_update_carry_agent_id() {
     let server = start_server().await;
     let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
-    ws.call("initialize", json!({"protocolVersion": 2}))
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
         .await
         .unwrap();
     let project = ws
@@ -883,7 +886,7 @@ async fn local_directory_project_runs_without_git_and_rejects_worktree() {
     std::fs::write(local.path().join("notes.txt"), "local\n").unwrap();
 
     let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
-    ws.call("initialize", json!({"protocolVersion": 2}))
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
         .await
         .unwrap();
     let project = ws
@@ -986,7 +989,7 @@ async fn wait_for_detail(
 async fn parity_core_rpc_features() {
     let server = start_server().await;
     let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
-    ws.call("initialize", json!({"protocolVersion": 2}))
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
         .await
         .unwrap();
     let project = ws
@@ -1458,7 +1461,7 @@ async fn parity_core_rpc_features() {
 async fn missing_project_directory_is_rejected_with_clear_error() {
     let server = start_server().await;
     let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
-    ws.call("initialize", json!({"protocolVersion": 2}))
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
         .await
         .unwrap();
     let project_dir = TempDir::new().unwrap();
@@ -1606,9 +1609,9 @@ impl Provider for ContextProvider {
 }
 
 impl ProviderSession for ContextSession {
-    fn send_turn(&self, prompt: String) -> ProviderFuture<'_, Result<(), ProviderError>> {
+    fn send_turn(&self, prompt: TurnPrompt) -> ProviderFuture<'_, Result<(), ProviderError>> {
         Box::pin(async move {
-            self.prompts.lock().unwrap().push(prompt);
+            self.prompts.lock().unwrap().push(prompt.text_only());
             let _ = self.events.send(ProviderEvent::TextDelta("ok".to_owned()));
             let _ = self
                 .events
@@ -1645,7 +1648,7 @@ async fn rewind_without_native_rollback_rebuilds_context_from_remaining_messages
     registry.register(provider.clone());
     let server = start_server_with_registry(registry).await;
     let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
-    ws.call("initialize", json!({"protocolVersion": 2}))
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
         .await
         .unwrap();
     let project = ws
@@ -1772,7 +1775,7 @@ async fn rollback_capability_uses_current_provider_after_switch() {
     registry.register(context);
     let server = start_server_with_registry(registry).await;
     let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
-    ws.call("initialize", json!({"protocolVersion": 2}))
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
         .await
         .unwrap();
     let project = ws
@@ -1944,7 +1947,7 @@ async fn slow_request_does_not_block_other_ws_requests() {
     registry.register(Arc::new(SlowProvider));
     let server = start_server_with_registry(registry).await;
     let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
-    ws.call("initialize", json!({"protocolVersion": 2}))
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
         .await
         .unwrap();
     let project = ws
@@ -1992,7 +1995,7 @@ async fn slow_request_does_not_block_other_ws_requests() {
 async fn terminal_close_kills_descendant_processes() {
     let server = start_server().await;
     let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
-    ws.call("initialize", json!({"protocolVersion": 2}))
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
         .await
         .unwrap();
     let project = ws
@@ -2098,7 +2101,7 @@ async fn archive_refuses_queued_turn_and_preserves_worktree() {
     });
     let server = start_server_with_registry(registry).await;
     let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
-    ws.call("initialize", json!({"protocolVersion": 2}))
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
         .await
         .unwrap();
     let project = ws
@@ -2218,7 +2221,7 @@ impl Provider for RollbackFailProvider {
 }
 
 impl ProviderSession for RollbackFailSession {
-    fn send_turn(&self, _prompt: String) -> ProviderFuture<'_, Result<(), ProviderError>> {
+    fn send_turn(&self, _prompt: TurnPrompt) -> ProviderFuture<'_, Result<(), ProviderError>> {
         Box::pin(async move {
             let _ = self.events.send(ProviderEvent::TextDelta("ok".to_owned()));
             let _ = self
@@ -2255,7 +2258,7 @@ async fn rewind_provider_failure_leaves_files_untouched() {
     registry.register(Arc::new(RollbackFailProvider));
     let server = start_server_with_registry(registry).await;
     let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
-    ws.call("initialize", json!({"protocolVersion": 2}))
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
         .await
         .unwrap();
     let project = ws
@@ -2372,7 +2375,7 @@ async fn rewind_provider_failure_leaves_files_untouched() {
 async fn terminal_exited_reports_real_exit_code() {
     let server = start_server().await;
     let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
-    ws.call("initialize", json!({"protocolVersion": 2}))
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
         .await
         .unwrap();
     let project = ws
@@ -2449,7 +2452,7 @@ async fn terminal_exited_reports_real_exit_code() {
 async fn first_message_derives_default_thread_title() {
     let server = start_server().await;
     let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
-    ws.call("initialize", json!({"protocolVersion": 2}))
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
         .await
         .unwrap();
     let project = ws
@@ -2549,7 +2552,7 @@ async fn first_message_derives_default_thread_title() {
 async fn fs_mkdir_rename_move_delete_search_over_rpc() {
     let server = start_server().await;
     let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
-    ws.call("initialize", json!({"protocolVersion": 2}))
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
         .await
         .unwrap();
     let project = ws
@@ -2664,7 +2667,7 @@ async fn fs_mkdir_rename_move_delete_search_over_rpc() {
 async fn thread_export_markdown_and_json_over_rpc() {
     let server = start_server().await;
     let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
-    ws.call("initialize", json!({"protocolVersion": 2}))
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
         .await
         .unwrap();
     let project = ws
@@ -2738,7 +2741,7 @@ async fn thread_search_without_project_returns_results_from_two_projects() {
     let server = start_server().await;
     let second_repo = TempDir::new().unwrap();
     let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
-    ws.call("initialize", json!({"protocolVersion": 2}))
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
         .await
         .unwrap();
 

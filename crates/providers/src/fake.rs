@@ -12,7 +12,10 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::error::ProviderError;
-use crate::traits::{Provider, ProviderEvent, ProviderFuture, ProviderSession, StartSessionParams};
+use crate::traits::{
+    Provider, ProviderEvent, ProviderFuture, ProviderSession, StartSessionParams, TurnPart,
+    TurnPrompt,
+};
 
 /// Script d'un provider fake : une suite de tours consommés dans l'ordre.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -176,8 +179,8 @@ pub fn fake_provider_info() -> ProviderInfo {
         detail: None,
         capabilities: ProviderCapabilities {
             models: vec![
-                ModelInfo::new("fake-fast", "Fake Fast"),
-                ModelInfo::new("fake-reasoning", "Fake Reasoning"),
+                ModelInfo::new("fake-fast", "Fake Fast").with_images(true),
+                ModelInfo::new("fake-reasoning", "Fake Reasoning").with_images(true),
             ],
             resume: true,
             permission_modes: vec![
@@ -302,17 +305,38 @@ struct FakeSession {
 }
 
 impl FakeSession {
-    fn next_turn(&self, prompt: &str) -> FakeTurn {
+    fn next_turn(&self, prompt: &TurnPrompt) -> FakeTurn {
         let mut script = crate::lock_mutex(&self.script);
         if script.next < script.turns.len() {
             let turn = script.turns[script.next].clone();
             script.next += 1;
             turn
         } else {
+            let text = prompt.text_only();
+            let markers: Vec<String> = prompt
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    TurnPart::Image {
+                        mime_type, label, ..
+                    } => Some(match label {
+                        Some(label) => format!("[image: {mime_type} ({label})]"),
+                        None => format!("[image: {mime_type}]"),
+                    }),
+                    TurnPart::Text(_) => None,
+                })
+                .collect();
+            let echo = if markers.is_empty() {
+                text
+            } else if text.is_empty() {
+                markers.join(" ")
+            } else {
+                format!("{text} {}", markers.join(" "))
+            };
             FakeTurn {
                 steps: vec![
                     FakeStep::TextDelta {
-                        text: format!("Fake response: {prompt}"),
+                        text: format!("Fake response: {echo}"),
                         delay_ms: 0,
                     },
                     FakeStep::Complete {
@@ -337,7 +361,7 @@ impl ProviderSession for FakeSession {
         Some(self.resume_id.clone())
     }
 
-    fn send_turn(&self, prompt: String) -> ProviderFuture<'_, Result<(), ProviderError>> {
+    fn send_turn(&self, prompt: TurnPrompt) -> ProviderFuture<'_, Result<(), ProviderError>> {
         Box::pin(async move {
             if self.closed.load(Ordering::SeqCst) {
                 return Err(ProviderError::SessionClosed);

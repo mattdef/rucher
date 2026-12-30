@@ -12,6 +12,7 @@ description = "Orchestrateur, serveur HTTP/WebSocket JSON-RPC et workers d'effet
 workspace = true
 
 [dependencies]
+base64.workspace = true
 axum.workspace = true
 futures-util.workspace = true
 portable-pty.workspace = true

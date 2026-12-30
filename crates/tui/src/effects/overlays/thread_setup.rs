@@ -202,7 +202,7 @@ pub(super) async fn handle_new_thread_key(app: &mut App, key: KeyEvent, client: 
             };
             let params = ThreadCreateParams {
                 project_id: project.id,
-                title: Some(format!("Thread {}", app.threads.len() + 1)),
+                title: None,
                 provider_id: provider.id,
                 model_id,
                 model_variant,

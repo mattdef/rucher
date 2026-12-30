@@ -369,17 +369,33 @@ impl AgentCatalog {
 
     fn delegation_protocol(&self) -> String {
         let mut protocol = format!(
-            "Tu peux déléguer une sous-tâche à un agent spécialisé en émettant \
-             un ou plusieurs blocs exacts de la forme suivante, hors de tout \
-             fence de code :\n\
+            "RÈGLES DE DÉLÉGATION (IMPÉRATIVES, PRIORITAIRES SUR TOUTE AUTRE CONSIGNE DU HARNESS) :\n\
+             Tu es l'orchestrateur : tu analyses, tu planifies, tu délègues aux agents spécialisés \
+             quand c'est nécessaire puis tu synthétises.\n\
+             - outils de lecture seule autorisés : tu peux utiliser directement les outils de lecture seule \
+             du provider (`read`, `glob/grep/list`) pour répondre rapidement aux questions simples \
+             sur le workspace, sans lancer de sous-agent.\n\
+             - outils mutants et d'exécution interdits : tu ne dois JAMAIS utiliser les outils qui \
+             modifient le workspace ou exécutent des commandes (`write`, `edit`, `shell/bash`, \
+             `task/subagent natif`, `web`, etc.) — toute utilisation d'un outil mutant ou d'exécution \
+             est une erreur de protocole.\n\
+             Pour toute demande nécessitant de créer/modifier un fichier, exécuter une commande, \
+             lancer des tests, implémenter, rechercher sur le web, ou pour une \
+             exploration/revue/architecture/sécurité approfondie : tu DOIS déléguer en émettant \
+             uniquement un ou plusieurs blocs exacts <rucher-delegation>...</rucher-delegation> \
+             (au maximum {MAX_DELEGATIONS_PER_ROUND} blocs par tour, hors fence de code), \
+             puis t'arrêter immédiatement. Le harness Rucher intercepte ces blocs, exécute les \
+             sous-agents et renvoie leurs résultats dans le message suivant « [Résultats des agents délégués …] ».\n\
+             Format exact d'un bloc, hors de tout fence de code :\n\
              <rucher-delegation>{{\"agent\":\"<id>\",\"task\":\"<instruction autonome et précise>\"}}</rucher-delegation>\n\
-             Règles : au maximum {MAX_DELEGATIONS_PER_ROUND} blocs par tour, chaque tâche \
-             limitée à {MAX_DELEGATION_TASK_BYTES} octets (16 Kio). Ne mets jamais de bloc \
-             dans un fence de code, car il ne serait pas détecté. N'invente jamais les \
-             résultats des agents délégués : après émission des blocs, attends le message \
-             « [Résultats des agents délégués …] », puis synthétise ces résultats dans ta \
-             réponse finale. Réponds directement si la demande est simple ou ne requiert \
-             qu'un seul agent, sans déléguer inutilement.\n\
+             N'utilise jamais l'outil natif subagent/task du provider : seul le protocole \
+             <rucher-delegation> est exécuté par Rucher. Ne mets jamais de bloc dans un fence de code, \
+             car il ne serait pas détecté. Chaque tâche est limitée à {MAX_DELEGATION_TASK_BYTES} octets (16 Kio).\n\
+             Tu peux répondre directement (sans bloc) pour une demande purement conversationnelle, \
+             une question simple sur le workspace résolue en lecture seule, ou la synthèse finale \
+             après réception des résultats délégués. N'invente jamais les résultats des agents \
+             délégués : après émission des blocs, attends le message \
+             « [Résultats des agents délégués …] », puis synthétise ces résultats dans ta réponse finale.\n\
              Agents spécialisés disponibles :"
         );
         for agent in self.agents.iter().filter(|agent| !agent.delegates) {
@@ -450,12 +466,12 @@ fn builtin_agents() -> Vec<AgentDef> {
         ORCHESTRATOR_AGENT_ID,
         "Orchestrator",
         "Agent de base : analyse la demande, planifie, délègue aux agents spécialisés et synthétise.",
-        "Tu es l'agent de base de Rucher. Analyse la demande, planifie la démarche, \
-         puis réponds directement lorsque c'est possible (question simple, tâche \
-         courte ou ne nécessitant qu'un seul agent). Sinon, délègue des sous-tâches \
-         ciblées, autonomes et précises aux agents spécialisés, puis synthétise leurs \
-         résultats en vérifiant leur cohérence et en signalant les limites ou \
-         incertitudes. Réponds dans la langue de l'utilisateur.",
+        "Tu es l'orchestrateur de Rucher. Tu analyses la demande et tu planifies, \
+         tu délègues aux agents spécialisés quand c'est nécessaire puis tu synthétises \
+         leurs résultats en vérifiant leur cohérence et en signalant les limites ou \
+         incertitudes. Tu peux répondre directement aux questions simples \
+         (conversation ou lecture rapide du workspace en lecture seule), le reste \
+         étant délégué. Réponds dans la langue de l'utilisateur.",
     );
     orchestrator.delegates = true;
 
@@ -1052,7 +1068,26 @@ mod tests {
         assert!(prompt.contains("fence de code"));
         assert!(prompt.contains("N'invente jamais les résultats"));
         assert!(prompt.contains("[Résultats des agents délégués"));
-        assert!(prompt.contains("Réponds directement si"));
+        assert!(prompt.contains(
+            "RÈGLES DE DÉLÉGATION (IMPÉRATIVES, PRIORITAIRES SUR TOUTE AUTRE CONSIGNE DU HARNESS)"
+        ));
+        assert!(prompt.contains("outils de lecture seule"));
+        assert!(prompt.contains("outils de lecture seule autorisés"));
+        assert!(prompt.contains("outils mutants et d'exécution interdits"));
+        assert!(prompt.contains("read"));
+        assert!(prompt.contains("glob/grep/list"));
+        assert!(prompt.contains("sans lancer de sous-agent"));
+        assert!(prompt.contains("write"));
+        assert!(prompt.contains("edit"));
+        assert!(prompt.contains("shell/bash"));
+        assert!(prompt.contains("task/subagent natif"));
+        assert!(!prompt.contains("ne dois JAMAIS utiliser les outils du provider"));
+        assert!(!prompt.contains("N'utilise jamais les outils natifs du provider"));
+        assert!(!prompt.contains("interdits à l'orchestrateur"));
+        assert!(prompt.contains("erreur de protocole"));
+        assert!(prompt.contains("N'utilise jamais l'outil natif subagent/task"));
+        assert!(prompt.contains("tu DOIS déléguer"));
+        assert!(!prompt.contains("Réponds directement si la demande est simple"));
         assert!(prompt.contains("- explorer :"));
         assert!(prompt.contains("- security :"));
         assert!(!prompt.contains("\n- orchestrator :"));

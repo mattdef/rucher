@@ -77,6 +77,10 @@ pub(super) async fn probe_catalog_session(
         .and_then(Value::as_str)
         .map(str::to_owned);
     let mut models = wire::parse_models(&created);
+    let supports_images = wire::supports_images(&init);
+    for model in &mut models {
+        model.supports_images = supports_images;
+    }
     for model in &mut models {
         if current.as_deref() == Some(model.id.as_str()) {
             continue;

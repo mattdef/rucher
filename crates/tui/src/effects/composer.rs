@@ -4,6 +4,10 @@ use super::panels::load_commits_diff;
 use crate::commands::{SlashAction, find_provider_command, find_slash_command, find_template};
 
 pub(super) async fn handle_composer_key(app: &mut App, key: KeyEvent, client: &Client) {
+    if app.keymap.matches(Action::PasteImage, key) {
+        paste_image_clipboard(app, client).await;
+        return;
+    }
     if key.code == KeyCode::Enter
         && !key
             .modifiers
@@ -175,9 +179,7 @@ async fn resolve_file_mentions(
                     || entry.name.eq_ignore_ascii_case(&mention))
         }) {
             if is_image_path(&entry.path) {
-                app.info(
-                    "Images non prises en charge par le provider : le chemin est joint comme fichier.",
-                );
+                app.info("Image jointe comme fichier : le chemin est transmis à l'agent.");
             }
             attachments.push(MessageAttachment::File {
                 path: entry.path.clone(),

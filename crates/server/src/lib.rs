@@ -3,6 +3,7 @@
 //! Pour l'instant (sous-tâche 5), cette crate expose l'acteur orchestrateur
 //! event-sourced et les workers d'effets à deux voies.
 
+pub mod attachments;
 mod auth;
 pub mod delegation;
 mod error;

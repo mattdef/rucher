@@ -31,6 +31,7 @@ pub(super) fn handles(method: &Method) -> bool {
             | Method::FsMove
             | Method::FsDelete
             | Method::FsSearch
+            | Method::AttachmentUpload
     )
 }
 
@@ -610,6 +611,14 @@ pub(super) async fn dispatch(
             .await
             .map_err(|err| blocking_join_error("fs.search", err))?
             .map_err(|err| protocol_error(ErrorCode::InvalidParams, err))?;
+            to_value(&result)
+        }
+        Method::AttachmentUpload => {
+            check_scopes(scopes, Scopes::OPERATE)?;
+            let params: AttachmentUploadParams = parse_params(request)?;
+            let result =
+                crate::attachments::store_base64_image(&state.store, &params.data, params.label)
+                    .map_err(|err| protocol_error(ErrorCode::InvalidParams, err))?;
             to_value(&result)
         }
         Method::ActivityList => {

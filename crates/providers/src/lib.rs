@@ -33,7 +33,10 @@ pub use registry::{ProviderConfig, ProviderRegistry, ProvidersConfig, fake_enabl
 pub use supervise::{
     ChildPipes, MAX_STDERR_LINE_CHARS, MAX_STDERR_LINES, ProcessTree, StderrBuffer, SupervisedChild,
 };
-pub use traits::{Provider, ProviderEvent, ProviderFuture, ProviderSession, StartSessionParams};
+pub use traits::{
+    Provider, ProviderEvent, ProviderFuture, ProviderSession, StartSessionParams, TurnPart,
+    TurnPrompt,
+};
 
 /// Verrouille un mutex en récupérant l'état même si un thread l'a empoisonné.
 pub(crate) fn lock_mutex<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {

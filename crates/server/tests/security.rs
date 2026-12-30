@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use rucher_protocol::SubagentStatus;
+use rucher_protocol::{PROTOCOL_VERSION, SubagentStatus};
 use rucher_providers::{FakeScenario, FakeStep, FakeTurn, ProviderRegistry};
 use rucher_server::{
     AppState, AuthState, EffectWorker, Orchestrator, ProviderRuntime, VcsExecutor, WorkerConfig,
@@ -285,7 +285,7 @@ async fn tracing_logs_never_contain_tokens_pairing_codes_or_api_keys() {
 
     // Flux authentifié complet : projet local, thread, run avec stderr provider.
     let mut ws = connect_ws(addr, &pairing_token).await.unwrap();
-    ws.call("initialize", json!({"protocolVersion": 2}))
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
         .await
         .unwrap();
     let project = ws

@@ -22,7 +22,9 @@ use crate::error::ProviderError;
 use crate::jsonrpc_stdio::{Incoming, JsonRpcError, RpcClient, RpcConnection, spawn_jsonrpc};
 use crate::registry::ProviderConfig;
 use crate::supervise::{ChildPipes, SupervisedChild};
-use crate::traits::{Provider, ProviderEvent, ProviderFuture, ProviderSession, StartSessionParams};
+use crate::traits::{
+    Provider, ProviderEvent, ProviderFuture, ProviderSession, StartSessionParams, TurnPrompt,
+};
 
 const AUTO_REFRESH_TTL: Duration = Duration::from_secs(5);
 const CATALOG_TTL: Duration = Duration::from_secs(60);
@@ -47,7 +49,7 @@ fn codex_info(available: bool, detail: Option<String>) -> ProviderInfo {
         available,
         detail,
         capabilities: ProviderCapabilities {
-            models: vec![ModelInfo::new("codex-default", "Codex (défaut)")],
+            models: vec![ModelInfo::new("codex-default", "Codex (défaut)").with_images(true)],
             resume: true,
             permission_modes: vec![
                 RuntimeMode::ReadOnly,
@@ -534,7 +536,7 @@ impl ProviderSession for CodexSession {
         Some(self.resume_id.clone())
     }
 
-    fn send_turn(&self, prompt: String) -> ProviderFuture<'_, Result<(), ProviderError>> {
+    fn send_turn(&self, prompt: TurnPrompt) -> ProviderFuture<'_, Result<(), ProviderError>> {
         let client = self.client.clone();
         let events = self.events.clone();
         let state = Arc::clone(&self.state);

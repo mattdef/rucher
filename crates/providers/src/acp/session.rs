@@ -12,7 +12,9 @@ use tokio::task::JoinHandle;
 use crate::error::ProviderError;
 use crate::jsonrpc_stdio::{Incoming, RpcClient, RpcConnection};
 use crate::supervise::SupervisedChild;
-use crate::traits::{ProviderEvent, ProviderFuture, ProviderSession, StartSessionParams};
+use crate::traits::{
+    ProviderEvent, ProviderFuture, ProviderSession, StartSessionParams, TurnPrompt,
+};
 
 use super::config::apply_acp_config;
 use super::support::{
@@ -49,6 +51,7 @@ pub struct AcpSession {
     state: Arc<Mutex<AcpState>>,
     resume_id: String,
     flavor: AcpFlavor,
+    supports_images: bool,
     close_session: bool,
     supervisor: tokio::sync::Mutex<Option<SupervisedChild>>,
     event_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
@@ -65,6 +68,7 @@ impl AcpSession {
         flavor: AcpFlavor,
         auth_method: Option<&str>,
         env_gemini_api_key: bool,
+        image_capability: Arc<Mutex<Option<bool>>>,
     ) -> Result<Self, ProviderError> {
         let RpcConnection {
             client,
@@ -83,6 +87,8 @@ impl AcpSession {
         if let Some(method) = auth_method {
             request_authenticate(&client, &init, method).await?;
         }
+        let supports_images = wire::supports_images(&init);
+        *crate::lock_mutex(&image_capability) = Some(supports_images);
         let load_supported = wire::supports_load_session(&init);
         let resume_supported = wire::supports_session_resume(&init);
         let close_supported =
@@ -172,6 +178,7 @@ impl AcpSession {
             state,
             resume_id: session_id,
             flavor,
+            supports_images,
             close_session: close_supported,
             supervisor: tokio::sync::Mutex::new(supervisor),
             event_task: tokio::sync::Mutex::new(Some(handle)),
@@ -184,13 +191,25 @@ impl ProviderSession for AcpSession {
         Some(self.resume_id.clone())
     }
 
-    fn send_turn(&self, prompt: String) -> ProviderFuture<'_, Result<(), ProviderError>> {
+    fn send_turn(&self, prompt: TurnPrompt) -> ProviderFuture<'_, Result<(), ProviderError>> {
+        if prompt.has_images() && !self.supports_images {
+            return Box::pin(async {
+                Err(ProviderError::Protocol(
+                    "l'agent ACP n'annonce pas le support des images (promptCapabilities.image)"
+                        .to_owned(),
+                ))
+            });
+        }
+        // Construire les paramètres (lecture des images) avant de spawner.
+        let peek_session_id = crate::lock_mutex(&self.state).session_id.clone();
+        let prompt_params = wire::prompt_params(&peek_session_id, &prompt);
         let client = self.client.clone();
         let events = self.events.clone();
         let state = Arc::clone(&self.state);
         let flavor = self.flavor;
         Box::pin(async move {
-            let session_id = {
+            let prompt_params = prompt_params?;
+            {
                 let mut guard = crate::lock_mutex(&state);
                 if guard.cancelled {
                     return Err(ProviderError::SessionClosed);
@@ -200,16 +219,12 @@ impl ProviderSession for AcpSession {
                 }
                 guard.turn_active = true;
                 guard.accept_updates = true;
-                guard.session_id.clone()
-            };
+            }
             let task_state = Arc::clone(&state);
             tokio::spawn(async move {
                 // Le prompt est l'opération longue du tour : pas de délai client.
                 let result = client
-                    .request_unbounded(
-                        wire::SESSION_PROMPT,
-                        wire::prompt_params(&session_id, &prompt),
-                    )
+                    .request_unbounded(wire::SESSION_PROMPT, prompt_params)
                     .await;
                 let cancelled = {
                     let mut guard = crate::lock_mutex(&task_state);

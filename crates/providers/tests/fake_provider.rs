@@ -3,7 +3,7 @@ use std::time::Duration;
 use rucher_protocol::{PermissionDecision, RunId, RuntimeMode, ThreadId, Usage};
 use rucher_providers::{
     FakeProvider, FakeScenario, FakeStep, FakeTurn, Provider, ProviderConfig, ProviderError,
-    ProviderEvent, ProviderRegistry, ProvidersConfig, StartSessionParams,
+    ProviderEvent, ProviderRegistry, ProvidersConfig, StartSessionParams, TurnPrompt,
 };
 use tokio::sync::mpsc;
 
@@ -80,7 +80,7 @@ async fn json_scenario_streams_thinking_text_tools_and_usage() {
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let session = provider.start_session(params(), tx).await.unwrap();
-    session.send_turn("Salut".to_owned()).await.unwrap();
+    session.send_turn(TurnPrompt::text("Salut")).await.unwrap();
     let events = collect_turn(&mut rx).await;
     assert_eq!(provider.remaining_scripted_turns(), 0);
     assert_eq!(
@@ -129,7 +129,10 @@ type = "complete"
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let session = provider.start_session(params(), tx).await.unwrap();
-    session.send_turn("Premier".to_owned()).await.unwrap();
+    session
+        .send_turn(TurnPrompt::text("Premier"))
+        .await
+        .unwrap();
     assert_eq!(
         collect_turn(&mut rx).await,
         vec![
@@ -143,7 +146,7 @@ type = "complete"
     // Le scénario est épuisé : le provider répond par défaut.
     let (tx, mut rx) = mpsc::unbounded_channel();
     let session = provider.start_session(params(), tx).await.unwrap();
-    session.send_turn("Salut".to_owned()).await.unwrap();
+    session.send_turn(TurnPrompt::text("Salut")).await.unwrap();
     assert_eq!(
         collect_turn(&mut rx).await,
         vec![
@@ -194,7 +197,7 @@ async fn permission_request_pauses_until_valid_response_and_deny_fails_turn() {
     // Tour 1 : identifiant inconnu refusé, puis autorisation.
     let (tx, mut rx) = mpsc::unbounded_channel();
     let session = provider.start_session(params(), tx).await.unwrap();
-    session.send_turn("Lance".to_owned()).await.unwrap();
+    session.send_turn(TurnPrompt::text("Lance")).await.unwrap();
     assert_eq!(
         next_event(&mut rx).await,
         ProviderEvent::PermissionRequested {
@@ -231,7 +234,7 @@ async fn permission_request_pauses_until_valid_response_and_deny_fails_turn() {
     // Tour 2 : refus → échec du tour.
     let (tx, mut rx) = mpsc::unbounded_channel();
     let session = provider.start_session(params(), tx).await.unwrap();
-    session.send_turn("Danger".to_owned()).await.unwrap();
+    session.send_turn(TurnPrompt::text("Danger")).await.unwrap();
     assert_eq!(
         next_event(&mut rx).await,
         ProviderEvent::PermissionRequested {
@@ -287,7 +290,7 @@ async fn error_exit_cancel_and_closed_session_behaviours() {
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let session = provider.start_session(params(), tx).await.unwrap();
-    session.send_turn("1".to_owned()).await.unwrap();
+    session.send_turn(TurnPrompt::text("1")).await.unwrap();
     assert_eq!(
         collect_turn(&mut rx).await,
         vec![ProviderEvent::TurnFailed {
@@ -298,7 +301,7 @@ async fn error_exit_cancel_and_closed_session_behaviours() {
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let session = provider.start_session(params(), tx).await.unwrap();
-    session.send_turn("2".to_owned()).await.unwrap();
+    session.send_turn(TurnPrompt::text("2")).await.unwrap();
     assert_eq!(
         collect_turn(&mut rx).await,
         vec![ProviderEvent::Exited { code: Some(3) }]
@@ -307,7 +310,7 @@ async fn error_exit_cancel_and_closed_session_behaviours() {
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let session = provider.start_session(params(), tx).await.unwrap();
-    session.send_turn("3".to_owned()).await.unwrap();
+    session.send_turn(TurnPrompt::text("3")).await.unwrap();
     assert_eq!(
         next_event(&mut rx).await,
         ProviderEvent::TextDelta("début".to_owned())
@@ -321,7 +324,7 @@ async fn error_exit_cancel_and_closed_session_behaviours() {
     );
     session.shutdown().await.unwrap();
     assert_eq!(
-        session.send_turn("après".to_owned()).await,
+        session.send_turn(TurnPrompt::text("après")).await,
         Err(ProviderError::SessionClosed)
     );
 }
@@ -362,7 +365,7 @@ async fn scenario_file_and_provider_registry_from_config() {
     let provider = registry.get("fake").unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let session = provider.start_session(params(), tx).await.unwrap();
-    session.send_turn("x".to_owned()).await.unwrap();
+    session.send_turn(TurnPrompt::text("x")).await.unwrap();
     assert_eq!(
         collect_turn(&mut rx).await,
         vec![

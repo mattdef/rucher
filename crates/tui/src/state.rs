@@ -342,6 +342,15 @@ impl ComposerState {
         self.insert_char('\n');
     }
 
+    /// Insère `text` au curseur (collage) et avance le curseur après le texte inséré.
+    pub fn insert_text(&mut self, text: &str) {
+        self.clamp_cursor();
+        self.text.insert_str(self.cursor, text);
+        self.cursor += text.len();
+        self.history_index = None;
+        self.slash_selected = 0;
+    }
+
     pub fn backspace(&mut self) {
         self.clamp_cursor();
         if self.cursor == 0 {
@@ -775,6 +784,8 @@ pub struct App {
     pub focus: Focus,
     pub new_thread: NewThreadState,
     pub new_thread_models: Vec<ModelInfo>,
+    /// Catalogues de modèles récupérés à la demande (par provider), pour la capacité images.
+    pub model_catalogs: HashMap<String, Vec<ModelInfo>>,
     pub catalog_loading: bool,
     pub catalog_request_id: u64,
     pub catalog_tx: Option<tokio::sync::mpsc::UnboundedSender<CatalogFetch>>,
@@ -853,6 +864,7 @@ impl App {
             focus: Focus::Composer,
             new_thread: NewThreadState::default(),
             new_thread_models: Vec::new(),
+            model_catalogs: HashMap::new(),
             catalog_loading: false,
             catalog_request_id: 0,
             catalog_tx: None,
@@ -974,6 +986,7 @@ impl App {
         self.pending_thinking.clear();
         self.stream_render_cache.clear();
         self.render_cache.clear();
+        self.model_catalogs.clear();
         self.selection = None;
         self.undo = None;
         self.panel = Panel::None;
@@ -1119,5 +1132,29 @@ impl App {
             .as_ref()
             .map(|detail| detail.subagents.as_slice())
             .unwrap_or(&[])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_text_inserts_at_cursor_and_advances() {
+        let mut composer = ComposerState::default();
+        composer.set_text("bonjour monde");
+        // Curseur après « bonjour ».
+        composer.cursor = 7;
+        composer.history_index = Some(2);
+        composer.slash_selected = 3;
+        composer.insert_text(" beau");
+        assert_eq!(composer.text, "bonjour beau monde");
+        assert_eq!(composer.cursor, 12);
+        assert_eq!(composer.history_index, None);
+        assert_eq!(composer.slash_selected, 0);
+
+        composer.insert_text(" !");
+        assert_eq!(composer.text, "bonjour beau ! monde");
+        assert_eq!(composer.cursor, 14);
     }
 }

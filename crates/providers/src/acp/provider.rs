@@ -1,7 +1,7 @@
 //! Provider ACP (capacités, catalogue de modèles, démarrage de session).
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use rucher_protocol::{ModelInfo, ProviderCapabilities, ProviderInfo, RuntimeMode};
@@ -49,6 +49,7 @@ pub struct AcpProvider {
     pub(super) extra_env: Vec<(String, String)>,
     auth_method: Option<String>,
     catalog: Arc<tokio::sync::Mutex<CatalogCache>>,
+    image_capability: Arc<Mutex<Option<bool>>>,
 }
 
 impl AcpProvider {
@@ -219,6 +220,7 @@ impl AcpProvider {
             extra_env,
             auth_method: None,
             catalog: Arc::new(tokio::sync::Mutex::new(CatalogCache::default())),
+            image_capability: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -229,9 +231,20 @@ impl AcpProvider {
     }
 }
 
+fn apply_image_capability(models: &mut [ModelInfo], capability: Option<bool>) {
+    if let Some(value) = capability {
+        for model in models {
+            model.supports_images = value;
+        }
+    }
+}
+
 impl Provider for AcpProvider {
     fn info(&self) -> ProviderInfo {
-        self.info.clone()
+        let mut info = self.info.clone();
+        let capability = *crate::lock_mutex(&self.image_capability);
+        apply_image_capability(&mut info.capabilities.models, capability);
+        info
     }
 
     fn start_session(
@@ -247,6 +260,7 @@ impl Provider for AcpProvider {
         let extra_env = self.extra_env.clone();
         let auth_method = self.auth_method.clone();
         let env_gemini_api_key = env_gemini_api_key_present();
+        let image_capability = Arc::clone(&self.image_capability);
         Box::pin(async move {
             if !info.available {
                 return Err(ProviderError::Unavailable(
@@ -279,6 +293,7 @@ impl Provider for AcpProvider {
                 flavor,
                 auth_method.as_deref(),
                 env_gemini_api_key,
+                image_capability,
             )
             .await?;
             Ok(Box::new(session) as Box<dyn ProviderSession>)
@@ -295,10 +310,13 @@ impl Provider for AcpProvider {
         let extra_env = self.extra_env.clone();
         let auth_method = self.auth_method.clone();
         let env_gemini_api_key = env_gemini_api_key_present();
+        let image_capability = Arc::clone(&self.image_capability);
         let cwd = cwd.to_path_buf();
         Box::pin(async move {
             if !dynamic {
-                return Ok(info.capabilities.models);
+                let mut models = info.capabilities.models;
+                apply_image_capability(&mut models, *crate::lock_mutex(&image_capability));
+                return Ok(models);
             }
             if !info.available {
                 return Err(ProviderError::Unavailable(
@@ -347,12 +365,16 @@ impl Provider for AcpProvider {
                     info.id
                 )));
             }
+            if let Some(first) = probed.first() {
+                *crate::lock_mutex(&image_capability) = Some(first.supports_images);
+            }
             let mut models = info.capabilities.models.clone();
             for model in probed {
                 if !models.iter().any(|existing| existing.id == model.id) {
                     models.push(model);
                 }
             }
+            apply_image_capability(&mut models, *crate::lock_mutex(&image_capability));
             guard.cwd = Some(cwd);
             guard.fetched_at = Some(Instant::now());
             guard.models = models.clone();

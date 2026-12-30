@@ -6,8 +6,12 @@ use rucher_protocol::{
 };
 use serde_json::{Value, json};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
 use super::AcpFlavor;
-use crate::traits::ProviderEvent;
+use crate::error::ProviderError;
+use crate::traits::{ProviderEvent, TurnPart, TurnPrompt};
 
 pub const INITIALIZE: &str = "initialize";
 pub const AUTHENTICATE: &str = "authenticate";
@@ -99,11 +103,42 @@ pub fn auth_method_ids(init: &Value, agent_only: bool) -> Vec<String> {
         .collect()
 }
 
-pub fn prompt_params(session_id: &str, prompt: &str) -> Value {
-    json!({
+/// L'agent annonce-t-il le support des images (`promptCapabilities.image`) ?
+pub fn supports_images(init: &Value) -> bool {
+    init.pointer("/agentCapabilities/promptCapabilities/image")
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+pub fn prompt_params(session_id: &str, prompt: &TurnPrompt) -> Result<Value, ProviderError> {
+    let mut blocks = Vec::new();
+    for part in &prompt.parts {
+        match part {
+            TurnPart::Text(text) if !text.is_empty() => {
+                blocks.push(json!({ "type": "text", "text": text }));
+            }
+            TurnPart::Text(_) => {}
+            TurnPart::Image {
+                path, mime_type, ..
+            } => {
+                let bytes = std::fs::read(path).map_err(|err| {
+                    ProviderError::Protocol(format!(
+                        "lecture de l'image {} : {err}",
+                        path.display()
+                    ))
+                })?;
+                blocks.push(json!({
+                    "type": "image",
+                    "mimeType": mime_type,
+                    "data": BASE64_STANDARD.encode(bytes),
+                }));
+            }
+        }
+    }
+    Ok(json!({
         "sessionId": session_id,
-        "prompt": [{ "type": "text", "text": prompt }]
-    })
+        "prompt": blocks,
+    }))
 }
 
 pub fn session_cancel_params(session_id: &str) -> Value {
@@ -181,6 +216,7 @@ pub fn parse_models(result: &Value) -> Vec<ModelInfo> {
             name: current.to_owned(),
             description: None,
             variants: current_variants,
+            supports_images: false,
         }];
     }
     let mut models = Vec::new();
@@ -210,6 +246,7 @@ pub fn parse_models(result: &Value) -> Vec<ModelInfo> {
             name: name.to_owned(),
             description,
             variants,
+            supports_images: false,
         });
     }
     models

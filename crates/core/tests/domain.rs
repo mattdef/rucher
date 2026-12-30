@@ -286,6 +286,31 @@ fn empty_or_whitespace_message_is_rejected() {
 }
 
 #[test]
+fn empty_message_with_image_attachment_is_accepted() {
+    let mut harness = Harness::with_thread();
+    let events = harness.execute(Command::SendMessage {
+        content: String::new(),
+        attachments: vec![rucher_protocol::MessageAttachment::Image {
+            blob: "a".repeat(64),
+            mime_type: "image/png".to_owned(),
+            label: Some("capture.png".to_owned()),
+            size: 42,
+        }],
+        mode: rucher_protocol::SendMode::Queue,
+    });
+    assert!(matches!(
+        events.as_slice(),
+        [
+            Event::MessageAdded { .. },
+            Event::TurnQueued { .. },
+            Event::RunPromoted { .. }
+        ]
+    ));
+    assert_eq!(harness.state.messages.len(), 1);
+    assert!(harness.state.messages[0].content.is_empty());
+}
+
+#[test]
 fn run_started_moves_queued_run_to_running() {
     let mut harness = Harness::with_thread();
     let run_id = harness.send("Bonjour");

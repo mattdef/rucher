@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rucher_core::{Effect, Event, ThreadState};
 use rucher_protocol::{
@@ -154,6 +154,7 @@ enum Request {
 #[derive(Debug, Clone)]
 pub struct Store {
     tx: mpsc::Sender<Request>,
+    data_dir: PathBuf,
 }
 
 impl Store {
@@ -168,6 +169,10 @@ impl Store {
         options: StoreOptions,
     ) -> Result<Self, StoreError> {
         let path = path.as_ref().to_path_buf();
+        let data_dir = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -195,10 +200,18 @@ impl Store {
             .map_err(StoreError::Io)?;
 
         match init_rx.recv() {
-            Ok(Ok(())) => Ok(Self { tx: request_tx }),
+            Ok(Ok(())) => Ok(Self {
+                tx: request_tx,
+                data_dir,
+            }),
             Ok(Err(err)) => Err(err),
             Err(_) => Err(StoreError::Closed),
         }
+    }
+
+    /// Répertoire de données déduit du chemin de la base (parent).
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     async fn request<T>(&self, build: impl FnOnce(Reply<T>) -> Request) -> Result<T, StoreError> {

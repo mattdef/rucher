@@ -340,6 +340,8 @@ pub(super) async fn dispatch(
         Method::ThreadSend => {
             check_scopes(scopes, Scopes::OPERATE)?;
             let params: ThreadSendParams = parse_params(request)?;
+            crate::attachments::validate_image_attachments(&state.store, &params.attachments)
+                .map_err(|err| protocol_error(ErrorCode::InvalidParams, err))?;
             let detail = thread_detail(state, params.thread_id).await?;
             let project = project_for_thread(state, &detail).await?;
             ensure_project_directory(&project)?;

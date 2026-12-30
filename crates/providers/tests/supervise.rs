@@ -155,7 +155,9 @@ async fn graceful_wait_returns_when_child_exits_by_itself() {
 #[tokio::test]
 async fn antigravity_provider_spawns_helper_with_default_acp_args_and_usage() {
     use rucher_protocol::{RunId, RuntimeMode, ThreadId, Usage};
-    use rucher_providers::{AcpProvider, Provider as _, ProviderEvent, StartSessionParams};
+    use rucher_providers::{
+        AcpProvider, Provider as _, ProviderEvent, StartSessionParams, TurnPrompt,
+    };
     use tokio::sync::mpsc;
 
     let provider = AcpProvider::antigravity(HELPER, Vec::new());
@@ -182,7 +184,7 @@ async fn antigravity_provider_spawns_helper_with_default_acp_args_and_usage() {
         .await
         .expect("start_session via helper ACP (args par défaut ['acp'])");
     assert_eq!(session.resume_id().as_deref(), Some("helper-session"));
-    session.send_turn("ping".to_owned()).await.unwrap();
+    session.send_turn(TurnPrompt::text("ping")).await.unwrap();
 
     let mut deltas = Vec::new();
     let mut completed = None;

@@ -292,6 +292,10 @@ L'agent racine peut déléguer via des blocs exacts, **hors fence de code** :
 <rucher-delegation>{"agent":"explorer","task":"Lister les fichiers du module X"}</rucher-delegation>
 ```
 
+- L'orchestrateur peut utiliser directement les outils de lecture seule du provider (`read`, `glob/grep/list`)
+  pour répondre rapidement aux questions simples sur le workspace ; les outils mutants ou d'exécution
+  (`write`, `edit`, `shell/bash`, `task/subagent` natif, etc.) sont interdits par le prompt, toute action
+  passant par les blocs `<rucher-delegation>`.
 - Maximum **4 blocs par tour**, **4 tours d'orchestrateur par run**, **12 sous-agents au
   total par run** ; exécution **séquentielle**, profondeur de délégation **1** (un
   sous-agent ne délègue jamais à son tour).

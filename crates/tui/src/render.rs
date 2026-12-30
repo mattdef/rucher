@@ -202,6 +202,9 @@ fn attachment_label(attachment: &MessageAttachment) -> String {
         } => format!("{provider_id}/{model_id}"),
         MessageAttachment::Project { name, .. } => format!("projet {name}"),
         MessageAttachment::PullRequest { reference } => format!("PR {reference}"),
+        MessageAttachment::Image { label, .. } => {
+            label.clone().unwrap_or_else(|| "image".to_owned())
+        }
     }
 }
 
@@ -224,4 +227,27 @@ fn styled_selection_line(
         spans.push(Span::styled(" ".repeat(pad), app.theme.selected_style()));
     }
     Line::from(spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attachment_label_for_images() {
+        let with_label = MessageAttachment::Image {
+            blob: "a".repeat(64),
+            mime_type: "image/png".to_owned(),
+            label: Some("capture.png".to_owned()),
+            size: 10,
+        };
+        assert_eq!(attachment_label(&with_label), "capture.png");
+        let without_label = MessageAttachment::Image {
+            blob: "b".repeat(64),
+            mime_type: "image/jpeg".to_owned(),
+            label: None,
+            size: 10,
+        };
+        assert_eq!(attachment_label(&without_label), "image");
+    }
 }

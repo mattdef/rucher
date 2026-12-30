@@ -13,7 +13,7 @@ use super::provider::AcpProvider;
 use super::session::AcpSession;
 use super::support::is_auth_required;
 use crate::jsonrpc_stdio::{JsonRpcError, RpcConnection, spawn_jsonrpc};
-use crate::traits::{Provider, ProviderEvent, ProviderSession, StartSessionParams};
+use crate::traits::{Provider, ProviderEvent, ProviderSession, StartSessionParams, TurnPrompt};
 
 fn params(resume_id: Option<&str>) -> StartSessionParams {
     StartSessionParams {
@@ -163,10 +163,11 @@ async fn fixture_streams_updates_tools_and_permission_request() {
         AcpFlavor::Generic,
         None,
         false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
     )
     .await
     .unwrap();
-    session.send_turn("Salut".to_owned()).await.unwrap();
+    session.send_turn(TurnPrompt::text("Salut")).await.unwrap();
 
     let mut events = Vec::new();
     loop {
@@ -294,6 +295,7 @@ async fn fixture_uses_session_load_when_resume_id_is_set() {
         AcpFlavor::Generic,
         None,
         false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
     )
     .await
     .unwrap();
@@ -363,6 +365,7 @@ async fn fixture_ignores_session_load_replay_notifications() {
         AcpFlavor::Generic,
         None,
         false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
     )
     .await
     .unwrap();
@@ -372,7 +375,7 @@ async fn fixture_ignores_session_load_replay_notifications() {
     );
 
     session
-        .send_turn("Nouvelle question".to_owned())
+        .send_turn(TurnPrompt::text("Nouvelle question"))
         .await
         .unwrap();
     let mut events = Vec::new();
@@ -442,6 +445,7 @@ async fn fixture_falls_back_to_session_new_when_load_fails() {
         AcpFlavor::Generic,
         None,
         false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
     )
     .await
     .expect("repli session/new");
@@ -484,10 +488,11 @@ async fn fixture_connection_closed_mid_turn_emits_turn_failed() {
         AcpFlavor::Generic,
         None,
         false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
     )
     .await
     .unwrap();
-    session.send_turn("Salut".to_owned()).await.unwrap();
+    session.send_turn(TurnPrompt::text("Salut")).await.unwrap();
     assert_eq!(
         next_event(&mut rx).await,
         ProviderEvent::TextDelta("partiel".to_owned())
@@ -545,10 +550,11 @@ async fn fixture_cancel_sends_session_cancel_and_suppresses_completion() {
         AcpFlavor::Generic,
         None,
         false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
     )
     .await
     .unwrap();
-    session.send_turn("Salut".to_owned()).await.unwrap();
+    session.send_turn(TurnPrompt::text("Salut")).await.unwrap();
     assert_eq!(
         next_event(&mut rx).await,
         ProviderEvent::TextDelta("début".to_owned())
@@ -596,7 +602,7 @@ async fn real_vibe_acp_simple_turn() {
         .await
         .expect("start_session ACP Vibe réel");
     session
-        .send_turn("Réponds uniquement par le mot OK.".to_owned())
+        .send_turn(TurnPrompt::text("Réponds uniquement par le mot OK."))
         .await
         .expect("send_turn Vibe");
     let mut events = Vec::new();
@@ -738,7 +744,7 @@ async fn probe_vibe_acp_resume() {
     let resume_id = session.resume_id().expect("resume_id Vibe");
     // Vibe ne persiste la session qu'après un premier message.
     session
-        .send_turn("Réponds uniquement par OK.".to_owned())
+        .send_turn(TurnPrompt::text("Réponds uniquement par OK."))
         .await
         .expect("send_turn Vibe");
     let _ = timeout(Duration::from_secs(120), async {
@@ -796,7 +802,7 @@ async fn real_opencode_acp_simple_turn() {
         .await
         .expect("start_session ACP OpenCode réel");
     session
-        .send_turn("Réponds uniquement par le mot OK.".to_owned())
+        .send_turn(TurnPrompt::text("Réponds uniquement par le mot OK."))
         .await
         .expect("send_turn OpenCode");
     let mut events = Vec::new();
@@ -865,11 +871,10 @@ async fn real_opencode_acp_tool_command_on_machine() {
         .await
         .expect("start_session OpenCode réel");
     session
-        .send_turn(
+        .send_turn(TurnPrompt::text(
             "Dans le répertoire courant, crée le fichier opencode_real_test.txt contenant exactement OK \
-             avec une commande shell, puis réponds DONE."
-                .to_owned(),
-        )
+             avec une commande shell, puis réponds DONE.",
+        ))
         .await
         .expect("send_turn OpenCode");
     let mut approvals = 0usize;
@@ -930,7 +935,7 @@ async fn probe_opencode_acp_session_load() {
         .expect("session OpenCode");
     let resume_id = session.resume_id().expect("sessionId OpenCode");
     session
-        .send_turn("Réponds uniquement par OK.".to_owned())
+        .send_turn(TurnPrompt::text("Réponds uniquement par OK."))
         .await
         .unwrap();
     let _ = timeout(Duration::from_secs(120), async {
@@ -1068,6 +1073,7 @@ async fn fixture_applies_model_variant_and_mode() {
         AcpFlavor::Generic,
         None,
         false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
     )
     .await
     .unwrap();
@@ -1386,6 +1392,7 @@ async fn fixture_antigravity_applies_model_thought_level_and_mode() {
         AcpFlavor::Antigravity,
         None,
         false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
     )
     .await
     .unwrap();
@@ -1454,6 +1461,7 @@ async fn fixture_antigravity_auto_falls_back_to_default_when_unavailable() {
         AcpFlavor::Antigravity,
         None,
         false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
     )
     .await
     .unwrap();
@@ -1502,6 +1510,7 @@ async fn fixture_antigravity_readonly_requires_plan() {
         AcpFlavor::Antigravity,
         None,
         false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
     )
     .await
     .err()
@@ -1556,6 +1565,7 @@ async fn fixture_antigravity_prefers_session_resume_without_replay() {
         AcpFlavor::Antigravity,
         None,
         false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
     )
     .await
     .unwrap();
@@ -1609,6 +1619,7 @@ async fn fixture_antigravity_load_missing_configoptions_keeps_resume_id() {
         AcpFlavor::Antigravity,
         None,
         false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
     )
     .await
     .unwrap();
@@ -1654,6 +1665,7 @@ async fn fixture_antigravity_auth_required_is_actionable() {
             AcpFlavor::Antigravity,
             None,
             false,
+            std::sync::Arc::new(std::sync::Mutex::new(None)),
         )
         .await
         .err()
@@ -1736,6 +1748,7 @@ async fn fixture_antigravity_api_key_env_auth_retry() {
         AcpFlavor::Antigravity,
         None,
         true,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
     )
     .await
     .unwrap();
@@ -1802,6 +1815,7 @@ async fn fixture_antigravity_explicit_auth_method_precedes_session_new() {
         AcpFlavor::Antigravity,
         Some("oauth-personal"),
         false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
     )
     .await
     .unwrap();
@@ -1831,6 +1845,7 @@ async fn fixture_antigravity_explicit_auth_method_precedes_session_new() {
         AcpFlavor::Antigravity,
         Some("terminal-login"),
         false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
     )
     .await
     .err()
@@ -2181,7 +2196,7 @@ async fn real_antigravity_simple_turn() {
         .await
         .expect("start_session Antigravity réel");
     session
-        .send_turn("Réponds uniquement par le mot OK.".to_owned())
+        .send_turn(TurnPrompt::text("Réponds uniquement par le mot OK."))
         .await
         .expect("send_turn Antigravity");
     let events = collect_antigravity_turn(&*session, &mut rx, 180).await;
@@ -2220,7 +2235,9 @@ async fn probe_antigravity_resume() {
         .expect("session Antigravity initiale");
     let resume_id = session.resume_id().expect("resume_id Antigravity");
     session
-        .send_turn("Mémorise le mot ZEBRA7. Réponds uniquement par le mot OK.".to_owned())
+        .send_turn(TurnPrompt::text(
+            "Mémorise le mot ZEBRA7. Réponds uniquement par le mot OK.",
+        ))
         .await
         .expect("send_turn Antigravity tour 1");
     let events = collect_antigravity_turn(&*session, &mut rx, 180).await;
@@ -2243,9 +2260,9 @@ async fn probe_antigravity_resume() {
         .expect("reprise Antigravity");
     assert_eq!(resumed.resume_id().as_deref(), Some(resume_id.as_str()));
     resumed
-        .send_turn(
-            "Quel mot t'ai-je demandé de mémoriser ? Réponds uniquement par ce mot.".to_owned(),
-        )
+        .send_turn(TurnPrompt::text(
+            "Quel mot t'ai-je demandé de mémoriser ? Réponds uniquement par ce mot.",
+        ))
         .await
         .expect("send_turn Antigravity tour 2");
     let events = collect_antigravity_turn(&*resumed, &mut rx2, 180).await;
@@ -2278,11 +2295,10 @@ async fn real_antigravity_tool_command_on_machine() {
         .await
         .expect("start_session Antigravity réel");
     session
-        .send_turn(
+        .send_turn(TurnPrompt::text(
             "Dans le répertoire courant, crée le fichier antigravity_real_test.txt contenant exactement OK \
-             avec une commande shell, puis réponds DONE."
-                .to_owned(),
-        )
+             avec une commande shell, puis réponds DONE.",
+        ))
         .await
         .expect("send_turn Antigravity");
     let mut approvals = 0usize;
@@ -2341,6 +2357,7 @@ async fn handshake_times_out_when_agent_never_answers() {
         AcpFlavor::Generic,
         None,
         false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
     )
     .await;
     match result {

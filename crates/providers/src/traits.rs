@@ -10,6 +10,53 @@ use tokio::sync::mpsc;
 
 use crate::error::ProviderError;
 
+/// Bloc d'un tour envoyé à un provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnPart {
+    Text(String),
+    Image {
+        path: PathBuf,
+        mime_type: String,
+        label: Option<String>,
+    },
+}
+
+/// Prompt d'un tour : texte et/ou images jointes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TurnPrompt {
+    pub parts: Vec<TurnPart>,
+}
+
+impl TurnPrompt {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            parts: vec![TurnPart::Text(text.into())],
+        }
+    }
+
+    pub fn from_parts(parts: Vec<TurnPart>) -> Self {
+        Self { parts }
+    }
+
+    pub fn has_images(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|part| matches!(part, TurnPart::Image { .. }))
+    }
+
+    /// Concatène les blocs texte non vides par `\n\n`.
+    pub fn text_only(&self) -> String {
+        self.parts
+            .iter()
+            .filter_map(|part| match part {
+                TurnPart::Text(text) if !text.is_empty() => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+}
+
 /// Future boxée renvoyée par les méthodes asynchrones des providers.
 pub type ProviderFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -118,7 +165,7 @@ pub trait Provider: Send + Sync {
 /// Session provider active (identifiée par `(thread_id, run_id)` dans le runtime).
 pub trait ProviderSession: Send + Sync {
     /// Envoie le prompt du tour courant.
-    fn send_turn(&self, prompt: String) -> ProviderFuture<'_, Result<(), ProviderError>>;
+    fn send_turn(&self, prompt: TurnPrompt) -> ProviderFuture<'_, Result<(), ProviderError>>;
 
     /// Transmet la décision utilisateur pour une demande de permission provider.
     fn respond_permission(

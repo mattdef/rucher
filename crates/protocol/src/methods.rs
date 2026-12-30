@@ -52,6 +52,7 @@ pub mod method_names {
     pub const AGENT_RESTART_SESSION: &str = "agent.restartSession";
     pub const AGENT_LIST: &str = "agent.list";
     pub const ACTIVITY_LIST: &str = "activity.list";
+    pub const ATTACHMENT_UPLOAD: &str = "attachment.upload";
 
     /// Toutes les méthodes connues, dans l'ordre de déclaration.
     pub const ALL: &[&str] = &[
@@ -103,6 +104,7 @@ pub mod method_names {
         AGENT_RESTART_SESSION,
         AGENT_LIST,
         ACTIVITY_LIST,
+        ATTACHMENT_UPLOAD,
     ];
 }
 
@@ -193,6 +195,7 @@ pub enum Method {
     AgentRestartSession,
     AgentList,
     ActivityList,
+    AttachmentUpload,
     Unknown(String),
 }
 
@@ -248,6 +251,7 @@ impl Method {
             method_names::AGENT_RESTART_SESSION => Self::AgentRestartSession,
             method_names::AGENT_LIST => Self::AgentList,
             method_names::ACTIVITY_LIST => Self::ActivityList,
+            method_names::ATTACHMENT_UPLOAD => Self::AttachmentUpload,
             other => Self::Unknown(other.to_owned()),
         }
     }
@@ -303,6 +307,7 @@ impl Method {
             Self::AgentRestartSession => method_names::AGENT_RESTART_SESSION,
             Self::AgentList => method_names::AGENT_LIST,
             Self::ActivityList => method_names::ACTIVITY_LIST,
+            Self::AttachmentUpload => method_names::ATTACHMENT_UPLOAD,
             Self::Unknown(name) => name.as_str(),
         }
     }
