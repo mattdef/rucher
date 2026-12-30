@@ -64,7 +64,11 @@ pub async fn run_attach(addr: &str, token: &str) -> Result<(), Box<dyn std::erro
     let mut terminal = ratatui::init();
     // Souris : clic pour changer de thread / focus, molette pour défiler.
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
-    // Collage terminal (texte et chemins glissés-déposés) via bracketed paste.
+    // Collage terminal (texte et chemins glissés-déposés) via bracketed paste,
+    // hors Windows uniquement : crossterm Windows (API console héritée) n'émet
+    // jamais `Event::Paste`, et émettre `?2004h` y ferait entourer les collages
+    // texte de marqueurs que Windows Terminal ne sait pas faire parser ensuite.
+    #[cfg(not(windows))]
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
     // Protocole clavier progressif Kitty (Linux/macOS, y compris via tmux/SSH) :
     // permet de distinguer Maj+Entrée et Ctrl+Entrée d'Entrée. Sur Windows natif,
@@ -161,6 +165,7 @@ pub async fn run_attach(addr: &str, token: &str) -> Result<(), Box<dyn std::erro
             crossterm::event::PopKeyboardEnhancementFlags
         );
     }
+    #[cfg(not(windows))]
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
     ratatui::restore();

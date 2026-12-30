@@ -83,7 +83,8 @@ Prérequis : Rust stable `1.99.1` (épinglé par `rust-toolchain.toml` et lu par
 
 ## État / limites connues
 
-- Version `0.3.0` : protocole v2, TUI parité cœur, providers ACP (OpenCode, Mistral Vibe,
+- Version `0.3.1` : protocole v3 (pièces jointes images par collage/glisser-déposer),
+  TUI parité cœur, providers ACP (OpenCode, Mistral Vibe,
   Google Antigravity via `agy acp`) et Codex avec catalogue dynamique, sous-agents et stderr
   dans l'activité, rollback conversationnel natif Codex, rewind ACP par reconstruction de
   contexte borné, terminal PTY serveur.

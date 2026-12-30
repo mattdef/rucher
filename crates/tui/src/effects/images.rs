@@ -472,13 +472,38 @@ async fn upload_and_chip(
     mime: &str,
     label: Option<String>,
     display_label: &str,
-) {
+) -> bool {
     match upload_image(app, client, bytes, mime, label).await {
         Ok(attachment) => {
             app.composer.chips.push(attachment);
             app.success(format!("Image jointe : {display_label}"));
+            true
         }
-        Err(err) => app.error(format!("Envoi de l'image impossible : {err}")),
+        Err(err) => {
+            app.error(format!("Envoi de l'image impossible : {err}"));
+            false
+        }
+    }
+}
+
+/// Lit et prépare le fichier image `path` ; erreurs affichées via `app.error`.
+fn prepare_file_image(app: &mut App, path: &str) -> Option<(Vec<u8>, String, Option<String>)> {
+    let label = Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned());
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            app.error(format!("Lecture de l'image impossible : {err}"));
+            return None;
+        }
+    };
+    match prepare_image_bytes(bytes) {
+        Ok((prepared, mime)) => Some((prepared, mime, label)),
+        Err(err) => {
+            app.error(err);
+            None
+        }
     }
 }
 
@@ -492,25 +517,34 @@ pub(crate) async fn attach_image_file(app: &mut App, client: &Client, path: &str
         app.info("Images non prises en charge par ce modèle : le chemin est joint comme fichier.");
         return;
     }
-    let label = Path::new(path)
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned());
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            app.error(format!("Lecture de l'image impossible : {err}"));
-            return;
+    if let Some((prepared, mime, label)) = prepare_file_image(app, path) {
+        let display_label = label.clone().unwrap_or_else(|| "image".to_owned());
+        upload_and_chip(app, client, prepared, &mime, label, &display_label).await;
+    }
+}
+
+/// Joint les images `paths` au composer (conversion à l'envoi d'un texte ne
+/// contenant que des chemins d'images, ex. glisser-déposer Windows sans
+/// bracketed paste). Vérifie la capacité du modèle une seule fois ; retourne
+/// `true` si au moins une image a été jointe.
+pub(crate) async fn attach_image_paths_on_send(
+    app: &mut App,
+    client: &Client,
+    paths: &[String],
+) -> bool {
+    if !model_supports_images(app, client).await {
+        return false;
+    }
+    let mut attached = false;
+    for path in paths {
+        if let Some((prepared, mime, label)) = prepare_file_image(app, path) {
+            let display_label = label.clone().unwrap_or_else(|| "image".to_owned());
+            if upload_and_chip(app, client, prepared, &mime, label, &display_label).await {
+                attached = true;
+            }
         }
-    };
-    let (prepared, mime) = match prepare_image_bytes(bytes) {
-        Ok(prepared) => prepared,
-        Err(err) => {
-            app.error(err);
-            return;
-        }
-    };
-    let display_label = label.clone().unwrap_or_else(|| "image".to_owned());
-    upload_and_chip(app, client, prepared, &mime, label, &display_label).await;
+    }
+    attached
 }
 
 /// Joint une image RGBA lue dans le presse-papiers.

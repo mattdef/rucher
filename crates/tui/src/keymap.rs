@@ -211,6 +211,13 @@ pub struct Keymap {
     pub load_error: Option<String>,
 }
 
+/// Raccourci de collage par défaut : Windows Terminal intercepte `Ctrl+V`
+/// (`Terminal.PasteFromClipboard`), donc `Alt+V` sous Windows.
+#[cfg(windows)]
+const DEFAULT_PASTE_IMAGE_CHORD: &str = "alt+v";
+#[cfg(not(windows))]
+const DEFAULT_PASTE_IMAGE_CHORD: &str = "ctrl+v";
+
 impl Keymap {
     pub fn load_default() -> Self {
         let mut bindings = HashMap::new();
@@ -249,7 +256,7 @@ impl Keymap {
             (Action::Stash, "ctrl+s"),
             (Action::CopyComposer, "ctrl+y"),
             (Action::AttachFile, "ctrl+a"),
-            (Action::PasteImage, "ctrl+v"),
+            (Action::PasteImage, DEFAULT_PASTE_IMAGE_CHORD),
             (Action::Rename, "r"),
             (Action::Pin, "!"),
             (Action::Settle, "z"),
@@ -601,6 +608,25 @@ mod tests {
         assert!(Keymap::load_default().matches(
             Action::CopyComposer,
             KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)
+        ));
+    }
+
+    #[test]
+    fn paste_image_defaults_to_alt_v_on_windows_and_ctrl_v_elsewhere() {
+        let keymap = Keymap::load_default();
+        let (expected_chord, expected_modifiers, other_modifiers) = if cfg!(windows) {
+            ("alt+v", KeyModifiers::ALT, KeyModifiers::CONTROL)
+        } else {
+            ("ctrl+v", KeyModifiers::CONTROL, KeyModifiers::ALT)
+        };
+        assert_eq!(keymap.chord(Action::PasteImage), expected_chord);
+        assert!(keymap.matches(
+            Action::PasteImage,
+            KeyEvent::new(KeyCode::Char('v'), expected_modifiers)
+        ));
+        assert!(!keymap.matches(
+            Action::PasteImage,
+            KeyEvent::new(KeyCode::Char('v'), other_modifiers)
         ));
     }
 

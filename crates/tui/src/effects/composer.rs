@@ -52,6 +52,26 @@ async fn send_composer(app: &mut App, client: &Client) {
         }
         return;
     }
+    // Glisser-déposer sans bracketed paste (notamment sous Windows) : le chemin
+    // arrive comme du texte ; si le message ne contient que des chemins d'images
+    // existants, les convertir en pièces jointes à l'envoi (avant le test slash,
+    // un chemin Unix absolu commence par `/`).
+    if app.composer.chips.is_empty() {
+        let paths = super::images::extract_image_paths(&content);
+        if !paths.is_empty() {
+            if super::images::attach_image_paths_on_send(app, client, &paths).await {
+                send_thread_message(app, client, String::new(), content).await;
+            } else {
+                if !super::images::model_supports_images(app, client).await {
+                    app.info(
+                        "Images non prises en charge par ce modèle : le chemin est envoyé en texte.",
+                    );
+                }
+                send_thread_message(app, client, content.clone(), content).await;
+            }
+            return;
+        }
+    }
     if content.trim_start().starts_with('/') {
         execute_slash_command(app, content.trim(), client).await;
         return;

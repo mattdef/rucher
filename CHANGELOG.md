@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.3.1 — 2026-12-30 — Images jointes (copier/coller, glisser-déposer) et fiabilité
+
+- Pièces jointes images (protocole v3) : `ModelInfo.supportsImages`,
+  `MessageAttachment::Image` et RPC `attachment.upload` — l'image est stockée
+  sous `<data_dir>/attachments/` par son SHA-256 (déduplication, limite 8 Mio,
+  WebSocket porté à 16 Mio), les blobs sont validés à l'envoi (jamais de chemin
+  arbitraire côté client) et un message à texte vide est accepté s'il porte une
+  pièce jointe image. Formats acceptés côté serveur : PNG, JPEG, GIF, WebP.
+- Providers : ACP envoie les images en blocs `image` base64 (capacité
+  `promptCapabilities.image` propagée à `info()` et au catalogue dynamique,
+  rejet explicite si l'agent ne l'annonce pas) ; Codex en `localImage`
+  (capacité lue dans `inputModalities`) ; le provider `fake` fait écho aux
+  images par des marqueurs `[image: …]`.
+- TUI : collage d'image depuis le presse-papiers (`Ctrl+V`, `Alt+V` sous
+  Windows car Windows Terminal intercepte `Ctrl+V`) et glisser-déposer
+  (chemins collés, ou détectés à l'envoi quand le terminal insère le chemin
+  comme du texte) via `arboard` ; redimensionnement/ré-encodage des images
+  trop grandes (côté max 1568 px, PNG/JPEG, BMP ré-encodé) ; garde par la
+  capacité du modèle (repli fichier ou texte sinon) ; bracketed paste actif
+  hors Windows uniquement ; `docs/tui.md` mis à jour.
+- Orchestration : prompt de délégation durci — l'orchestrateur peut utiliser
+  les outils de lecture seule du provider, les outils mutants et d'exécution
+  lui sont interdits, et seul `<rucher-delegation>` est exécuté par Rucher ;
+  nouveau thread créé sans titre explicite (repli sur l'auto-titre au premier
+  message).
+
 ## 0.3.0 — 2026-12-30 — Agents spécialisés, orchestration et TUI enrichie
 
 - Agents spécialisés natifs : catalogue intégré de 10 agents (dont `orchestrator`

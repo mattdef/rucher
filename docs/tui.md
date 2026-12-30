@@ -32,7 +32,7 @@ caractère revient en édition.
 | `←` / `→` / `Home` / `End` / `Ctrl+←` / `Ctrl+→` | Déplacer le curseur dans le composer (mot par mot avec `Ctrl`) |
 | `Ctrl+W` / `Ctrl+U` | Effacer le mot précédent / depuis le début de la ligne dans le composer |
 | `Ctrl+Y` | Copier tout le contenu du composer dans le presse-papiers |
-| `Ctrl+V` | Coller : image du presse-papiers jointe au message (si le modèle la prend en charge), sinon texte inséré au curseur (raccourci `pasteImage`, personnalisable dans `keybindings.toml`) |
+| `Ctrl+V` (`Alt+V` sous Windows) | Coller : image du presse-papiers jointe au message (si le modèle la prend en charge), sinon texte inséré au curseur (raccourci `pasteImage`, personnalisable dans `keybindings.toml`) |
 | `y` (transcript) | Copier la dernière réponse de l'assistant dans le presse-papiers |
 | `Échap` | En édition → navigation · En navigation → effacer le statut / fermer overlay |
 | `F4` puis `↑` / `↓`, `Entrée` | Choisir un thread dans la liste puis ouvrir le composer (`Ctrl+K` permet aussi de chercher un thread) |
@@ -112,15 +112,23 @@ Le texte du transcript et du composer peut être copié de plusieurs façons :
 
 ### Collage d'images et glisser-déposer
 
-- **Collage (`Ctrl+V`)** : si le presse-papiers contient une image, elle est jointe au
-  prochain message (les images trop grandes sont redimensionnées/ré-encodées) ; s'il
-  contient du texte, il est inséré au curseur. Le raccourci est personnalisable dans
-  `~/.config/rucher/keybindings.toml` (action `pasteImage`, par ex. `alt+v` si le
-  terminal intercepte `Ctrl+V`).
+- **Collage (`Ctrl+V`, `Alt+V` sous Windows)** : si le presse-papiers contient une
+  image, elle est jointe au prochain message (les images trop grandes sont
+  redimensionnées/ré-encodées) ; s'il contient du texte, il est inséré au curseur.
+  Sous Windows, Windows Terminal intercepte `Ctrl+V` (action `PasteFromClipboard`)
+  qui n'atteint jamais la TUI : le raccourci par défaut y est donc `Alt+V`. L'action
+  `pasteImage` reste personnalisable dans `~/.config/rucher/keybindings.toml`
+  (par ex. `ctrl+v` si le terminal le laisse passer). Le *bracketed paste* (collage
+  groupé des chemins glissés-déposés) n'est actif que hors Windows ; sous Windows,
+  le collage de texte passe par les événements clavier du terminal.
 - **Glisser-déposer** : glisser un ou plusieurs fichiers image sur le terminal colle
   leurs chemins ; s'il s'agit uniquement de fichiers images existants (PNG, JPEG, GIF,
   WebP, BMP), ils sont joints comme pièces jointes plutôt que d'insérer le chemin en
   texte. Un message peut ne contenir qu'une image (texte vide accepté dans ce cas).
+  Quand le terminal insère le chemin comme du texte (notamment sous Windows, sans
+  bracketed paste), un message dont le texte n'est composé que d'un ou plusieurs
+  chemins d'images existants est converti en pièces jointes à l'envoi, si le modèle
+  prend en charge les images ; sinon le chemin part en texte.
 - Si le modèle sélectionné n'annonce pas le support des images (`supports_images`),
   le chemin glissé-déposé est joint comme fichier classique et le chemin est transmis
   à l'agent. Une image collée depuis le presse-papiers est en revanche refusée avec
