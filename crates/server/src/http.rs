@@ -456,6 +456,7 @@ fn orchestrator_error(err: OrchestratorError) -> RpcError {
             | DomainError::RollbackUnsupported
             | DomainError::NoActiveRun
             | DomainError::RunNotActive(_)
+            | DomainError::RestoreNotPending(_)
             | DomainError::RunNotCompleted(_) => {
                 protocol_error(ErrorCode::InvalidState, domain.to_string())
             }
@@ -472,6 +473,15 @@ fn orchestrator_error(err: OrchestratorError) -> RpcError {
         },
         OrchestratorError::ThreadNotFound(id) => {
             protocol_error(ErrorCode::NotFound, format!("thread {id} introuvable"))
+        }
+        OrchestratorError::RestoreFailed(message) => {
+            // Échec de restauration (provider ou Git) : le thread est revenu
+            // intact au repos, ce n'est ni une indisponibilité provider ni
+            // un état de thread invalide.
+            protocol_error(ErrorCode::InternalError, message)
+        }
+        OrchestratorError::RestoreTimeout => {
+            protocol_error(ErrorCode::InternalError, "délai de restauration dépassé")
         }
         OrchestratorError::Store(err) => store_error(err),
         OrchestratorError::Closed => {
@@ -539,6 +549,7 @@ fn ensure_thread_idle(detail: &ThreadDetail) -> Result<(), RpcError> {
             DomainError::ThreadArchived.to_string(),
         ));
     }
+    ensure_no_pending_restore(detail)?;
     if detail.summary.active_run.is_some() || !detail.queue.is_empty() {
         return Err(protocol_error(
             ErrorCode::InvalidState,
@@ -548,27 +559,68 @@ fn ensure_thread_idle(detail: &ThreadDetail) -> Result<(), RpcError> {
     Ok(())
 }
 
-async fn thread_worktree(
+/// Refuse toute opération pendant une restauration en cours (time travel) :
+/// le thread est occupé jusqu'à `RestoreCompleted`/`RestoreFailed`.
+fn ensure_no_pending_restore(detail: &ThreadDetail) -> Result<(), RpcError> {
+    if detail.summary.pending_restore.is_some() {
+        return Err(protocol_error(
+            ErrorCode::InvalidState,
+            DomainError::ThreadBusy.to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Résout le dépôt Git d'un thread : son worktree s'il en a un (et qu'il
+/// existe), sinon le répertoire du projet quand celui-ci est un dépôt Git
+/// (thread créé avec `useWorktree=false`). Les projets locaux sans Git sont
+/// refusés avec un message mentionnant toujours le worktree Git.
+async fn thread_git_path(
     state: &AppState,
     thread_id: ThreadId,
 ) -> Result<(ThreadDetail, std::path::PathBuf), RpcError> {
     let detail = thread_detail(state, thread_id).await?;
-    let path = detail
-        .summary
-        .worktree
-        .as_ref()
-        .map(|worktree| std::path::PathBuf::from(&worktree.path))
-        .ok_or_else(|| {
-            protocol_error(
-                ErrorCode::InvalidState,
-                "thread sans worktree Git (projet local ou worktree désactivé)",
-            )
-        })?;
-    Ok((detail, path))
+    if let Some(worktree) = detail.summary.worktree.as_ref() {
+        let path = std::path::PathBuf::from(&worktree.path);
+        if path.exists() {
+            return Ok((detail, path));
+        }
+        return Err(protocol_error(
+            ErrorCode::InvalidState,
+            format!("worktree Git introuvable: {}", worktree.path),
+        ));
+    }
+    let project = state
+        .store
+        .get_project(detail.summary.project_id)
+        .await
+        .map_err(store_error)?;
+    match project {
+        Some(project) if project.is_git && Path::new(&project.path).is_dir() => {
+            Ok((detail, PathBuf::from(project.path)))
+        }
+        Some(project) if project.is_git => Err(protocol_error(
+            ErrorCode::InvalidState,
+            format!(
+                "thread sans worktree Git (dépôt Git du projet introuvable: {})",
+                project.path
+            ),
+        )),
+        Some(_) => Err(protocol_error(
+            ErrorCode::InvalidState,
+            "thread sans worktree Git (projet local sans Git)",
+        )),
+        None => Err(protocol_error(
+            ErrorCode::InvalidState,
+            "thread sans worktree Git (projet du thread introuvable)",
+        )),
+    }
 }
 
 async fn thread_workspace(state: &AppState, thread_id: ThreadId) -> Result<PathBuf, RpcError> {
     let detail = thread_detail(state, thread_id).await?;
+    // Aucun accès fichiers/terminal pendant une restauration en cours.
+    ensure_no_pending_restore(&detail)?;
     if let Some(worktree) = &detail.summary.worktree {
         return Ok(PathBuf::from(&worktree.path));
     }

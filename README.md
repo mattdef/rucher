@@ -83,8 +83,9 @@ Prérequis : Rust stable `1.99.1` (épinglé par `rust-toolchain.toml` et lu par
 
 ## État / limites connues
 
-- Version `0.3.1` : protocole v3 (pièces jointes images par collage/glisser-déposer),
-  TUI parité cœur, providers ACP (OpenCode, Mistral Vibe,
+- Version `0.4.0` : time travel unifié (checkpoints, rollback, rewind, fork),
+  sortie de la TUI via `/exit` (`Ctrl+C` pour copier), protocole v3 (pièces jointes images
+  par collage/glisser-déposer), TUI parité cœur, providers ACP (OpenCode, Mistral Vibe,
   Google Antigravity via `agy acp`) et Codex avec catalogue dynamique, sous-agents et stderr
   dans l'activité, rollback conversationnel natif Codex, rewind ACP par reconstruction de
   contexte borné, terminal PTY serveur.
@@ -97,9 +98,11 @@ Prérequis : Rust stable `1.99.1` (épinglé par `rust-toolchain.toml` et lu par
   automatique), `rucher doctor [--json]` actionnable (auth providers, sandbox Windows,
   suggestions), benchmarks `criterion`, archives précompilées + complétions shell +
   `cargo binstall`.
-- Limites principales : pas de rollback checkpoint conversationnel natif ACP (le rewind de
-  messages fonctionne par reconstruction de contexte ; le rollback de checkpoint reste
-  réservé aux providers avec rollback natif) ; Codex `Auto` nécessite un sandbox Windows
+- Limites principales : le rollback/rewind de checkpoint est unifié (time travel) —
+  restauration exacte des fichiers depuis un snapshot de sécurité, réponse RPC seulement
+  après exécution ; le rollback conversationnel natif reste réservé aux providers qui le
+  supportent (Codex, fake), les autres (ACP) et les agents délégants passent par
+  reconstruction de contexte (handoff, session invalidée) ; Codex `Auto` nécessite un sandbox Windows
   configuré (échec explicite sinon, `FullAccess` disponible) ; le prompt Mistral Vibe
   dépend de l'offre Mistral du compte ; voir [docs/status.md](docs/status.md) pour l'état
   détaillé, les validations réelles et [docs/tui.md](docs/tui.md#limites-connues) pour les

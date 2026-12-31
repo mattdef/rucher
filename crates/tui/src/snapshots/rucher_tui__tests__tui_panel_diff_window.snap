@@ -1,0 +1,40 @@
+---
+source: crates/tui/src/tests.rs
+expression: render_snapshot(&mut app)
+---
+ ⬡ rucher  demo                                                                          fake-fast · auto   ● connecté
+╭ Threads 1 · demo ──────────╮ ╭ Thread de test ──────────────── 2 messages ╮ ╭ Diff ──────────────────────────────────╮
+│   Actifs · 1               │ │ ● Vous                                     │ │  non commité  ·  12 fichiers  +36 -12  │
+│ ▎ ○ Thread de test         │ │ ▎ Ajoute un test                           │ │   M …/module_00.rs +3 -1               │
+│                            │ │                                            │ │   M …/module_01.rs +3 -1               │
+│                            │ │   ⚙ Sous-agents                            │ │   M …/module_02.rs +3 -1               │
+│                            │ │   ✓ explorer  terminé — analyse terminée   │ │   M …/module_03.rs +3 -1               │
+│                            │ │                                            │ │   M …/module_04.rs +3 -1               │
+│                            │ │ ✦ Assistant   120↓ 48↑                     │ │ ▎ M …/module_05.rs +3 -1               │
+│                            │ │   Test ajouté.                             │ │   M …/module_06.rs +3 -1               │
+│                            │ │                                            │ │   M …/module_07.rs +3 -1               │
+│                            │ │   ╭─ rust ────────────────────────         │ │   ↓ 4 en dessous                       │
+│                            │ │   │ assert!(true);                         │ │ ────────────────────────────────────── │
+│                            │ │   ╰───────────────────────────────         │ │ @@ -12,7 +12,9 @@ fn exemple()         │
+│                            │ │                                            │ │  contexte 5                            │
+│                            │ │                                            │ │ -ancienne ligne                        │
+│                            │ │                                            │ │ +nouvelle ligne                        │
+│                            │ │                                            │ │                                        │
+│                            │ │                                            │ │                                        │
+│                            │ │                                            │ │                                        │
+│                            │ │                                            │ │                                        │
+│                            │ │                                            │ │                                        │
+│                            │ │                                            │ │                                        │
+│                            │ │                                            │ │                                        │
+│                            │ │                                            │ │                                        │
+│                            │ │                                            │ │                                        │
+╰ F4 threads · F6 composer ──╯ ╰ F5 focus  / rechercher ────────────────────╯ ╰ ↑↓ fichier  s scope  f filtre  Échap ──╯
+╭ File d'attente 1 ────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ▎ 1. Question en file                                                                                                │
+╰ Ctrl+Q gérer la file ────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+╭ Message ─────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Écrire un message…  (/ commandes, @fichier)                                                                          │
+╰ F6 écrire  Échap navigation ─────────────────────────────────────────────────────────────────────────────────────────╯
+
+ DIFF   Prêt                                                                   F3 suivant  Échap fermer  Ctrl+K palette

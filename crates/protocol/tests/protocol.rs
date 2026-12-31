@@ -152,6 +152,7 @@ fn thread_summary() -> ThreadSummary {
         archived: false,
         last_read_at: None,
         total_usage: None,
+        pending_restore: None,
         created_at: TS,
         updated_at: TS + 5_000,
     }

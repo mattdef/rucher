@@ -1,5 +1,5 @@
 use rucher_protocol::{
-    CheckpointId, MessageAttachment, MessageId, PermissionDecision, PermissionId, RunId,
+    CheckpointId, MessageAttachment, MessageId, PermissionDecision, PermissionId, RestoreId, RunId,
     RuntimeMode, SendMode, ThreadId, Usage,
 };
 
@@ -63,6 +63,33 @@ pub enum Command {
         /// l'appelant qui interroge le registre : le domaine est pur).
         conversation_rollback: bool,
     },
+    /// Restauration unifiée à la frontière d'un run (time travel) : le domaine
+    /// calcule les runs/messages à retirer par position ; la stratégie est
+    /// `Native` si le provider supporte le rollback conversationnel et que le
+    /// thread n'est pas piloté par un agent délégant, sinon `Handoff`.
+    RestoreCheckpoint {
+        restore_id: RestoreId,
+        checkpoint_id: CheckpointId,
+        conversation_rollback: bool,
+        agent_delegates: bool,
+    },
+    /// Variante « rewind » : tronque à partir d'un message (inclus).
+    RestoreToMessage {
+        restore_id: RestoreId,
+        from_message_id: MessageId,
+        conversation_rollback: bool,
+        agent_delegates: bool,
+        restore_files: bool,
+    },
+    /// Commande interne : restauration terminée avec succès (tronque l'état).
+    RestoreCompleted {
+        restore_id: RestoreId,
+    },
+    /// Commande interne : restauration échouée (aucune troncature).
+    RestoreFailed {
+        restore_id: RestoreId,
+        error: String,
+    },
     // --- commandes internes (workers / providers) ---
     RunStarted {
         run_id: RunId,
@@ -109,6 +136,7 @@ pub struct CommandContext {
     pub assistant_message_id: MessageId,
     pub permission_id: PermissionId,
     pub checkpoint_id: CheckpointId,
+    pub restore_id: RestoreId,
 }
 
 impl CommandContext {
@@ -122,6 +150,7 @@ impl CommandContext {
             assistant_message_id: MessageId::new(),
             permission_id: PermissionId::new(),
             checkpoint_id: CheckpointId::new(),
+            restore_id: RestoreId::new(),
         }
     }
 }

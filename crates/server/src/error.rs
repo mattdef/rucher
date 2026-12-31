@@ -13,4 +13,8 @@ pub enum OrchestratorError {
     ThreadNotFound(ThreadId),
     #[error("orchestrator is closed")]
     Closed,
+    #[error("restore failed: {0}")]
+    RestoreFailed(String),
+    #[error("restore timed out")]
+    RestoreTimeout,
 }

@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 use rucher_core::{Effect, Event, ThreadState};
 use rucher_protocol::{
-    ActivityEntry, CheckpointId, Project, ProjectId, RunId, SubagentInfo, ThreadDetail, ThreadId,
-    ThreadSearchResult, ThreadSummary,
+    ActivityEntry, CheckpointId, Project, ProjectId, RestoreId, RunId, SubagentInfo, ThreadDetail,
+    ThreadId, ThreadSearchResult, ThreadSummary,
 };
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
@@ -126,6 +126,11 @@ enum Request {
     DiscardRunEffects {
         thread_id: ThreadId,
         run_id: RunId,
+        reply: Reply<usize>,
+    },
+    DiscardRestoreEffects {
+        thread_id: ThreadId,
+        restore_id: RestoreId,
         reply: Reply<usize>,
     },
     SetMeta {
@@ -413,6 +418,21 @@ impl Store {
         .await
     }
 
+    /// Retire les effets de restauration en attente d'une restauration
+    /// interrompue par un redémarrage (jamais rejoués).
+    pub async fn discard_restore_effects(
+        &self,
+        thread_id: ThreadId,
+        restore_id: RestoreId,
+    ) -> Result<usize, StoreError> {
+        self.request(|reply| Request::DiscardRestoreEffects {
+            thread_id,
+            restore_id,
+            reply,
+        })
+        .await
+    }
+
     /// Stocke une valeur de métadonnées serveur (upsert).
     pub async fn set_meta(&self, key: String, value: String) -> Result<(), StoreError> {
         self.request(|reply| Request::SetMeta { key, value, reply })
@@ -579,6 +599,13 @@ fn handle_request(
         } => {
             let _ = reply.send(outbox::discard_run_effects(conn, thread_id, run_id));
         }
+        Request::DiscardRestoreEffects {
+            thread_id,
+            restore_id,
+            reply,
+        } => {
+            let _ = reply.send(outbox::discard_restore_effects(conn, thread_id, restore_id));
+        }
         Request::SetMeta { key, value, reply } => {
             let result = conn
                 .execute(
@@ -653,6 +680,10 @@ fn handle_commit(
 
     if !batch.effects.is_empty() {
         outbox::enqueue_effects(&tx, &batch.effects, batch.now)?;
+    }
+
+    for key in &batch.meta_deletes {
+        tx.execute("DELETE FROM meta WHERE key = ?1", rusqlite::params![key])?;
     }
 
     if options.event_retention > 0 && !batch.events.is_empty() {

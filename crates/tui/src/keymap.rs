@@ -38,6 +38,7 @@ pub enum Action {
     Checkpoints,
     Settings,
     Stash,
+    Copy,
     CopyComposer,
     AttachFile,
     PasteImage,
@@ -103,6 +104,7 @@ impl Action {
             Self::Checkpoints => "checkpoints",
             Self::Settings => "settings",
             Self::Stash => "stash",
+            Self::Copy => "copy",
             Self::CopyComposer => "copyComposer",
             Self::AttachFile => "attachFile",
             Self::PasteImage => "pasteImage",
@@ -175,6 +177,7 @@ pub const ALL_ACTIONS: &[Action] = &[
     Action::Checkpoints,
     Action::Settings,
     Action::Stash,
+    Action::Copy,
     Action::CopyComposer,
     Action::AttachFile,
     Action::PasteImage,
@@ -222,7 +225,6 @@ impl Keymap {
     pub fn load_default() -> Self {
         let mut bindings = HashMap::new();
         let defaults: &[(Action, &str)] = &[
-            (Action::Quit, "ctrl+c"),
             (Action::Help, "?"),
             (Action::Palette, "ctrl+k"),
             (Action::Search, "ctrl+f"),
@@ -254,6 +256,7 @@ impl Keymap {
             (Action::Checkpoints, "k"),
             (Action::Settings, "s"),
             (Action::Stash, "ctrl+s"),
+            (Action::Copy, "ctrl+c"),
             (Action::CopyComposer, "ctrl+y"),
             (Action::AttachFile, "ctrl+a"),
             (Action::PasteImage, DEFAULT_PASTE_IMAGE_CHORD),
@@ -436,7 +439,7 @@ pub fn display_chord(chord: &str) -> String {
 /// Libellé lisible d'une action pour l'écran d'aide.
 pub fn action_label(action: Action) -> &'static str {
     match action {
-        Action::Quit => "Quitter",
+        Action::Quit => "Quitter l'application (commande /exit)",
         Action::Help => "Afficher l'aide",
         Action::Palette => "Palette de commandes",
         Action::Search => "Rechercher dans tous les projets",
@@ -468,6 +471,7 @@ pub fn action_label(action: Action) -> &'static str {
         Action::Checkpoints => "Panneau Checkpoints",
         Action::Settings => "Panneau Paramètres",
         Action::Stash => "Stasher / restaurer le brouillon",
+        Action::Copy => "Copier la sélection ou le texte actif",
         Action::CopyComposer => "Copier le message du composer",
         Action::AttachFile => "Joindre un fichier",
         Action::PasteImage => "Coller (image du presse-papiers ou texte)",
@@ -609,6 +613,22 @@ mod tests {
             Action::CopyComposer,
             KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)
         ));
+    }
+
+    #[test]
+    fn ctrl_c_copies_by_default_and_quit_has_no_default_binding() {
+        assert_eq!(Action::Copy.name(), "copy");
+        assert_eq!(Action::from_name("copy"), Some(Action::Copy));
+        assert_eq!(
+            ALL_ACTIONS.iter().filter(|a| **a == Action::Copy).count(),
+            1
+        );
+        let keymap = Keymap::load_default();
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(keymap.matches(Action::Copy, ctrl_c));
+        assert!(!keymap.matches(Action::Quit, ctrl_c));
+        assert_eq!(keymap.chord(Action::Copy), "ctrl+c");
+        assert_eq!(keymap.chord(Action::Quit), "");
     }
 
     #[test]

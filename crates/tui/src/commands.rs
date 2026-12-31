@@ -56,7 +56,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("toggle-tools", "Afficher / masquer les appels d'outils"),
     ("toggle-thinking", "Afficher / masquer la réflexion"),
     ("help", "Aide et raccourcis"),
-    ("quit", "Quitter"),
+    ("quit", "Quitter l'application (/exit)"),
 ];
 
 /// Cible d'exécution d'une commande slash du composer.
@@ -232,6 +232,13 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         Some("[md|json]"),
         "Exporter le thread (Markdown/JSON)",
         SlashAction::Export,
+    ),
+    slash(
+        "exit",
+        &["quit"],
+        None,
+        "Quitter l'application",
+        SlashAction::Command("quit"),
     ),
 ];
 

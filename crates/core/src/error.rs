@@ -1,4 +1,4 @@
-use rucher_protocol::{CheckpointId, MessageId, PermissionId, RunId};
+use rucher_protocol::{CheckpointId, MessageId, PermissionId, RestoreId, RunId};
 
 /// Erreur de domaine : commande invalide pour l'état courant du thread.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -35,4 +35,6 @@ pub enum DomainError {
     CheckpointNotFound(CheckpointId),
     #[error("rollback is not supported by this thread's provider")]
     RollbackUnsupported,
+    #[error("restore {0} is not pending")]
+    RestoreNotPending(RestoreId),
 }

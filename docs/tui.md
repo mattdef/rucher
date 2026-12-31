@@ -44,14 +44,15 @@ caractère revient en édition.
 | `PgUp` / `PgDn` / `Home` / `End` | Défiler le transcript / reprendre le suivi du flux (navigation) |
 | `F9` | Afficher / masquer les appels d'outils dans le transcript |
 | `F10` | Afficher / masquer la réflexion (thinking) dans le transcript |
-| `d` | Panneau diff du worktree |
+| `d` | Panneau Diff (charge le diff non commité) |
 | `a` | Panneau activité |
 | `c` | Committer toutes les modifications (message) |
 | `p` / `P` | Push de la branche / création de PR via `gh` |
 | `o` / `s` / `r` (modale permission) | Autoriser une fois / toujours pour la session / refuser |
 | `?` | Aide |
 | `Ctrl+T` | Terminal PTY local (ouvrir / revenir à la TUI) |
-| `Ctrl+C` | Quitter (ou copier la sélection active dans le transcript / composer) |
+| `Ctrl+C` | Copier la sélection active (ou le contenu du composer au focus composer) — ne quitte jamais l'application |
+| `/exit` (alias `/quit`) | Quitter l'application (commande slash du composer) |
 
 ### Menu des commandes slash
 
@@ -66,7 +67,7 @@ commande est suivie d'un argument (espace) ou avec `Échap`.
 Le menu fusionne trois sources (dédoublonnées, priorité built-in > template >
 provider) :
 
-- les commandes intégrées (`/help`, `/diff`, `/model`, `/export [md|json]`, …) ;
+- les commandes intégrées (`/help`, `/diff`, `/model`, `/export [md|json]`, `/exit`, …) ;
 - les **templates Markdown** de `~/.config/rucher/commands/*.md` (suffixe
   `· template`, voir [docs/config.md](config.md#tui-keybindings-thème-et-templates)) :
   l'argument est substitué dans `$ARGUMENTS` / `$1..$9` puis le prompt est envoyé ;
@@ -103,9 +104,12 @@ Le texte du transcript et du composer peut être copié de plusieurs façons :
 
 - **Souris** : glisser sur le transcript ou le composer sélectionne le texte (surbrillance)
   et le copie dans le presse-papiers au relâchement ; `Ctrl+C` copie aussi une sélection
-  active au lieu de quitter. Les retours à la ligne souples sont recollés sans casser les
-  mots et les décorations de continuation (`│`, indentation) ne sont pas copiées.
-- **Clavier** : `Ctrl+Y` copie tout le composer ; dans le transcript, `y` copie la dernière
+  active (ou le texte du composer lorsque le focus y est), sans quitter. Les retours à la
+  ligne souples sont recollés sans casser les mots et les décorations de continuation
+  (`│`, indentation) ne sont pas copiées. Quitter l'application se fait via la commande
+  slash `/exit` (alias `/quit`) dans le composer.
+- **Clavier** : `Ctrl+C` copie la sélection active (ou le texte du composer au focus) ;
+  `Ctrl+Y` copie tout le composer ; dans le transcript, `y` copie la dernière
   réponse de l'assistant ; `Ctrl+O` puis `y` copie le message sélectionné (contenu brut).
 - La copie passe par le presse-papiers natif (`arboard`) et bascule sur OSC 52 si la session
   n'y a pas accès (SSH/tmux/terminal distant).
@@ -141,18 +145,60 @@ Le texte du transcript et du composer peut être copié de plusieurs façons :
 
 ### Panneaux à la souris
 
-- **Diff** : clic sur un fichier pour afficher son patch, clic sur le périmètre en tête pour
-  passer au suivant, molette pour défiler.
+- **Diff** : clic sur un fichier pour afficher son patch (la liste fenêtrée suit la
+  sélection), clic sur le périmètre en tête pour passer au suivant, molette pour
+  défiler le patch du fichier sélectionné.
 - **Fichiers** : clic sur une entrée pour ouvrir un fichier ou entrer dans un dossier ;
-  molette pour déplacer la sélection dans la liste ou défiler le fichier ouvert. Touche
+  en tête de liste, les entrées de navigation `Répertoire racine` /
+  `Répertoire précédent` (cette dernière uniquement hors racine) permettent de
+  revenir à la racine ou au dossier parent (`Entrée` ou clic pour y naviguer).
+  Molette pour déplacer la sélection dans la liste ou défiler le fichier ouvert. Touche
   `/` : recherche de code récursive dans le workspace (type ripgrep : regex par défaut,
   smart-case, dossiers `.git`/`node_modules`/`target` et binaires ignorés) ; `↑`/`↓`
   sélectionnent un résultat, `Entrée` ouvre le fichier à la ligne, `Échap` revient à la
   liste. Opérations fichiers : `n` nouveau dossier, `R` renommer, `m` déplacer, `d` /
   `Suppr` supprimer (confirmation ; dossier = récursif). Toutes passent par `fs.*`
   (chemins validés dans le workspace).
-- **Activité** : clic sur les onglets `Tout` / `Outils` / `Erreurs` pour filtrer, clic sur
-  une entrée outil pour ouvrir son diff, molette pour déplacer la sélection.
+- **Activité** : onglets `Tout` / `Outils` / `Erreurs` avec leur compteur d'entrées
+  (`Erreurs` regroupe les erreurs et les sorties d'erreur du provider) ; `f` cycle les
+  filtres, `↑` / `↓`, `PgUp` / `PgDn` et la molette déplacent la sélection, `Entrée` ou
+  un clic sur une entrée outil ouvre son diff, `r` recharge. La liste est repliée avec
+  indentation suspendue (3 lignes maximum par entrée, messages longs tronqués par `…`),
+  les onglets restent visibles pendant le défilement et le viewport suit la sélection ;
+  au chargement la plus récente entrée visible est sélectionnée, et elle suit les
+  nouvelles entrées tant que l'utilisateur n'a pas quitté la fin de liste.
+
+### Panneau Diff
+
+Le panneau Diff (`d`, `F2`, `F3` ou `F7`) affiche le diff du thread courant, pensé
+pour rester lisible dans le panneau latéral étroit :
+
+- **Ouverture** : ouvrir le panneau (`F2`, `F3` en arrivant sur Diff, `F7`) charge
+  automatiquement le diff **non commité** quand aucun diff n'est encore affiché ;
+  `d` et `r` continuent de fonctionner.
+- **En-tête** : périmètre courant (cliquable), nombre de fichiers — `x/y fichiers`
+  quand un filtre est actif — et lignes ajoutées/supprimées. Les éléments qui ne
+  tiennent pas dans la largeur sont omis (le compteur prime sur les statistiques).
+- **Liste des fichiers** : fenêtrée (8 lignes au maximum, moins sur un panneau peu
+  haut) pour que la sélection reste toujours visible ; des indicateurs discrets
+  `↑ n au-dessus` / `↓ n en dessous` signalent le débordement. Le chemin est
+  raccourci (`…/nom.rs`) quand la largeur manque.
+- **Patch** : le patch du fichier sélectionné s'affiche juste sous la liste, avec
+  son propre défilement (`PgUp` / `PgDn`, molette) ; changer de fichier ramène le
+  défilement en haut du patch.
+- **Filtre** (`f`) : filtre les fichiers par chemin ou contenu de patch. `↑` / `↓`
+  et le clic ne portent que sur les fichiers visibles, la sélection est recalée
+  quand le filtre change, et « Aucun fichier ne correspond au filtre » s'affiche
+  si rien ne correspond. `Ctrl+U` vide le filtre dans la modale.
+- **Périmètres** (`s` ou clic sur l'en-tête) : `non commité → dernier tour →
+  branche vs base → commit`. Sans checkpoint, `dernier tour` est sauté avec une
+  simple information ; sans commit local, le périmètre courant est conservé.
+- **Rechargement** (`r`) : recharge ce qui est affiché — le périmètre courant, le
+  commit mémorisé (hash conservé) pour `commit`, ou le checkpoint affiché pour un
+  diff de checkpoint (`d` depuis le panneau Checkpoints).
+- **Commentaire** (`c`) : prépare une citation du fichier sélectionné dans le composer.
+- **Projet local non Git** : le panneau l'indique, et commit / push / PR sont
+  refusés immédiatement côté TUI avec un message clair, sans appel RPC.
 
 ## Parité cœur avec T3 Code (browser/desktop)
 
@@ -170,12 +216,15 @@ La TUI couvre le cœur du pilotage d'agents :
 - **Composer** : rappel du prompt (`↑` vide), stash (`Ctrl+S`), slash commands avec menu
   overlay filtrant en direct au-dessus du composer (`/help`, `/new`, `/projet`, `/diff`,
   `/files`, `/activity`, `/terminal`, `/settings`, `/model`, `/mode`, `/stop`, `/queue`,
-  `/fork`, `/rewind`, `/rollback`, `/search <q>`, `/export [md|json]`, etc.), templates
+  `/fork`, `/rewind`, `/rollback`, `/search <q>`, `/export [md|json]`, `/exit` (alias
+  `/quit`), etc.), templates
   Markdown personnalisés (`~/.config/rucher/commands/`) et commandes du provider ACP,
   mentions `@fichier`, pièces jointes et citations avec commentaire de revue.
-- **Revue** : diff par périmètre (`non commité`, `dernier tour`, `branche vs base`, `commit`),
-  filtre de diff, commentaires inline, visualiseur/éditeur de fichiers (`fs.*`, conflit par
-  hash, chemins validés) et checkpoints/rollback.
+- **Revue** : diff par périmètre (`non commité`, `dernier tour`, `branche vs base`, `commit`)
+  chargé à l'ouverture du panneau, liste de fichiers fenêtrée avec patch toujours visible,
+  filtre de diff, commentaires inline, rechargement fidèle au commit/checkpoint affiché,
+  visualiseur/éditeur de fichiers (`fs.*`, conflit par hash, chemins validés) et
+  checkpoints/rollback.
 - **Organisation** : sections Épinglés / Actifs / En pause / Terminés / Archivés, pin, settle,
   snooze, wake, archive/désarchive, renommage, multi-sélection (`Espace`), actions de groupe,
   undo (`Ctrl+Z`).
@@ -212,9 +261,12 @@ La TUI couvre le cœur du pilotage d'agents :
 | `F4`–`F7` | Focus sidebar (threads) / transcript / composer / panneau |
 | `F9` / `F10` | Afficher / masquer les appels d'outils / la réflexion |
 | `d` / `e` / `a` / `t` / `k` / `s` | Panneaux Diff / Fichiers / Activité / Terminal / Checkpoints / Paramètres |
-| `c` / `p` / `P` | Commit / push / PR |
+| `↑` `↓` / `s` / `f` / `r` / `c` (panneau Diff) | Fichier précédent/suivant · périmètre suivant · filtre · recharger · commenter |
+| `PgUp` / `PgDn` / molette (panneau Diff) | Défiler le patch du fichier sélectionné |
+| `c` / `p` / `P` | Commit / push / PR (refusés immédiatement sur un projet local non Git) |
 | `?` | Aide (raccourcis effectifs) |
-| `Ctrl+C` | Quitter (ou copier la sélection active) |
+| `Ctrl+C` | Copier la sélection active (ou le texte du composer au focus) — ne quitte pas |
+| `/exit` (alias `/quit`) | Quitter l'application (commande slash) |
 
 ## Limites connues
 
@@ -236,10 +288,12 @@ La TUI couvre le cœur du pilotage d'agents :
 - Streaming throttlé : les deltas `run.delta` sont bufferisés et appliqués au tick TUI
   (120 ms), et le message en cours est mis en cache Markdown par run ; un burst de
   deltas ne déclenche plus un re-parsing complet par delta.
-- Rewind : pour les providers sans rewind natif (ACP : OpenCode, Vibe, Antigravity), `rewind`
-  tronque les messages côté domaine et invalide la session provider ; le tour suivant reçoit un
-  contexte borné des messages restants. Le rollback de checkpoint conversationnel reste
-  limité aux providers avec rollback natif (Codex, fake) et la capacité est relue sur le
-  provider courant du registre après un changement de provider.
+- Rewind / rollback (time travel unifié) : `rewind` et `rollback` passent par la même
+  restauration côté serveur et la TUI n'affiche le succès qu'après la réponse RPC (qui
+  rapporte le détail déjà restauré) ; en cas d'échec, l'erreur du serveur est affichée et
+  rien n'est tronqué. Pour les providers sans rollback natif (ACP : OpenCode, Vibe,
+  Antigravity) et les agents délégants, la restauration invalide la session provider
+  (handoff) ; le tour suivant reçoit un contexte borné des messages restants. La capacité
+  est relue sur le provider courant du registre après un changement de provider.
 - Panneau Fichiers : `o` ouvre le fichier sélectionné avec l'application système par
   défaut (preview externe images/PDF/HTML), `Entrée` l'affiche dans la TUI, `e` l'édite.

@@ -1,7 +1,7 @@
 use std::fmt;
 
 use rucher_core::Effect;
-use rucher_protocol::{RunId, ThreadId};
+use rucher_protocol::{RestoreId, RunId, ThreadId};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::error::StoreError;
@@ -49,7 +49,9 @@ pub fn lane_for_effect(effect: &Effect) -> Lane {
         Effect::StartRun { .. } | Effect::CancelRun { .. } | Effect::RespondPermission { .. } => {
             Lane::Provider
         }
-        Effect::CaptureCheckpoint { .. } | Effect::Rollback { .. } => Lane::Vcs,
+        Effect::CaptureCheckpoint { .. } | Effect::Rollback { .. } | Effect::Restore { .. } => {
+            Lane::Vcs
+        }
     }
 }
 
@@ -274,6 +276,45 @@ pub(crate) fn discard_run_effects(
         discarded += conn.execute(
             "UPDATE outbox SET state = 'dead', last_error = 'discarded: run interrupted' \
              WHERE id = ?1 AND state = 'pending'",
+            params![id],
+        )?;
+    }
+    Ok(discarded)
+}
+
+/// Au démarrage : retire les effets de restauration encore en attente d'une
+/// restauration interrompue (jamais rejoués ; le domaine est intact car la
+/// troncature n'a pas été commitée).
+pub(crate) fn discard_restore_effects(
+    conn: &Connection,
+    thread_id: ThreadId,
+    restore_id: RestoreId,
+) -> Result<usize, StoreError> {
+    let pending: Vec<i64> = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM outbox WHERE state IN ('pending', 'leased') AND thread_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![thread_id.to_string()], |row| row.get::<_, i64>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut discarded = 0;
+    for id in pending {
+        let payload: String = conn.query_row(
+            "SELECT payload FROM outbox WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )?;
+        let Ok(effect) = serde_json::from_str::<Effect>(&payload) else {
+            continue;
+        };
+        if !matches!(effect, Effect::Restore { restore_id: id_restore, .. } if id_restore == restore_id)
+        {
+            continue;
+        }
+        discarded += conn.execute(
+            "UPDATE outbox SET state = 'dead', lease_until = NULL, \
+             last_error = 'discarded: restore interrupted by restart' \
+             WHERE id = ?1 AND state IN ('pending', 'leased')",
             params![id],
         )?;
     }

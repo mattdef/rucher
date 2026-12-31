@@ -81,7 +81,10 @@ pub enum PanelMouseAction {
 pub fn apply_panel_target(app: &mut App, target: PanelTarget) -> PanelMouseAction {
     match target {
         PanelTarget::DiffFile(index) => {
-            app.diff.selected_file = index;
+            // Une cible masquée par le filtre est ignorée : la sélection est recalée.
+            if !app.diff.select_file(index) {
+                app.diff.normalize_selection();
+            }
             PanelMouseAction::None
         }
         PanelTarget::DiffScope => PanelMouseAction::CycleDiffScope,
@@ -95,6 +98,16 @@ pub fn apply_panel_target(app: &mut App, target: PanelTarget) -> PanelMouseActio
             PanelMouseAction::None
         }
         PanelTarget::ActivityEntry(index) => {
+            // Une cible obsolète (entrée masquée par le filtre) est ignorée.
+            if !app
+                .activity
+                .entries
+                .get(index)
+                .is_some_and(|entry| app.activity.filter.matches(entry.kind))
+            {
+                normalize_activity_selection(app);
+                return PanelMouseAction::None;
+            }
             app.activity.selected = index;
             PanelMouseAction::ActivateActivity(index)
         }
@@ -150,7 +163,7 @@ pub fn handle_panel_scroll(app: &mut App, delta: i32) {
                 scroll_files_by(app, delta);
             } else if delta < 0 {
                 app.files.selected = app.files.selected.saturating_sub(1);
-            } else if delta > 0 && app.files.selected + 1 < app.files.entries.len() {
+            } else if delta > 0 && app.files.selected + 1 < app.files.total_rows() {
                 app.files.selected += 1;
             }
         }

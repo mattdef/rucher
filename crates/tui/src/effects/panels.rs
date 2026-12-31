@@ -150,7 +150,6 @@ pub(super) async fn handle_transcript_key(app: &mut App, key: KeyEvent, client: 
             app.overlay = Overlay::Help;
             app.overlay_scroll = 0;
         }
-        KeyCode::Char('q') => app.quit = true,
         _ => {}
     }
 }
@@ -180,34 +179,21 @@ async fn handle_diff_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
             app.focus = Focus::Composer;
         }
         KeyCode::Up => {
-            app.diff.selected_file = app.diff.selected_file.saturating_sub(1);
+            app.diff.move_selection(false);
         }
         KeyCode::Down => {
-            let count = app
-                .diff
-                .summary
-                .as_ref()
-                .map(|diff| diff.files.len())
-                .unwrap_or(0);
-            if app.diff.selected_file + 1 < count {
-                app.diff.selected_file += 1;
-            }
+            app.diff.move_selection(true);
         }
         KeyCode::PageUp => app.diff.scroll = app.diff.scroll.saturating_sub(10),
         KeyCode::PageDown => app.diff.scroll = app.diff.scroll.saturating_add(10),
         KeyCode::Char('s') => cycle_diff_scope(app, client).await,
         KeyCode::Char('f') => {
-            app.diff.find = Some(String::new());
+            // La requête courante est conservée pour pouvoir la corriger.
             app.overlay = Overlay::DiffFind;
         }
         KeyCode::Char('c') => {
-            if let Some(file) = app
-                .diff
-                .summary
-                .as_ref()
-                .and_then(|diff| diff.files.get(app.diff.selected_file))
-                .cloned()
-            {
+            // Le commentaire porte toujours sur un fichier visible avec le filtre.
+            if let Some(file) = app.diff.selected_file_entry().cloned() {
                 let snippet: String = file
                     .patch
                     .as_deref()
@@ -226,75 +212,143 @@ async fn handle_diff_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
                     comment: String::new(),
                 });
                 app.overlay = Overlay::ReviewComment;
+            } else {
+                app.info("Aucun fichier sélectionné");
             }
         }
-        KeyCode::Char('r') => {
-            let scope = app.diff.scope;
-            load_diff(app, client, scope).await;
-        }
+        KeyCode::Char('r') => reload_diff(app, client).await,
         _ => {}
     }
 }
 
-/// Passe au périmètre de diff suivant (souris ou touche `s`).
-pub(super) async fn cycle_diff_scope(app: &mut App, client: &Client) {
-    let next = match app.diff.scope {
-        DiffScope::Uncommitted => DiffScope::Turn,
-        DiffScope::Turn => DiffScope::Branch,
-        DiffScope::Branch => DiffScope::Commit,
-        DiffScope::Commit => DiffScope::Uncommitted,
-    };
-    if next == DiffScope::Commit {
-        load_commits_diff(app, client).await;
-    } else {
-        load_diff(app, client, next).await;
+/// Charge le diff non commité à l'ouverture du panneau Diff quand aucun diff
+/// n'est encore affiché : l'utilisateur ne tombe plus sur un panneau vide.
+pub(super) async fn ensure_diff_loaded(app: &mut App, client: &Client) {
+    if app.panel != Panel::Diff
+        || app.diff.summary.is_some()
+        || app.selected_thread().is_none()
+        || !app.selected_project_is_git()
+    {
+        return;
+    }
+    load_diff(app, client, DiffScope::Uncommitted).await;
+}
+
+/// Hash court (8 caractères) pour les messages de statut.
+pub(super) fn short_sha(hash: &str) -> String {
+    hash.chars().take(8).collect()
+}
+
+/// Recharge le diff affiché (périmètre, commit mémorisé ou checkpoint courant).
+pub(super) async fn reload_diff(app: &mut App, client: &Client) {
+    match app.diff.reload_target() {
+        DiffReload::Checkpoint(checkpoint) => {
+            load_checkpoint_diff(app, client, checkpoint).await;
+        }
+        DiffReload::Commit(hash) => {
+            load_diff_for(app, client, DiffScope::Commit, Some(hash)).await;
+        }
+        DiffReload::Commits => {
+            load_commits_diff(app, client).await;
+        }
+        DiffReload::Scope(scope) => load_diff(app, client, scope).await,
     }
 }
 
-pub(super) async fn load_commits_diff(app: &mut App, client: &Client) {
+/// Passe au périmètre de diff suivant (souris ou touche `s`).
+///
+/// Sans checkpoint, `dernier tour` est sauté avec une simple information ; sans
+/// commit local, le périmètre courant est conservé.
+pub(super) async fn cycle_diff_scope(app: &mut App, client: &Client) {
+    let has_checkpoint = app
+        .detail
+        .as_ref()
+        .is_some_and(|detail| !detail.checkpoints.is_empty());
+    let step = next_diff_scope(app.diff.scope, has_checkpoint);
+    if step.skipped.is_some() {
+        app.info("Aucun checkpoint : périmètre « dernier tour » ignoré");
+    }
+    if step.scope == DiffScope::Commit {
+        load_commits_diff(app, client).await;
+    } else {
+        load_diff(app, client, step.scope).await;
+    }
+}
+
+/// Charge le diff du dernier commit local. Retourne `true` si un diff a été
+/// chargé ; sans commit local, le diff affiché est conservé.
+pub(super) async fn load_commits_diff(app: &mut App, client: &Client) -> bool {
     let Some(thread) = app.selected_thread() else {
-        return;
+        app.error("Aucun thread sélectionné");
+        return false;
     };
-    match client
+    let commits = match client
         .call(
             Method::ThreadCommits,
             Some(json!({ "threadId": thread.id, "limit": 20 })),
         )
         .await
     {
-        Ok(value) => {
-            let commits = value
-                .get("commits")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let Some(first) = commits.first() else {
-                app.info("Aucun commit local");
-                return;
-            };
-            let hash = first.get("hash").and_then(Value::as_str).unwrap_or("");
-            let params = ThreadDiffParams {
-                thread_id: thread.id,
-                scope: DiffScope::Commit,
-                run_id: None,
-                commit: Some(hash.to_owned()),
-                base: None,
-            };
-            match client.call(Method::ThreadDiff, params_value(&params)).await {
-                Ok(value) => {
-                    if let Ok(diff) = serde_json::from_value::<DiffSummary>(value) {
-                        app.diff.summary = Some(diff);
-                        app.diff.scope = DiffScope::Commit;
-                        app.diff.selected_file = 0;
-                        app.diff.scroll = 0;
-                        app.panel = Panel::Diff;
-                        app.focus = Focus::Panel;
-                    }
-                }
-                Err(err) => app.error(format!("Diff commit échoué: {err}")),
-            }
+        Ok(value) => value
+            .get("commits")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        Err(err) => {
+            app.error(format!("Commits indisponibles: {err}"));
+            return false;
         }
-        Err(err) => app.error(format!("Commits indisponibles: {err}")),
+    };
+    let hash = commits
+        .first()
+        .and_then(|commit| commit.get("hash"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if hash.is_empty() {
+        app.info("Aucun commit local — périmètre conservé");
+        return false;
+    }
+    load_diff_for(app, client, DiffScope::Commit, Some(hash)).await
+}
+
+/// Charge le diff d'un checkpoint (panneau Checkpoints, touche `d`).
+pub(super) async fn load_checkpoint_diff(
+    app: &mut App,
+    client: &Client,
+    checkpoint: rucher_protocol::CheckpointId,
+) -> bool {
+    let Some(thread) = app.selected_thread() else {
+        app.error("Aucun thread sélectionné");
+        return false;
+    };
+    let params = rucher_protocol::ThreadCheckpointDiffParams {
+        thread_id: thread.id,
+        checkpoint_id: checkpoint,
+    };
+    match client
+        .call(Method::ThreadCheckpointDiff, params_value(&params))
+        .await
+    {
+        Ok(value) => match serde_json::from_value::<DiffSummary>(value) {
+            Ok(diff) => {
+                app.diff.set_summary(diff);
+                app.diff.scope = DiffScope::Uncommitted;
+                app.diff.commit = None;
+                app.diff.checkpoint = Some(checkpoint);
+                app.panel = Panel::Diff;
+                app.focus = Focus::Panel;
+                true
+            }
+            Err(err) => {
+                app.error(format!("Diff checkpoint invalide: {err}"));
+                false
+            }
+        },
+        Err(err) => {
+            app.error(format!("Diff checkpoint échoué: {err}"));
+            false
+        }
     }
 }
 
@@ -392,7 +446,7 @@ async fn handle_files_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
         }
         KeyCode::Up => app.files.selected = app.files.selected.saturating_sub(1),
         KeyCode::Down => {
-            if app.files.selected + 1 < app.files.entries.len() {
+            if app.files.selected + 1 < app.files.total_rows() {
                 app.files.selected += 1;
             }
         }
@@ -440,8 +494,7 @@ async fn handle_files_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
         KeyCode::Char('o') => {
             let relative = app.files.path.clone().or_else(|| {
                 app.files
-                    .entries
-                    .get(app.files.selected)
+                    .selected_entry()
                     .filter(|entry| !entry.is_dir)
                     .map(|entry| entry.path.clone())
             });
@@ -455,13 +508,12 @@ async fn handle_files_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
             }
         }
         KeyCode::Char('r') => {
-            load_files(app, client, None).await;
+            load_files(app, client, app.files.dir.clone()).await;
         }
         KeyCode::Char('n') => {
             let parent = app
                 .files
-                .entries
-                .get(app.files.selected)
+                .selected_entry()
                 .filter(|entry| entry.is_dir)
                 .map(|entry| entry.path.clone())
                 .unwrap_or_else(|| app.files.dir.clone().unwrap_or_default());
@@ -519,12 +571,24 @@ async fn handle_files_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
     }
 }
 
-/// Sélectionne puis ouvre l'entrée de fichier `index` (fichier ou répertoire).
-pub(super) async fn activate_file_entry(app: &mut App, client: &Client, index: usize) {
-    let Some(entry) = app.files.entries.get(index).cloned() else {
+/// Sélectionne puis ouvre la ligne `row` (ligne de navigation virtuelle ou
+/// entrée de fichier réelle, décalée de `nav_count()`).
+pub(super) async fn activate_file_entry(app: &mut App, client: &Client, row: usize) {
+    if let Some(nav) = app.files.nav_entry(row) {
+        app.files.selected = row;
+        match nav {
+            FileNav::Root => load_files(app, client, None).await,
+            FileNav::Parent => {
+                let parent = app.files.parent_dir().filter(|dir| !dir.is_empty());
+                load_files(app, client, parent).await;
+            }
+        }
+        return;
+    }
+    let Some(entry) = app.files.entry_at(row).cloned() else {
         return;
     };
-    app.files.selected = index;
+    app.files.selected = row;
     if entry.is_dir {
         load_files(app, client, Some(entry.path)).await;
     } else {
@@ -534,7 +598,7 @@ pub(super) async fn activate_file_entry(app: &mut App, client: &Client, index: u
 
 /// Cible des opérations fichiers : entrée sélectionnée, sinon fichier ouvert.
 pub(super) fn file_target(app: &App) -> Option<(String, bool)> {
-    if let Some(entry) = app.files.entries.get(app.files.selected) {
+    if let Some(entry) = app.files.selected_entry() {
         return Some((entry.path.clone(), entry.is_dir));
     }
     app.files.path.as_ref().map(|path| (path.clone(), false))
@@ -731,6 +795,16 @@ async fn handle_activity_panel_key(app: &mut App, key: KeyEvent, client: &Client
         KeyCode::Esc => app.focus = Focus::Composer,
         KeyCode::Up => move_activity_selection(app, false),
         KeyCode::Down => move_activity_selection(app, true),
+        KeyCode::PageUp => {
+            for _ in 0..ACTIVITY_PAGE_STEP {
+                move_activity_selection(app, false);
+            }
+        }
+        KeyCode::PageDown => {
+            for _ in 0..ACTIVITY_PAGE_STEP {
+                move_activity_selection(app, true);
+            }
+        }
         KeyCode::Char('f') => {
             app.activity.filter = app.activity.filter.next();
             normalize_activity_selection(app);
@@ -753,80 +827,38 @@ async fn handle_activity_panel_key(app: &mut App, key: KeyEvent, client: &Client
     }
 }
 
+/// Nombre d'entrées parcourues par `PageUp` / `PageDown` dans le panneau Activité.
+const ACTIVITY_PAGE_STEP: usize = 10;
+
 /// Déplace la sélection d'activité parmi les entrées visibles du filtre courant.
 pub(super) fn move_activity_selection(app: &mut App, forward: bool) {
-    let visible: Vec<usize> = app
-        .activity
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| app.activity.filter.matches(entry.kind))
-        .map(|(index, _)| index)
-        .collect();
-    if visible.is_empty() {
-        return;
-    }
-    match visible
-        .iter()
-        .position(|index| *index == app.activity.selected)
-    {
-        Some(position) => {
-            let next = if forward {
-                (position + 1).min(visible.len() - 1)
-            } else {
-                position.saturating_sub(1)
-            };
-            app.activity.selected = visible[next];
-        }
-        None => {
-            app.activity.selected = if forward {
-                visible[0]
-            } else {
-                visible.last().copied().unwrap_or(0)
-            };
-        }
-    }
+    app.activity.move_selection(forward);
 }
 
 /// Ramène la sélection sur une entrée visible après un changement de filtre.
 pub(super) fn normalize_activity_selection(app: &mut App) {
-    let selected_visible = app
-        .activity
-        .entries
-        .get(app.activity.selected)
-        .is_some_and(|entry| app.activity.filter.matches(entry.kind));
-    if selected_visible {
-        return;
-    }
-    if let Some((index, _)) = app
-        .activity
-        .entries
-        .iter()
-        .enumerate()
-        .find(|(_, entry)| app.activity.filter.matches(entry.kind))
-    {
-        app.activity.selected = index;
-    } else {
-        app.activity.selected = 0;
-    }
+    app.activity.normalize_selection();
 }
 
 /// Sélectionne puis ouvre le diff associé à l'entrée d'activité `index`.
+///
+/// Une entrée masquée par le filtre courant n'est jamais activée : la sélection
+/// est d'abord recalée sur une entrée visible.
 pub(super) async fn activate_activity_entry(app: &mut App, client: &Client, index: usize) {
-    if index >= app.activity.entries.len() {
+    let Some(tool_message) = app.activity.entries.get(index).and_then(|entry| {
+        app.activity
+            .filter
+            .matches(entry.kind)
+            .then(|| (entry.kind, entry.message.clone()))
+    }) else {
+        app.activity.normalize_selection();
         return;
-    }
+    };
     app.activity.selected = index;
-    let tool_message = app
-        .activity
-        .entries
-        .get(index)
-        .filter(|entry| entry.kind == rucher_protocol::ActivityKind::Tool)
-        .map(|entry| entry.message.clone());
-    if let Some(message) = tool_message {
+    if tool_message.0 == rucher_protocol::ActivityKind::Tool {
         load_diff(app, client, DiffScope::Uncommitted).await;
-        if let Some(file) = extract_path_from_activity(&message) {
-            app.diff.find = Some(file);
+        if let Some(file) = extract_path_from_activity(&tool_message.1) {
+            app.diff.set_find(Some(file));
         }
     }
 }
@@ -985,25 +1017,7 @@ async fn handle_checkpoints_panel_key(app: &mut App, key: KeyEvent, client: &Cli
                 .and_then(|detail| detail.checkpoints.get(app.checkpoints.selected))
                 .cloned()
             {
-                let params = rucher_protocol::ThreadCheckpointDiffParams {
-                    thread_id: checkpoint.thread_id,
-                    checkpoint_id: checkpoint.id,
-                };
-                match client
-                    .call(Method::ThreadCheckpointDiff, params_value(&params))
-                    .await
-                {
-                    Ok(value) => {
-                        if let Ok(diff) = serde_json::from_value::<DiffSummary>(value) {
-                            app.diff.summary = Some(diff);
-                            app.diff.scope = DiffScope::Uncommitted;
-                            app.diff.selected_file = 0;
-                            app.panel = Panel::Diff;
-                            app.focus = Focus::Panel;
-                        }
-                    }
-                    Err(err) => app.error(format!("Diff checkpoint échoué: {err}")),
-                }
+                load_checkpoint_diff(app, client, checkpoint.id).await;
             }
         }
         _ => {}
@@ -1127,9 +1141,14 @@ mod tests {
     fn file_target_prefers_selected_entry_then_open_file() {
         let mut app = App::new();
         app.files.entries = vec![entry("src", true), entry("README.md", false)];
-        app.files.selected = 1;
+        // À la racine, `Répertoire racine` occupe la ligne 0 : README est en 2.
+        app.files.selected = 2;
         app.files.path = Some("autre.rs".to_owned());
         assert_eq!(file_target(&app), Some(("README.md".to_owned(), false)));
+
+        // Une ligne de navigation virtuelle ne cible jamais une entrée réelle.
+        app.files.selected = 0;
+        assert_eq!(file_target(&app), Some(("autre.rs".to_owned(), false)));
 
         app.files.entries.clear();
         assert_eq!(file_target(&app), Some(("autre.rs".to_owned(), false)));

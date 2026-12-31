@@ -90,6 +90,7 @@ fn help_context_lines(app: &App) -> Vec<Line<'static>> {
             let send = display_chord(&app.keymap.describe(KeyAction::Send));
             let newline = display_chord(&app.keymap.describe(KeyAction::Newline));
             let palette = display_chord(&app.keymap.describe(KeyAction::Palette));
+            let copy = display_chord(&app.keymap.describe(KeyAction::Copy));
             let copy_composer = display_chord(&app.keymap.describe(KeyAction::CopyComposer));
             lines.push(Line::from(key_hints_spans(
                 app,
@@ -104,8 +105,15 @@ fn help_context_lines(app: &App) -> Vec<Line<'static>> {
                 &[
                     ("↑", "historique"),
                     (palette.as_str(), "palette"),
-                    (copy_composer.as_str(), "copier"),
+                    (copy.as_str(), "copier"),
                     ("@fichier", "mentionner"),
+                ],
+            )));
+            lines.push(Line::from(key_hints_spans(
+                app,
+                &[
+                    (copy_composer.as_str(), "copier le composer"),
+                    ("/exit", "quitter"),
                 ],
             )));
         }
@@ -124,6 +132,7 @@ fn help_context_lines(app: &App) -> Vec<Line<'static>> {
 pub(super) fn help_view(app: &mut App) -> OverlayView {
     let accent = app.theme.accent;
     let bottom = |hints: &[(&str, &str)]| key_hints_spans(app, hints);
+    let copy_chord = display_chord(&app.keymap.describe(KeyAction::Copy));
     {
         let mut lines = vec![
             Line::from(Span::styled(
@@ -154,6 +163,16 @@ pub(super) fn help_view(app: &mut App) -> OverlayView {
                 Span::styled("Souris", Style::default().fg(app.theme.accent)),
                 Span::styled(
                     " : clic pour le focus, glisser sur le transcript ou le composer pour sélectionner et copier, clic sur les fichiers/entrées/onglets des panneaux, molette pour défiler.",
+                    app.theme.muted_style(),
+                ),
+            ]),
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled("/exit", Style::default().fg(app.theme.accent)),
+                Span::styled(" quitte l'application   ", app.theme.muted_style()),
+                Span::styled(copy_chord, Style::default().fg(app.theme.accent)),
+                Span::styled(
+                    " copie la sélection ou le texte actif (sans quitter).",
                     app.theme.muted_style(),
                 ),
             ]),

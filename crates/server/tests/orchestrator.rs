@@ -624,14 +624,14 @@ async fn permission_effect_and_rollback_are_forwarded_to_outbox() {
         .await
         .unwrap();
     wait_until(5, || {
-        executor.calls().iter().any(|effect| matches!(effect, Effect::Rollback { checkpoint_id: id, .. } if *id == checkpoint_id))
+        executor.calls().iter().any(|effect| matches!(effect, Effect::Restore { checkpoint_id: Some(id), .. } if *id == checkpoint_id))
     })
     .await;
     wait_for(&mut rx, |notification| {
         notification.method == NotificationMethod::ActivityAppended
             && notification
                 .params_as::<rucher_protocol::ActivityEntry>()
-                .is_ok_and(|entry| entry.message.contains("Rollback"))
+                .is_ok_and(|entry| entry.message.contains("Restauration demandée"))
     })
     .await;
 

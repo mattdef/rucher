@@ -7,7 +7,10 @@ du README pour le garder lisible.
 
 - Projets Git (worktree par thread optionnel, checkpoints/rollback, diff, commit, push, PR)
   et répertoires locaux sans Git (`isGit=false`, worktree/diff/commit/push/PR désactivés
-  explicitement, migration SQLite v2).
+  explicitement, migration SQLite v2). Un thread Git créé sans worktree
+  (`useWorktree=false`) opère sur le dépôt du projet (diff/commits/commit/push/PR,
+  checkpoints, baseline et restauration de fichiers) ; les fichiers non suivis ont un
+  patch de nouveau fichier généré sans modifier l’index Git.
 - Terminal PTY serveur (`terminal.*`, panneau Terminal) avec `portable-pty`/`vt100`,
   redimensionnement dynamique, rendu cellules/couleurs et arrêt de l'arbre de processus
   (Job Objects Windows / groupe de process Unix) ; test automatisé des descendants tués.
@@ -18,11 +21,14 @@ du README pour le garder lisible.
 - Reprise provider : identifiant de conversation (fake/ACP/Codex) persisté par thread dans
   `meta`, repassé en `resume_id` au run suivant ; si `session/load` échoue côté ACP
   (session disparue ou non matérialisée, ex. Vibe avant le premier message), repli sur
-  `session/new` au lieu de bloquer le thread. Rollback conversationnel : Codex natif via
-  `thread/revert` (nombre de tours calculé depuis checkpoint/messages) ; ACP sans rewind
-  natif (`conversation_rollback = false`) : `thread.rewind` reste disponible et invalide
-  la session provider, la suivante repart vierge avec le contexte borné des messages
-  restants (handoff).
+  `session/new` au lieu de bloquer le thread. Time travel unifié (`thread.rollback` et
+  `thread.rewind` partagent la même machine à états positionnelle
+  `RestoreRequested/Completed/Failed`, snapshot de sécurité avant restauration exacte) :
+  rollback conversationnel natif Codex via `thread/revert` quand le provider le supporte
+  (nombre de tours par runs retirés) ; sinon (ACP `conversation_rollback = false`, agents
+  délégants) restauration Handoff acceptée : session provider invalidée, la suivante
+  repart vierge avec le contexte borné des messages restants. La réponse RPC n'arrive
+  qu'après exécution complète (ou erreur), et le thread est occupé pendant la restauration.
 - Archivage RPC `thread.archive`, purge des vieux checkpoints (10/thread) et des effets
   outbox terminés ; stderr provider remonté dans l'activité (`ActivityKind::ProviderStderr`,
   plafonné à 100 lignes/run, en plus de l'anneau borné de 200 lignes).
@@ -177,12 +183,13 @@ du README pour le garder lisible.
 
 ## Limites connues
 
-- Le rollback de checkpoint conversationnel reste limité aux providers avec rollback
-  natif (Codex, fake) ; pour ACP (dont Antigravity), `thread.rewind` fonctionne par
-  reconstruction de contexte mais le rollback de checkpoint est refusé
-  (`RollbackUnsupported`). La capacité est vérifiée sur le provider courant du registre, y
-  compris après un changement de provider via `thread.update` (le booléen stocké à la
-  création du thread peut être obsolète).
+- Le rollback conversationnel **natif** reste limité aux providers qui le supportent
+  (Codex, fake) ; pour ACP (dont Antigravity), `thread.rollback` comme `thread.rewind`
+  restaurent fichiers et conversation par reconstruction de contexte (handoff) : le
+  checkpoint n'est plus refusé. La capacité est relue sur le provider courant du registre,
+  y compris après un changement de provider via `thread.update` (le booléen stocké à la
+  création du thread peut être obsolète) ; elle ne choisit que la stratégie (Native vs
+  Handoff), plus l'acceptation.
 - Antigravity : conversations de l'App/IDE de bureau non rechargeables via `agy acp`
   (`-32002`), quota partagé entre surfaces, pas d'élucidation formulaire ACP en v1 (questions
   en clair dans le chat).

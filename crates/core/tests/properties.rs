@@ -9,7 +9,7 @@ use rucher_core::{
 };
 use rucher_protocol::{
     CheckpointId, Message, MessageAttachment, MessageId, MessageRole, PermissionDecision,
-    PermissionId, ProjectId, RunId, RunStatus, RuntimeMode, SendMode, ThreadId, Usage,
+    PermissionId, ProjectId, RestoreId, RunId, RunStatus, RuntimeMode, SendMode, ThreadId, Usage,
     WorktreeInfo,
 };
 
@@ -172,7 +172,7 @@ fn random_messages(rng: &mut Rng, count: usize, thread_id: ThreadId) -> Vec<Mess
 }
 
 fn random_command(rng: &mut Rng, state: &ThreadState) -> Command {
-    match rng.below(21) {
+    match rng.below(25) {
         0 => Command::CreateThread {
             config: if rng.bool() {
                 valid_config(rng)
@@ -274,10 +274,38 @@ fn random_command(rng: &mut Rng, state: &ThreadState) -> Command {
         19 => Command::InterruptRun {
             run_id: pick_run(rng, state),
         },
-        _ => Command::CheckpointCaptured {
+        20 => Command::CheckpointCaptured {
             run_id: pick_run(rng, state),
             commit: format!("{:040x}", rng.next()),
             git_ref: format!("refs/rucher/checkpoints/{}", rng.next()),
+        },
+        21 => Command::RestoreCheckpoint {
+            restore_id: RestoreId::new(),
+            checkpoint_id: pick_checkpoint(rng, state),
+            conversation_rollback: rng.bool(),
+            agent_delegates: rng.bool(),
+        },
+        22 => Command::RestoreToMessage {
+            restore_id: RestoreId::new(),
+            from_message_id: pick_message(rng, state),
+            conversation_rollback: rng.bool(),
+            agent_delegates: rng.bool(),
+            restore_files: rng.bool(),
+        },
+        23 => Command::RestoreCompleted {
+            restore_id: state
+                .pending_restore
+                .as_ref()
+                .map(|pending| pending.restore_id)
+                .unwrap_or_default(),
+        },
+        _ => Command::RestoreFailed {
+            restore_id: state
+                .pending_restore
+                .as_ref()
+                .map(|pending| pending.restore_id)
+                .unwrap_or_default(),
+            error: "restore refusée (propriétés)".to_owned(),
         },
     }
 }
@@ -290,6 +318,18 @@ fn sensible_command(rng: &mut Rng, state: &ThreadState) -> Option<Command> {
         }),
         ThreadLifecycle::Archived => Some(Command::UnarchiveThread),
         ThreadLifecycle::Active => {
+            if let Some(pending) = &state.pending_restore {
+                return Some(if rng.bool() {
+                    Command::RestoreCompleted {
+                        restore_id: pending.restore_id,
+                    }
+                } else {
+                    Command::RestoreFailed {
+                        restore_id: pending.restore_id,
+                        error: "restore refusée (propriétés)".to_owned(),
+                    }
+                });
+            }
             if let Some(active_id) = state.active_run {
                 let run = state.run(active_id)?;
                 match run.status {
@@ -390,7 +430,7 @@ fn randomized_command_sequences_preserve_invariants_and_determinism() {
                         Event::PermissionRequested { .. } => coverage.permission = true,
                         Event::CheckpointRecorded { .. } => coverage.checkpoint = true,
                         Event::ThreadRewound { .. } => coverage.rewound = true,
-                        Event::RollbackRequested { .. } => coverage.rollback = true,
+                        Event::RestoreRequested { .. } => coverage.rollback = true,
                         _ => {}
                     }
                 }
@@ -415,6 +455,5 @@ fn randomized_command_sequences_preserve_invariants_and_determinism() {
     assert!(coverage.completed, "aucun RunCompleted généré");
     assert!(coverage.permission, "aucune PermissionRequested générée");
     assert!(coverage.checkpoint, "aucun CheckpointRecorded généré");
-    assert!(coverage.rewound, "aucun ThreadRewound généré");
-    assert!(coverage.rollback, "aucun RollbackRequested généré");
+    assert!(coverage.rollback, "aucun RestoreRequested généré");
 }

@@ -3,8 +3,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use rucher_core::Command as DomainCommand;
 use rucher_protocol::{
-    ModelInfo, PROTOCOL_VERSION, ProviderCapabilities, ProviderInfo, RuntimeMode, SubagentStatus,
+    ModelInfo, PROTOCOL_VERSION, ProviderCapabilities, ProviderInfo, RestoreId, RuntimeMode,
+    SubagentStatus, ThreadId,
 };
 use rucher_providers::{
     FakeScenario, FakeStep, FakeTurn, Provider, ProviderError, ProviderEvent, ProviderFuture,
@@ -964,6 +966,272 @@ async fn local_directory_project_runs_without_git_and_rejects_worktree() {
     let _ = &local;
 }
 
+#[tokio::test]
+async fn git_project_thread_without_worktree_supports_diff_checkpoint_rewind_and_commit() {
+    let server = start_server().await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
+        .await
+        .unwrap();
+    let project = ws
+        .call(
+            "project.add",
+            json!({"path": server.repo.path().to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(project["isGit"], true);
+    let project_id = project["id"].as_str().unwrap().to_owned();
+
+    // Thread Git sans worktree (le défaut `useWorktree=false`) : toutes les
+    // opérations Git doivent se résoudre sur le dépôt du projet.
+    let detail = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project_id,
+                "title": "Git sans worktree",
+                "providerId": "fake",
+                "modelId": "fake-fast",
+                "runtimeMode": "auto",
+                "useWorktree": false
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(detail.get("worktree").is_none_or(|value| value.is_null()));
+    let thread_id = detail["id"].as_str().unwrap().to_owned();
+    let repo = server.repo.path();
+    let readme = repo.join("README.md");
+    std::fs::write(&readme, "initial\navant-run\n").unwrap();
+    std::fs::write(repo.join("nouveau.txt"), "contenu sans worktree\nligne2\n").unwrap();
+
+    // Diff non commité sur le dépôt projet, fichier non suivi inclus.
+    let diff = ws
+        .call(
+            "thread.diff",
+            json!({"threadId": thread_id, "scope": "uncommitted"}),
+        )
+        .await
+        .unwrap();
+    let nouveau = diff["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["path"] == "nouveau.txt")
+        .expect("nouveau.txt dans le diff sans worktree");
+    assert_eq!(nouveau["additions"], 2);
+    let patch = nouveau["patch"].as_str().expect("patch du non suivi");
+    assert!(patch.contains("new file mode 100644"), "{patch}");
+    assert!(patch.contains("+contenu sans worktree"), "{patch}");
+    assert!(
+        diff["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["path"] == "README.md")
+    );
+
+    // Commits et diff d'un commit précis, toujours sans worktree.
+    let commits = ws
+        .call("thread.commits", json!({"threadId": thread_id, "limit": 5}))
+        .await
+        .unwrap();
+    assert_eq!(commits["commits"].as_array().unwrap().len(), 1);
+    let head = commits["commits"][0]["hash"].as_str().unwrap().to_owned();
+    let commit_diff = ws
+        .call(
+            "thread.diff",
+            json!({"threadId": thread_id, "scope": "commit", "commit": head}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        commit_diff["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["path"] == "README.md")
+    );
+
+    // Run fake : le checkpoint doit être capturé sur le dépôt projet.
+    let sent = ws
+        .call(
+            "thread.send",
+            json!({"threadId": thread_id, "content": "Bonjour"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["queued"], false);
+    ws.notification("run.completed", |params| {
+        params["thread"]["id"] == thread_id
+    })
+    .await;
+    let detail = wait_for_detail(&mut ws, &thread_id, |detail| {
+        !detail["checkpoints"].as_array().unwrap().is_empty()
+    })
+    .await;
+    let checkpoint_id = detail["checkpoints"][0]["id"].as_str().unwrap().to_owned();
+
+    // Modifications postérieures au checkpoint.
+    std::fs::write(&readme, "initial\navant-run\napres-run\n").unwrap();
+    std::fs::write(repo.join("apres.txt"), "apres checkpoint\n").unwrap();
+
+    // `thread.checkpointDiff` : écart checkpoint -> arbre courant.
+    let checkpoint_diff = ws
+        .call(
+            "thread.checkpointDiff",
+            json!({"threadId": thread_id, "checkpointId": checkpoint_id}),
+        )
+        .await
+        .unwrap();
+    let apres = checkpoint_diff["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["path"] == "apres.txt")
+        .expect("apres.txt dans le checkpointDiff");
+    assert_eq!(apres["additions"], 1);
+    assert!(
+        apres["patch"]
+            .as_str()
+            .is_some_and(|patch| patch.contains("+apres checkpoint"))
+    );
+
+    // Diff du tour : contenu capturé par le checkpoint du run.
+    let turn = ws
+        .call(
+            "thread.diff",
+            json!({"threadId": thread_id, "scope": "turn"}),
+        )
+        .await
+        .unwrap();
+    let turn_nouveau = turn["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["path"] == "nouveau.txt")
+        .expect("nouveau.txt dans le diff du tour");
+    assert!(
+        turn_nouveau["patch"]
+            .as_str()
+            .is_some_and(|patch| patch.contains("+contenu sans worktree"))
+    );
+
+    // Rewind avec restauration des fichiers sur le dépôt projet : retour à
+    // la baseline capturée à la création du thread (avant le run).
+    let first_user_id = detail["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rewound = ws
+        .call(
+            "thread.rewind",
+            json!({
+                "threadId": thread_id,
+                "fromMessageId": first_user_id,
+                "restoreFiles": true
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rewound["messages"].as_array().unwrap().len(), 0);
+    // `git restore` peut réécrire le fichier en CRLF (autocrlf Windows).
+    assert_eq!(
+        std::fs::read_to_string(&readme)
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "initial\n"
+    );
+    assert!(!repo.join("nouveau.txt").exists());
+    assert!(!repo.join("apres.txt").exists());
+
+    // Commit sur le dépôt projet (toujours sans worktree).
+    std::fs::write(repo.join("post-rewind.txt"), "apres rewind\n").unwrap();
+    let committed = ws
+        .call(
+            "thread.commit",
+            json!({"threadId": thread_id, "message": "feat sans worktree"}),
+        )
+        .await
+        .unwrap();
+    let committed_hash = committed["commit"].as_str().unwrap().to_owned();
+    assert_eq!(committed_hash.len(), 40);
+    assert!(!committed["branch"].as_str().unwrap().is_empty());
+    let commits = ws
+        .call("thread.commits", json!({"threadId": thread_id, "limit": 5}))
+        .await
+        .unwrap();
+    assert_eq!(commits["commits"][0]["hash"], committed_hash);
+    assert_eq!(commits["commits"][0]["summary"], "feat sans worktree");
+    let clean = ws
+        .call(
+            "thread.diff",
+            json!({"threadId": thread_id, "scope": "uncommitted"}),
+        )
+        .await
+        .unwrap();
+    assert!(clean["files"].as_array().unwrap().is_empty());
+
+    // Fork sans worktree d'un projet Git : sa baseline est capturée sur le
+    // dépôt projet dès la création du fork.
+    let fork = ws
+        .call(
+            "thread.fork",
+            json!({"threadId": thread_id, "useWorktree": false}),
+        )
+        .await
+        .unwrap();
+    let fork_id = fork["id"].as_str().unwrap().to_owned();
+    assert!(fork.get("worktree").is_none_or(|value| value.is_null()));
+    let fork_baseline_ref = Vcs::baseline_ref(fork_id.parse::<ThreadId>().unwrap());
+    assert!(
+        server
+            .state
+            .vcs
+            .resolve_ref(repo, &fork_baseline_ref)
+            .await
+            .unwrap()
+            .is_some(),
+        "baseline du fork sans worktree présente sur le dépôt projet"
+    );
+
+    // Archivage : la baseline `refs/rucher/...` du thread sans worktree est
+    // purgée du dépôt projet, comme pour un thread avec worktree.
+    let baseline_ref = Vcs::baseline_ref(thread_id.parse::<ThreadId>().unwrap());
+    assert!(
+        server
+            .state
+            .vcs
+            .resolve_ref(repo, &baseline_ref)
+            .await
+            .unwrap()
+            .is_some(),
+        "baseline présente avant archivage"
+    );
+    ws.call(
+        "thread.archive",
+        json!({"threadId": thread_id, "force": false}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        server
+            .state
+            .vcs
+            .resolve_ref(repo, &baseline_ref)
+            .await
+            .unwrap()
+            .is_none(),
+        "baseline purgée après archivage"
+    );
+}
+
 async fn wait_for_detail(
     ws: &mut WsClient,
     thread_id: &str,
@@ -1769,7 +2037,7 @@ async fn rewind_without_native_rollback_rebuilds_context_from_remaining_messages
 }
 
 #[tokio::test]
-async fn rollback_capability_uses_current_provider_after_switch() {
+async fn rollback_after_provider_switch_accepted_in_handoff_or_native() {
     let context = Arc::new(ContextProvider::default());
     let mut registry = ProviderRegistry::with_fake_echo();
     registry.register(context);
@@ -1788,8 +2056,8 @@ async fn rollback_capability_uses_current_provider_after_switch() {
     let project_id = project["id"].as_str().unwrap().to_owned();
 
     // 1) Thread créé sous fake (conversation_rollback=true), basculé sur context
-    // (false) : le rollback de checkpoint doit être refusé malgré le booléen
-    // stocké à la création.
+    // (false) : le rollback de checkpoint passe en Handoff (accepté, session
+    // invalidée) au lieu d'être refusé, malgré le booléen stocké à la création.
     let detail = ws
         .call(
             "thread.create",
@@ -1832,20 +2100,18 @@ async fn rollback_capability_uses_current_provider_after_switch() {
     )
     .await
     .unwrap();
-    let refused = ws
+    // Accepté en Handoff : la réponse est le ThreadDetail déjà tronqué à la
+    // frontière du checkpoint (ici le seul run, donc aucun message retiré).
+    let restored = ws
         .call(
             "thread.rollback",
             json!({"threadId": thread_id, "checkpointId": checkpoint_id}),
         )
         .await
-        .unwrap_err();
-    assert!(
-        refused["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("rollback is not supported"),
-        "refus attendu: {refused}"
-    );
+        .unwrap();
+    assert_eq!(restored["id"].as_str().unwrap(), thread_id);
+    assert_eq!(restored["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(restored["runs"].as_array().unwrap().len(), 1);
 
     // 2) Thread créé sous context (false), basculé sur fake (true) : le rollback
     // doit être accepté malgré le booléen stocké à la création. Deux threads du
@@ -1899,6 +2165,220 @@ async fn rollback_capability_uses_current_provider_after_switch() {
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn fork_from_first_user_message_places_worktree_at_baseline() {
+    let server = start_server_with_registry(ProviderRegistry::with_fake_echo()).await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
+        .await
+        .unwrap();
+    let project = ws
+        .call(
+            "project.add",
+            json!({"path": server.repo.path().to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+    let project_id = project["id"].as_str().unwrap().to_owned();
+    let detail = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project_id,
+                "title": "Fork checkpoint",
+                "providerId": "fake",
+                "modelId": "fake-fast",
+                "runtimeMode": "auto",
+                "useWorktree": true
+            }),
+        )
+        .await
+        .unwrap();
+    let thread_id = detail["id"].as_str().unwrap().to_owned();
+    let wt = Path::new(detail["worktree"]["path"].as_str().unwrap()).to_path_buf();
+
+    std::fs::write(wt.join("README.md"), "tour-1\n").unwrap();
+    ws.call(
+        "thread.send",
+        json!({"threadId": thread_id, "content": "un"}),
+    )
+    .await
+    .unwrap();
+    ws.notification("run.completed", |params| {
+        params["thread"]["id"] == thread_id
+    })
+    .await;
+    let detail = wait_for_detail(&mut ws, &thread_id, |detail| {
+        !detail["checkpoints"].as_array().unwrap().is_empty()
+    })
+    .await;
+    let first_checkpoint = detail["checkpoints"][0]["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let first_user = detail["messages"][0]["id"].as_str().unwrap().to_owned();
+
+    std::fs::write(wt.join("README.md"), "tour-2\n").unwrap();
+    ws.call(
+        "thread.send",
+        json!({"threadId": thread_id, "content": "deux"}),
+    )
+    .await
+    .unwrap();
+    ws.notification("run.completed", |params| {
+        params["thread"]["id"] == thread_id
+    })
+    .await;
+    wait_for_detail(&mut ws, &thread_id, |detail| {
+        detail["checkpoints"].as_array().unwrap().len() >= 2
+    })
+    .await;
+
+    let forked = ws
+        .call(
+            "thread.fork",
+            json!({
+                "threadId": thread_id,
+                "fromMessageId": first_user,
+                "useWorktree": true
+            }),
+        )
+        .await
+        .unwrap();
+    let fork_wt = Path::new(forked["worktree"]["path"].as_str().unwrap());
+    assert_ne!(fork_wt, wt);
+    // La copie ne contient que le message utilisateur du premier tour
+    // (assistant exclu) : le checkpoint du tour N (état APRÈS le tour) ne
+    // doit pas être choisi — le worktree démarre à la baseline (état
+    // initial, avant le premier tour).
+    assert_eq!(
+        std::fs::read_to_string(fork_wt.join("README.md"))
+            .unwrap()
+            .trim(),
+        "initial",
+        "le worktree du fork démarre à la baseline, avant le premier tour"
+    );
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(fork_wt)
+        .output()
+        .unwrap();
+    assert!(head.status.success());
+    assert_ne!(
+        String::from_utf8_lossy(&head.stdout).trim(),
+        first_checkpoint,
+        "le checkpoint du premier tour ne doit pas être choisi"
+    );
+    // La copie ne contient que le premier message utilisateur.
+    assert_eq!(forked["messages"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn archive_during_pending_restore_is_refused_without_touching_worktree() {
+    let server = start_server_with_registry(ProviderRegistry::with_fake_echo()).await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
+        .await
+        .unwrap();
+    let project = ws
+        .call(
+            "project.add",
+            json!({"path": server.repo.path().to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+    let project_id = project["id"].as_str().unwrap().to_owned();
+    let detail = ws
+        .call(
+            "thread.create",
+            json!({
+                "projectId": project_id,
+                "title": "Archive pendant restore",
+                "providerId": "fake",
+                "modelId": "fake-fast",
+                "runtimeMode": "auto",
+                "useWorktree": true
+            }),
+        )
+        .await
+        .unwrap();
+    let thread_id = detail["id"].as_str().unwrap().to_owned();
+    let wt = Path::new(detail["worktree"]["path"].as_str().unwrap()).to_path_buf();
+
+    for (file, content) in [("tour-1\n", "un"), ("tour-2\n", "deux")] {
+        std::fs::write(wt.join("README.md"), file).unwrap();
+        ws.call(
+            "thread.send",
+            json!({"threadId": thread_id, "content": content}),
+        )
+        .await
+        .unwrap();
+        ws.notification("run.completed", |params| {
+            params["thread"]["id"] == thread_id
+        })
+        .await;
+    }
+    let detail = wait_for_detail(&mut ws, &thread_id, |detail| {
+        detail["checkpoints"].as_array().unwrap().len() >= 2
+    })
+    .await;
+    let checkpoint1: rucher_protocol::CheckpointId = detail["checkpoints"][0]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Arrêt des workers : la restauration soumise reste pending.
+    server.shutdown.cancel();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let thread_uuid: ThreadId = thread_id.parse().unwrap();
+    let restore_id = RestoreId::new();
+    server
+        .state
+        .orchestrator
+        .submit(
+            Some(thread_uuid),
+            DomainCommand::RestoreCheckpoint {
+                restore_id,
+                checkpoint_id: checkpoint1,
+                conversation_rollback: false,
+                agent_delegates: false,
+            },
+        )
+        .await
+        .unwrap();
+    let detail = ws
+        .call("thread.get", json!({"threadId": thread_id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        detail["pendingRestore"].as_str().unwrap(),
+        restore_id.to_string(),
+        "pending_restore exposé dans le détail"
+    );
+
+    // Archivage pendant la restauration : refusé, worktree et thread intacts.
+    let refused = ws
+        .call("thread.archive", json!({"threadId": thread_id}))
+        .await
+        .unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("thread is busy"),
+        "refus ThreadBusy attendu: {refused}"
+    );
+    assert!(wt.exists(), "le worktree ne doit pas être supprimé");
+    assert!(wt.join("README.md").exists());
+    let detail = ws
+        .call("thread.get", json!({"threadId": thread_id}))
+        .await
+        .unwrap();
+    assert_eq!(detail["archived"], false);
+    assert_eq!(detail["messages"].as_array().unwrap().len(), 4);
 }
 
 /// Provider lent pour vérifier que les requêtes WS ne bloquent pas la boucle.

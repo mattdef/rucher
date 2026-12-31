@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::fmt::Display;
 use std::str::FromStr;
 
-use rucher_core::{Effect, Event, ThreadConfig, ThreadLifecycle, ThreadState};
+use rucher_core::{Effect, Event, PendingRestore, ThreadConfig, ThreadLifecycle, ThreadState};
 use rucher_protocol::{
     ActivityEntry, ActivityKind, Checkpoint, CheckpointId, Message, MessageRole, PermissionId,
     PermissionRequest, Project, ProjectId, QueuedTurn, Run, RunId, RunStatus, RuntimeMode,
@@ -30,6 +30,9 @@ pub struct CommitBatch {
     pub now: i64,
     pub events: Vec<Event>,
     pub effects: Vec<Effect>,
+    /// Clés `meta` à supprimer dans la même transaction (ex. invalidation
+    /// `provider_session:<thread>` sur restauration Handoff terminée).
+    pub meta_deletes: Vec<String>,
 }
 
 impl CommitBatch {
@@ -39,6 +42,7 @@ impl CommitBatch {
             now,
             events: Vec::new(),
             effects: Vec::new(),
+            meta_deletes: Vec::new(),
         }
     }
 
@@ -49,6 +53,11 @@ impl CommitBatch {
 
     pub fn with_effects(mut self, effects: Vec<Effect>) -> Self {
         self.effects = effects;
+        self
+    }
+
+    pub fn with_meta_deletes(mut self, keys: Vec<String>) -> Self {
+        self.meta_deletes = keys;
         self
     }
 }
@@ -404,6 +413,7 @@ pub(crate) fn apply_event(
             run_id,
             error,
             finished_at,
+            ..
         } => {
             let status = enum_to_db(&RunStatus::Failed)?;
             tx.execute(
@@ -456,6 +466,130 @@ pub(crate) fn apply_event(
             touch_thread(tx, thread_id, checkpoint.created_at)?;
         }
         Event::RollbackRequested { .. } => {}
+        // Restauration unifiée : parité stricte avec `ThreadState::apply`.
+        // La demande persiste `pending_restore` sans tronquer ; l'achèvement
+        // supprime exactement les identifiants portés par l'événement.
+        Event::RestoreRequested {
+            restore_id,
+            checkpoint_id,
+            run_ids,
+            message_ids,
+            strategy,
+            restore_files,
+            at,
+            ..
+        } => {
+            let pending = PendingRestore {
+                restore_id: *restore_id,
+                checkpoint_id: *checkpoint_id,
+                run_ids: run_ids.clone(),
+                message_ids: message_ids.clone(),
+                strategy: *strategy,
+                restore_files: *restore_files,
+            };
+            let payload = serde_json::to_string(&pending)?;
+            let changed = tx.execute(
+                "UPDATE threads SET pending_restore = ?2, updated_at = MAX(updated_at, ?3) \
+                 WHERE id = ?1",
+                params![thread_id.to_string(), payload, at],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::ThreadNotFound(thread_id));
+            }
+        }
+        Event::RestoreCompleted {
+            restore_id,
+            run_ids,
+            message_ids,
+            at,
+            ..
+        } => {
+            // Parité stricte avec `ThreadState::apply` : une restauration
+            // soldée qui n'est pas celle en attente est ignorée entièrement
+            // (ni troncature, ni levée du pending d'une autre restauration).
+            if pending_restore_matches(tx, thread_id, *restore_id)? {
+                delete_ids_in(tx, "messages", message_ids)?;
+                // Les checkpoints et permissions des runs supprimés partent
+                // en cascade (FK ON DELETE CASCADE) ; les sous-agents n'ont
+                // pas de FK sur le run parent : suppression explicite.
+                for run_id in run_ids {
+                    tx.execute(
+                        "DELETE FROM subagents WHERE parent_run_id = ?1",
+                        params![run_id.to_string()],
+                    )?;
+                    tx.execute(
+                        "UPDATE threads SET active_run_id = NULL \
+                         WHERE id = ?1 AND active_run_id = ?2",
+                        params![thread_id.to_string(), run_id.to_string()],
+                    )?;
+                }
+                delete_ids_in(tx, "runs", run_ids)?;
+                let changed = tx.execute(
+                    "UPDATE threads SET pending_restore = NULL, \
+                     updated_at = MAX(updated_at, ?2) WHERE id = ?1",
+                    params![thread_id.to_string(), at],
+                )?;
+                if changed == 0 {
+                    return Err(StoreError::ThreadNotFound(thread_id));
+                }
+            }
+        }
+        Event::RestoreFailed { restore_id, at, .. } => {
+            if pending_restore_matches(tx, thread_id, *restore_id)? {
+                let changed = tx.execute(
+                    "UPDATE threads SET pending_restore = NULL, \
+                     updated_at = MAX(updated_at, ?2) WHERE id = ?1",
+                    params![thread_id.to_string(), at],
+                )?;
+                if changed == 0 {
+                    return Err(StoreError::ThreadNotFound(thread_id));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Vrai si la restauration en attente du thread est celle-ci. Un payload
+/// `pending_restore` corrompu remonte une erreur plutôt que d'être ignoré.
+fn pending_restore_matches(
+    tx: &Transaction<'_>,
+    thread_id: ThreadId,
+    restore_id: rucher_protocol::RestoreId,
+) -> Result<bool, StoreError> {
+    let raw: Option<Option<String>> = tx
+        .query_row(
+            "SELECT pending_restore FROM threads WHERE id = ?1",
+            params![thread_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match raw {
+        None => Err(StoreError::ThreadNotFound(thread_id)),
+        Some(None) => Ok(false),
+        Some(Some(raw)) => {
+            let pending: PendingRestore = serde_json::from_str(&raw)?;
+            Ok(pending.restore_id == restore_id)
+        }
+    }
+}
+
+/// Supprime les lignes de `table` dont l'`id` est dans `ids` (jamais par
+/// timestamp) ; `table` est une constante interne, jamais une entrée externe.
+fn delete_ids_in<T>(tx: &Transaction<'_>, table: &str, ids: &[T]) -> Result<(), StoreError>
+where
+    T: std::fmt::Display,
+{
+    for chunk in ids.chunks(500) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let values: Vec<String> = chunk.iter().map(ToString::to_string).collect();
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE id IN ({placeholders})"),
+            rusqlite::params_from_iter(values),
+        )?;
     }
     Ok(())
 }
@@ -607,6 +741,7 @@ struct ThreadRow {
     unread: bool,
     created_at: i64,
     updated_at: i64,
+    pending_restore: Option<PendingRestore>,
 }
 
 impl ThreadRow {

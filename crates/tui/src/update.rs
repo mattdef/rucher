@@ -49,11 +49,17 @@ pub fn reduce(app: &mut App, action: Action) -> Vec<Effect> {
 }
 
 fn reduce_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
-    if app.keymap.matches(KeyAction::Quit, key) {
+    if app.keymap.matches(KeyAction::Copy, key) {
         if let Some(text) = app.selected_text() {
             return vec![Effect::CopyText(text)];
         }
         app.clear_selection();
+        if app.focus == Focus::Composer && !app.composer.text.is_empty() {
+            return vec![Effect::CopyText(app.composer.text.clone())];
+        }
+        return Vec::new();
+    }
+    if app.keymap.matches(KeyAction::Quit, key) {
         app.quit = true;
         return Vec::new();
     }
@@ -417,16 +423,25 @@ fn reduce_overlay_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
             reduce_review_comment_key(app, key);
         }
         Overlay::DiffFind => match key.code {
-            KeyCode::Esc => app.overlay = Overlay::None,
+            KeyCode::Esc => {
+                app.overlay = Overlay::None;
+                app.diff.set_find(app.diff.find.clone());
+            }
             KeyCode::Backspace => {
-                if let Some(find) = app.diff.find.as_mut() {
-                    find.pop();
-                }
+                let mut find = app.diff.find.clone().unwrap_or_default();
+                find.pop();
+                app.diff.set_find(Some(find));
             }
+            KeyCode::Char('u') if ctrl => app.diff.set_find(None),
             KeyCode::Char(ch) if is_text_input(key.modifiers) => {
-                app.diff.find.get_or_insert_with(String::new).push(ch);
+                let mut find = app.diff.find.clone().unwrap_or_default();
+                find.push(ch);
+                app.diff.set_find(Some(find));
             }
-            KeyCode::Enter => app.overlay = Overlay::None,
+            KeyCode::Enter => {
+                app.overlay = Overlay::None;
+                app.diff.set_find(app.diff.find.clone());
+            }
             _ => {}
         },
         Overlay::TranscriptSearch => match key.code {

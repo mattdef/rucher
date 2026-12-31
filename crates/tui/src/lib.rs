@@ -31,7 +31,7 @@ use crate::update::{Action, reduce};
 pub use crate::markdown::render_markdown;
 pub use crate::theme::Theme;
 
-/// Lance la TUI connectée à un serveur (bloque jusqu'à Ctrl+C).
+/// Lance la TUI connectée à un serveur (bloque jusqu'à la commande `/exit`).
 pub async fn run_attach(addr: &str, token: &str) -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::connect(addr, token).await?;
     client.initialize().await?;

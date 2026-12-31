@@ -51,6 +51,15 @@ where
 
 #[tokio::test]
 async fn fake_run_captures_checkpoint_on_hidden_git_ref() {
+    checkpoint_scenario(true).await;
+}
+
+#[tokio::test]
+async fn fake_run_without_worktree_captures_checkpoint_on_project_repo() {
+    checkpoint_scenario(false).await;
+}
+
+async fn checkpoint_scenario(use_worktree: bool) {
     let repo = TempDir::new().unwrap();
     let data = TempDir::new().unwrap();
     git(repo.path(), &["init", "-q"]);
@@ -77,8 +86,16 @@ async fn fake_run_captures_checkpoint_on_hidden_git_ref() {
     store.insert_project(project.clone()).await.unwrap();
 
     let thread_id = ThreadId::new();
-    let worktree = vcs.create_worktree(&project, thread_id).await.unwrap();
-    let wt = Path::new(&worktree.path).to_path_buf();
+    // Sans worktree : l'arbre de travail est le dépôt projet lui-même, avec
+    // une baseline capturée dessus (comme `thread.create` côté HTTP).
+    let (worktree, wt) = if use_worktree {
+        let created = vcs.create_worktree(&project, thread_id).await.unwrap();
+        let wt = Path::new(&created.path).to_path_buf();
+        (Some(created), wt)
+    } else {
+        vcs.capture_baseline(&root, thread_id).await.unwrap();
+        (None, root.clone())
+    };
     let head_before = git(&wt, &["rev-parse", "HEAD"]);
 
     let registry = Arc::new(ProviderRegistry::with_fake(FakeScenario {
@@ -138,15 +155,15 @@ async fn fake_run_captures_checkpoint_on_hidden_git_ref() {
                 model_variant: None,
                 agent_id: None,
                 runtime_mode: RuntimeMode::Auto,
-                worktree: Some(worktree.clone()),
+                worktree: worktree.clone(),
                 conversation_rollback: true,
             },
         )
         .await
         .unwrap();
 
-    // Le provider fake ne touche pas aux fichiers : on modifie le worktree nous-mêmes
-    // pour vérifier que le snapshot contient bien l'état de travail.
+    // Le provider fake ne touche pas aux fichiers : on modifie l'arbre de
+    // travail nous-mêmes pour vérifier que le snapshot contient bien son état.
     std::fs::write(wt.join("README.md"), "modified before checkpoint\n").unwrap();
     orchestrator.send_message(thread_id, "Go").await.unwrap();
     wait_for(&mut rx, |notification| {
@@ -217,7 +234,9 @@ async fn fake_run_captures_checkpoint_on_hidden_git_ref() {
     provider_handles.shutdown().await;
     vcs_handles.shutdown().await;
     orchestrator.shutdown().await.unwrap();
-    vcs.remove_worktree(&project, thread_id, true)
-        .await
-        .unwrap();
+    if worktree.is_some() {
+        vcs.remove_worktree(&project, thread_id, true)
+            .await
+            .unwrap();
+    }
 }

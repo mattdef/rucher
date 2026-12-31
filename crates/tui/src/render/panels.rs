@@ -6,6 +6,8 @@ use std::collections::VecDeque;
 #[derive(Debug, Clone, Copy)]
 struct PanelHit {
     line: usize,
+    /// Nombre de lignes logiques couvertes par la cible (au moins 1).
+    span: usize,
     /// Plage de colonnes dans la ligne (`None` = toute la largeur du panneau).
     cols: Option<(u16, u16)>,
     target: PanelTarget,
@@ -30,7 +32,12 @@ impl PanelContent {
     }
 
     fn push_hit(&mut self, line: usize, cols: Option<(u16, u16)>, target: PanelTarget) {
-        self.hits.push(PanelHit { line, cols, target });
+        self.hits.push(PanelHit {
+            line,
+            span: 1,
+            cols,
+            target,
+        });
     }
 }
 
@@ -62,16 +69,24 @@ pub(super) fn draw_panel(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let content = match app.panel {
         Panel::None => PanelContent::default(),
-        Panel::Diff => diff_lines(app, inner.width as usize),
+        // Le panneau Diff gère lui-même son en-tête fixe, sa liste fenêtrée et
+        // le patch du fichier sélectionné (défilement indépendant).
+        Panel::Diff => {
+            draw_diff_panel(frame, app, inner);
+            return;
+        }
         Panel::Files => file_lines(app, inner.width as usize),
-        Panel::Activity => activity_lines(app, inner.width as usize),
+        // Le panneau Activité gère lui-même son en-tête fixe et son viewport.
+        Panel::Activity => {
+            draw_activity_panel(frame, app, inner);
+            return;
+        }
         Panel::Terminal => PanelContent::plain(terminal_lines(app)),
         Panel::Subagents => PanelContent::plain(subagent_lines(app)),
         Panel::Checkpoints => PanelContent::plain(checkpoint_lines(app, inner.width as usize)),
         Panel::Settings => PanelContent::plain(settings_lines(app, inner.width as usize)),
     };
     let scroll = match app.panel {
-        Panel::Diff => app.diff.scroll,
         Panel::Files => {
             if app.files.search_active || app.files.search_editing {
                 0
@@ -117,8 +132,13 @@ fn screen_targets(
         let Some(&top) = tops.get(hit.line) else {
             continue;
         };
+        let last = hit.line + hit.span.max(1) - 1;
+        let Some(&last_top) = tops.get(last) else {
+            continue;
+        };
+        let height = last_top + heights[last] - top;
         let top = top - scroll_i;
-        let bottom = top + heights[hit.line];
+        let bottom = top + height;
         let visible_top = top.max(0);
         let visible_bottom = bottom.min(max_height);
         if visible_bottom <= visible_top {
@@ -242,7 +262,7 @@ pub(super) fn panel_hint_pairs(panel: Panel) -> &'static [(&'static str, &'stati
         ],
         Panel::Activity => &[
             ("f", "filtre"),
-            ("Entrée", "diff"),
+            ("↵", "diff"),
             ("r", "recharger"),
             ("Échap", ""),
         ],
@@ -262,133 +282,470 @@ fn panel_hints(app: &App) -> Vec<Span<'static>> {
     key_hints_spans(app, panel_hint_pairs(app.panel))
 }
 
-fn diff_lines(app: &App, inner_width: usize) -> PanelContent {
-    let Some(diff) = &app.diff.summary else {
-        return PanelContent::plain(vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                "  Aucun diff chargé",
-                Style::default()
-                    .fg(app.theme.text)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                "  Ouvrez un thread Git puis appuyez sur d ou r.",
-                app.theme.muted_style(),
-            )),
-        ]);
-    };
-    let scope = match app.diff.scope {
-        DiffScope::Uncommitted => "non commité",
-        DiffScope::Turn => "dernier tour",
-        DiffScope::Branch => "branche vs base",
-        DiffScope::Commit => "commit",
-    };
-    let scope_width = UnicodeWidthStr::width(scope) as u16;
-    let mut content = PanelContent::default();
-    content.push_line(Line::from(vec![
-        Span::raw(" "),
-        Span::styled(scope, Style::default().fg(app.theme.accent)),
-        Span::styled(
-            format!("  ·  {} fichier(s)  ", diff.files.len()),
-            app.theme.muted_style(),
-        ),
-        Span::styled(
-            format!("+{}", diff.total_additions),
-            Style::default().fg(app.theme.success),
-        ),
-        Span::raw(" "),
-        Span::styled(
-            format!("-{}", diff.total_deletions),
-            Style::default().fg(app.theme.error),
-        ),
-    ]));
-    content.push_hit(0, Some((1, 1 + scope_width)), PanelTarget::DiffScope);
-    if let Some(find) = &app.diff.find
-        && !find.is_empty()
-    {
-        content.push_line(Line::from(vec![
-            Span::raw(" "),
-            Span::styled(
-                format!("filtre: {find}"),
-                Style::default().fg(app.theme.warning),
-            ),
-        ]));
-    }
-    content.push_line(Line::from(""));
+/// Nombre maximal de fichiers listés dans le panneau Diff : la liste est bornée
+/// pour que le patch du fichier sélectionné reste visible sans défilement.
+const DIFF_MAX_FILE_ROWS: usize = 8;
+/// Hauteur minimale réservée au patch du fichier sélectionné.
+const DIFF_MIN_PATCH_ROWS: usize = 4;
+/// Nombre maximal de lignes de patch affichées pour un fichier.
+const DIFF_MAX_PATCH_LINES: usize = 400;
 
-    let filter = app.diff.find.clone().unwrap_or_default().to_lowercase();
-    let files: Vec<(usize, &FileDiff)> = diff
-        .files
-        .iter()
-        .enumerate()
-        .filter(|(_, file)| {
-            filter.is_empty()
-                || file.path.to_lowercase().contains(&filter)
-                || file
-                    .patch
-                    .as_deref()
-                    .is_some_and(|patch| patch.to_lowercase().contains(&filter))
-        })
-        .collect();
-    for (index, file) in &files {
-        let selected = *index == app.diff.selected_file;
-        let (status_label, status_color) = match file.status {
-            FileStatus::Added | FileStatus::Untracked => ("A", app.theme.success),
-            FileStatus::Modified => ("M", app.theme.warning),
-            FileStatus::Deleted => ("D", app.theme.error),
-            FileStatus::Renamed => ("R", app.theme.accent),
-            FileStatus::Copied => ("C", app.theme.accent),
-            FileStatus::Conflicted => ("!", app.theme.error),
-            FileStatus::Typechange | FileStatus::Other => ("·", app.theme.muted),
-        };
-        let spans = vec![
-            Span::styled(
-                format!("{status_label} "),
-                Style::default()
-                    .fg(status_color)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(file.path.clone(), Style::default().fg(app.theme.text)),
-            Span::styled(
-                format!(
-                    "  +{} -{}{}",
-                    file.additions,
-                    file.deletions,
-                    if file.truncated { " (tronqué)" } else { "" }
-                ),
-                app.theme.muted_style(),
-            ),
-        ];
-        let line_index = content.lines.len();
-        content.push_line(styled_selection_line(app, spans, inner_width, selected));
-        content.push_hit(line_index, None, PanelTarget::DiffFile(*index));
+/// Contenu du panneau Diff : en-tête fixe (périmètre, statistiques, filtre),
+/// liste fenêtrée des fichiers visibles et patch du fichier sélectionné.
+struct DiffPanelContent {
+    head_lines: Vec<Line<'static>>,
+    head_hits: Vec<PanelHit>,
+    list_lines: Vec<Line<'static>>,
+    list_hits: Vec<PanelHit>,
+    patch_lines: Vec<Line<'static>>,
+}
+
+fn draw_diff_panel(frame: &mut Frame, app: &mut App, inner: Rect) {
+    app.layout.panel_inner = Some(inner);
+    let content = diff_content(app, inner.width as usize, inner.height as usize);
+    let mut targets = Vec::new();
+
+    let head_height = (content.head_lines.len() as u16).min(inner.height);
+    if head_height > 0 {
+        let area = Rect::new(inner.x, inner.y, inner.width, head_height);
+        targets.extend(screen_targets(
+            area,
+            &content.head_lines,
+            &content.head_hits,
+            0,
+        ));
+        frame.render_widget(Paragraph::new(content.head_lines), area);
     }
-    if let Some(file) = diff.files.get(app.diff.selected_file) {
-        content.push_line(Line::from(""));
-        if file.binary {
-            content.push_line(Line::from(Span::styled(
-                " (fichier binaire)",
-                app.theme.muted_style(),
-            )));
-        } else if let Some(patch) = &file.patch {
-            for line in patch.lines().take(400) {
-                let style = if line.starts_with('+') {
-                    Style::default().fg(app.theme.success)
-                } else if line.starts_with('-') {
-                    Style::default().fg(app.theme.error)
-                } else if line.starts_with("@@") {
-                    Style::default()
-                        .fg(app.theme.purple)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    app.theme.muted_style()
-                };
-                content.push_line(Line::from(Span::styled(line.to_owned(), style)));
-            }
+
+    let remaining = inner.height.saturating_sub(head_height);
+    let list_height = (content.list_lines.len() as u16).min(remaining);
+    if list_height > 0 {
+        let area = Rect::new(inner.x, inner.y + head_height, inner.width, list_height);
+        targets.extend(screen_targets(
+            area,
+            &content.list_lines,
+            &content.list_hits,
+            0,
+        ));
+        frame.render_widget(Paragraph::new(content.list_lines), area);
+    }
+
+    let patch_height = remaining.saturating_sub(list_height);
+    if patch_height == 0 || content.patch_lines.is_empty() {
+        app.diff.scroll = 0;
+    } else {
+        let area = Rect::new(
+            inner.x,
+            inner.y + head_height + list_height,
+            inner.width,
+            patch_height,
+        );
+        // Le défilement du patch est borné : le contenu reste toujours visible.
+        let total: usize = content
+            .patch_lines
+            .iter()
+            .map(|line| wrapped_line_count(line, area.width))
+            .sum();
+        let max_scroll = total
+            .saturating_sub(usize::from(patch_height))
+            .min(usize::from(u16::MAX)) as u16;
+        app.diff.scroll = app.diff.scroll.min(max_scroll);
+        let paragraph = Paragraph::new(content.patch_lines)
+            .scroll((app.diff.scroll, 0))
+            .wrap(Wrap { trim: false });
+        frame.render_widget(paragraph, area);
+    }
+    app.layout.panel_targets = targets;
+}
+
+fn diff_content(app: &mut App, inner_width: usize, inner_height: usize) -> DiffPanelContent {
+    // Garde-fou : la sélection porte toujours sur un fichier visible.
+    app.diff.normalize_selection();
+
+    if app.diff.summary.is_none() {
+        return DiffPanelContent {
+            head_lines: diff_empty_lines(app),
+            head_hits: Vec::new(),
+            list_lines: Vec::new(),
+            list_hits: Vec::new(),
+            patch_lines: Vec::new(),
+        };
+    }
+
+    let visible = app.diff.visible_indices();
+    let (head_lines, head_hits) = diff_head_lines(app, inner_width, visible.len());
+
+    // Fenêtre de liste bornée : la sélection reste visible et le patch dispose
+    // toujours d'une hauteur minimale.
+    let list_budget = inner_height
+        .saturating_sub(head_lines.len() + 1 + DIFF_MIN_PATCH_ROWS)
+        .min(DIFF_MAX_FILE_ROWS);
+    let rows = list_budget.max(1).min(visible.len());
+    let start = diff_file_window(app, &visible, rows);
+
+    let app: &App = app;
+    let (mut list_lines, list_hits) = diff_list_lines(app, &visible, start, rows, inner_width);
+    // Filet discret entre la liste des fichiers et le patch (uniquement quand il
+    // y a des fichiers à séparer).
+    if !list_hits.is_empty() && inner_width > 0 {
+        list_lines.push(Line::from(Span::styled(
+            "─".repeat(inner_width),
+            Style::default().fg(app.theme.border),
+        )));
+    }
+
+    DiffPanelContent {
+        head_lines,
+        head_hits,
+        list_lines,
+        list_hits,
+        patch_lines: diff_patch_lines(app),
+    }
+}
+
+/// Message affiché quand aucun diff n'est chargé.
+fn diff_empty_lines(app: &App) -> Vec<Line<'static>> {
+    let (title, hint) = if app.selected_thread().is_none() {
+        (
+            "Aucun thread sélectionné",
+            "Ouvrez un thread Git pour voir son diff",
+        )
+    } else if !app.selected_project_is_git() {
+        ("Projet local non Git", "Le diff nécessite un dépôt Git")
+    } else {
+        ("Aucun diff chargé", "r charge le diff non commité")
+    };
+    vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("  {title}"),
+            Style::default()
+                .fg(app.theme.text)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(format!("  {hint}"), app.theme.muted_style())),
+    ]
+}
+
+/// En-tête compact : périmètre cliquable, compteur de fichiers (filtré/total),
+/// puis lignes ajoutées/supprimées. Les éléments qui ne tiennent pas sont omis.
+fn diff_head_lines(
+    app: &App,
+    inner_width: usize,
+    visible: usize,
+) -> (Vec<Line<'static>>, Vec<PanelHit>) {
+    let Some(diff) = app.diff.summary.as_ref() else {
+        return (Vec::new(), Vec::new());
+    };
+    let scope = diff_scope_label(app);
+    let scope_text = truncate_width(&scope, inner_width.saturating_sub(1));
+    let scope_width = UnicodeWidthStr::width(scope_text.as_str());
+    let mut spans = vec![
+        Span::raw(" "),
+        Span::styled(
+            scope_text,
+            Style::default()
+                .fg(app.theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    let mut used = 1 + scope_width;
+
+    let total = diff.files.len();
+    let filtered = app.diff.is_filtered();
+    let counts = if filtered {
+        format!("{visible}/{total} fichiers")
+    } else if total > 1 {
+        format!("{total} fichiers")
+    } else {
+        format!("{total} fichier")
+    };
+    let compact_counts = if filtered {
+        format!("{visible}/{total} f.")
+    } else {
+        format!("{total} f.")
+    };
+    // Le compteur de fichiers prime sur les lignes ajoutées/supprimées : il
+    // indique le filtrage, et se replie sur une forme courte si la place manque.
+    for (separator, text) in [("  ·  ", counts), (" · ", compact_counts)] {
+        let width = UnicodeWidthStr::width(text.as_str());
+        if used + separator.len() + width <= inner_width {
+            spans.push(Span::styled(separator, app.theme.muted_style()));
+            spans.push(Span::styled(text, app.theme.muted_style()));
+            used += separator.len() + width;
+            break;
         }
     }
-    content
+
+    let additions = format!("+{}", diff.total_additions);
+    let deletions = format!("-{}", diff.total_deletions);
+    let stats_width =
+        UnicodeWidthStr::width(additions.as_str()) + 1 + UnicodeWidthStr::width(deletions.as_str());
+    if used + 2 + stats_width <= inner_width {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(
+            additions,
+            Style::default().fg(app.theme.success),
+        ));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            deletions,
+            Style::default().fg(app.theme.error),
+        ));
+    }
+
+    let mut lines = vec![Line::from(spans)];
+    let hit_end = (1 + scope_width).min(inner_width) as u16;
+    let mut hits = Vec::new();
+    if hit_end > 1 {
+        hits.push(PanelHit {
+            line: 0,
+            span: 1,
+            cols: Some((1, hit_end)),
+            target: PanelTarget::DiffScope,
+        });
+    }
+
+    if let Some(find) = app.diff.find.as_deref().filter(|find| !find.is_empty()) {
+        lines.push(Line::from(Span::styled(
+            truncate_width(&format!(" filtre « {find} »"), inner_width),
+            Style::default().fg(app.theme.warning),
+        )));
+    }
+    (lines, hits)
+}
+
+/// Libellé du périmètre affiché (avec le commit ou le checkpoint courant).
+fn diff_scope_label(app: &App) -> String {
+    if let Some(checkpoint) = app.diff.checkpoint {
+        let sha = app
+            .detail
+            .as_ref()
+            .and_then(|detail| {
+                detail
+                    .checkpoints
+                    .iter()
+                    .find(|entry| entry.id == checkpoint)
+            })
+            .map(|entry| entry.commit.chars().take(8).collect::<String>());
+        return match sha {
+            Some(sha) => format!("checkpoint {sha}"),
+            None => "checkpoint".to_owned(),
+        };
+    }
+    match app.diff.scope {
+        DiffScope::Uncommitted => "non commité".to_owned(),
+        DiffScope::Turn => "dernier tour".to_owned(),
+        DiffScope::Branch => "branche vs base".to_owned(),
+        DiffScope::Commit => match app.diff.commit.as_deref() {
+            Some(hash) if !hash.is_empty() => {
+                format!("commit {}", hash.chars().take(8).collect::<String>())
+            }
+            _ => "commit".to_owned(),
+        },
+    }
+}
+
+/// Recale la fenêtre de liste pour que la sélection reste visible (la liste ne
+/// bouge que lorsque c'est nécessaire) et retourne le premier index affiché.
+fn diff_file_window(app: &mut App, visible: &[usize], rows: usize) -> usize {
+    if rows == 0 || visible.is_empty() {
+        app.diff.file_scroll = 0;
+        return 0;
+    }
+    let position = visible
+        .iter()
+        .position(|index| *index == app.diff.selected_file)
+        .unwrap_or(0);
+    let mut start = app.diff.file_scroll.min(visible.len() - rows);
+    if position < start {
+        start = position;
+    } else if position >= start + rows {
+        start = position + 1 - rows;
+    }
+    app.diff.file_scroll = start;
+    start
+}
+
+/// Liste fenêtrée des fichiers visibles, avec indicateurs de débordement.
+fn diff_list_lines(
+    app: &App,
+    visible: &[usize],
+    start: usize,
+    rows: usize,
+    inner_width: usize,
+) -> (Vec<Line<'static>>, Vec<PanelHit>) {
+    let mut lines = Vec::new();
+    let mut hits = Vec::new();
+    let Some(diff) = app.diff.summary.as_ref() else {
+        return (lines, hits);
+    };
+    if visible.is_empty() {
+        let message = if app.diff.file_count() == 0 {
+            " Aucune modification dans ce périmètre"
+        } else {
+            " Aucun fichier ne correspond au filtre"
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_width(message, inner_width),
+            app.theme.muted_style(),
+        )));
+        if app.diff.file_count() > 0 {
+            lines.push(Line::from(Span::styled(
+                truncate_width(" f pour modifier le filtre", inner_width),
+                app.theme.muted_style(),
+            )));
+        }
+        return (lines, hits);
+    }
+
+    let overflow = |count: usize, above: bool| {
+        let text = if inner_width < 20 {
+            format!("  {} {count}", if above { "↑" } else { "↓" })
+        } else if above {
+            format!("  ↑ {count} au-dessus")
+        } else {
+            format!("  ↓ {count} en dessous")
+        };
+        Line::from(Span::styled(
+            truncate_width(&text, inner_width),
+            app.theme.muted_style(),
+        ))
+    };
+
+    if start > 0 {
+        lines.push(overflow(start, true));
+    }
+    for index in visible.iter().skip(start).take(rows) {
+        let Some(file) = diff.files.get(*index) else {
+            continue;
+        };
+        let selected = *index == app.diff.selected_file;
+        let line_index = lines.len();
+        lines.push(diff_file_line(app, file, inner_width, selected));
+        hits.push(PanelHit {
+            line: line_index,
+            span: 1,
+            cols: None,
+            target: PanelTarget::DiffFile(*index),
+        });
+    }
+    let below = visible.len().saturating_sub(start + rows);
+    if below > 0 {
+        lines.push(overflow(below, false));
+    }
+    (lines, hits)
+}
+
+/// Ligne d'un fichier : statut, chemin (raccourci si la place manque) et
+/// compteurs, avec la surbrillance de sélection du thème.
+fn diff_file_line(app: &App, file: &FileDiff, inner_width: usize, selected: bool) -> Line<'static> {
+    let (status_label, status_color) = match file.status {
+        FileStatus::Added | FileStatus::Untracked => ("A", app.theme.success),
+        FileStatus::Modified => ("M", app.theme.warning),
+        FileStatus::Deleted => ("D", app.theme.error),
+        FileStatus::Renamed => ("R", app.theme.accent),
+        FileStatus::Copied => ("C", app.theme.accent),
+        FileStatus::Conflicted => ("!", app.theme.error),
+        FileStatus::Typechange | FileStatus::Other => ("·", app.theme.muted),
+    };
+    // Marqueur de sélection (`styled_selection_line`) + statut + espace.
+    let prefix_width = 4;
+    let stats = format!("+{} -{}", file.additions, file.deletions);
+    let stats_width = 1 + UnicodeWidthStr::width(stats.as_str());
+    let truncated_label = if file.truncated { " (tronqué)" } else { "" };
+    let truncated_width = UnicodeWidthStr::width(truncated_label);
+    // Les suffixes ne sont affichés que s'il reste de la place pour le chemin :
+    // une ligne de fichier ne doit jamais se replier dans le panneau étroit.
+    let show_stats = inner_width >= prefix_width + stats_width + 8;
+    let show_truncated =
+        file.truncated && inner_width >= prefix_width + stats_width + truncated_width + 8;
+    let reserved = prefix_width
+        + if show_stats { stats_width } else { 0 }
+        + if show_truncated { truncated_width } else { 0 };
+    let path_width = inner_width.saturating_sub(reserved);
+    let mut spans = vec![
+        Span::styled(
+            format!("{status_label} "),
+            Style::default()
+                .fg(status_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            shorten_path(&file.path, path_width),
+            Style::default().fg(app.theme.text),
+        ),
+    ];
+    if show_stats {
+        spans.push(Span::styled(format!(" {stats}"), app.theme.muted_style()));
+    }
+    if show_truncated {
+        spans.push(Span::styled(
+            truncated_label,
+            Style::default().fg(app.theme.warning),
+        ));
+    }
+    styled_selection_line(app, spans, inner_width, selected)
+}
+
+/// Chemin affiché dans la liste : complet s'il tient, sinon `…/nom`, sinon
+/// tronqué par la fin.
+fn shorten_path(path: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(path) <= width {
+        return path.to_owned();
+    }
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if UnicodeWidthStr::width(name) + 2 <= width {
+        return format!("…/{name}");
+    }
+    truncate_width(name, width)
+}
+
+/// Patch du fichier sélectionné (coloration `+` / `-` / `@@` du thème).
+fn diff_patch_lines(app: &App) -> Vec<Line<'static>> {
+    let Some(file) = app.diff.selected_file_entry() else {
+        return Vec::new();
+    };
+    if file.binary {
+        return vec![Line::from(Span::styled(
+            " (fichier binaire)",
+            app.theme.muted_style(),
+        ))];
+    }
+    let Some(patch) = file.patch.as_deref() else {
+        return vec![Line::from(Span::styled(
+            " (aucun patch pour ce fichier)",
+            app.theme.muted_style(),
+        ))];
+    };
+    let mut lines: Vec<Line<'static>> = patch
+        .lines()
+        .take(DIFF_MAX_PATCH_LINES)
+        .map(|line| {
+            let style = if line.starts_with('+') {
+                Style::default().fg(app.theme.success)
+            } else if line.starts_with('-') {
+                Style::default().fg(app.theme.error)
+            } else if line.starts_with("@@") {
+                Style::default()
+                    .fg(app.theme.purple)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                app.theme.muted_style()
+            };
+            Line::from(Span::styled(line.to_owned(), style))
+        })
+        .collect();
+    if patch.lines().count() > DIFF_MAX_PATCH_LINES {
+        lines.push(Line::from(Span::styled(
+            " … (patch tronqué)",
+            app.theme.muted_style(),
+        )));
+    }
+    lines
 }
 
 fn file_search_lines(app: &App, inner_width: usize) -> PanelContent {
@@ -502,8 +859,27 @@ fn file_lines(app: &App, inner_width: usize) -> PanelContent {
         }
         return content;
     }
+    let nav_count = app.files.nav_count();
+    for row in 0..nav_count {
+        let Some(nav) = app.files.nav_entry(row) else {
+            continue;
+        };
+        let style = Style::default()
+            .fg(app.theme.accent)
+            .add_modifier(Modifier::BOLD);
+        let spans = vec![Span::styled(nav.label().to_owned(), style)];
+        let line_index = content.lines.len();
+        content.push_line(styled_selection_line(
+            app,
+            spans,
+            inner_width,
+            row == app.files.selected,
+        ));
+        content.push_hit(line_index, None, PanelTarget::FilesEntry(row));
+    }
     for (index, entry) in app.files.entries.iter().enumerate() {
-        let selected = index == app.files.selected;
+        let row = nav_count + index;
+        let selected = row == app.files.selected;
         let suffix = if entry.is_dir { "/" } else { "" };
         let style = if entry.is_dir {
             Style::default()
@@ -515,7 +891,7 @@ fn file_lines(app: &App, inner_width: usize) -> PanelContent {
         let spans = vec![Span::styled(format!("{}{suffix}", entry.path), style)];
         let line_index = content.lines.len();
         content.push_line(styled_selection_line(app, spans, inner_width, selected));
-        content.push_hit(line_index, None, PanelTarget::FilesEntry(index));
+        content.push_hit(line_index, None, PanelTarget::FilesEntry(row));
     }
     if app.files.entries.is_empty() {
         content.push_line(Line::from(Span::styled(
@@ -526,87 +902,378 @@ fn file_lines(app: &App, inner_width: usize) -> PanelContent {
     content
 }
 
-fn activity_lines(app: &App, inner_width: usize) -> PanelContent {
-    let tab = |filter: ActivityFilter, label: &str| {
-        if app.activity.filter == filter {
-            Span::styled(
-                format!(" {label} "),
-                Style::default()
-                    .fg(app.theme.accent)
-                    .bg(app.theme.inline_code_bg)
-                    .add_modifier(Modifier::BOLD),
-            )
-        } else {
-            Span::styled(format!(" {label} "), app.theme.muted_style())
-        }
-    };
-    let mut content = PanelContent::default();
-    content.push_line(Line::from(vec![
-        tab(ActivityFilter::All, "Tout"),
-        Span::raw(" "),
-        tab(ActivityFilter::Tools, "Outils"),
-        Span::raw(" "),
-        tab(ActivityFilter::Errors, "Erreurs"),
-        Span::styled(
-            format!("  {}", app.activity.entries.len()),
-            app.theme.muted_style(),
-        ),
-    ]));
-    let mut col: u16 = 0;
-    for (index, (filter, label)) in [
-        (ActivityFilter::All, "Tout"),
-        (ActivityFilter::Tools, "Outils"),
-        (ActivityFilter::Errors, "Erreurs"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if index > 0 {
-            col += 1; // espace entre les onglets
-        }
-        let width = UnicodeWidthStr::width(label) as u16 + 2;
-        content.push_hit(
+/// Onglets de filtre du panneau Activité (filtre, libellé, libellé abrégé).
+const ACTIVITY_TABS: [(ActivityFilter, &str, &str); 3] = [
+    (ActivityFilter::All, "Tout", "Tout"),
+    (ActivityFilter::Tools, "Outils", "Out."),
+    (ActivityFilter::Errors, "Erreurs", "Err."),
+];
+
+/// Largeur du marqueur de sélection (`▎ ` ou deux espaces).
+const ACTIVITY_MARKER_WIDTH: usize = 2;
+/// Largeur de la colonne d'icône (icône + espace).
+const ACTIVITY_ICON_WIDTH: usize = 2;
+/// Largeur de la colonne de libellé de type.
+const ACTIVITY_LABEL_WIDTH: usize = 6;
+/// Préfixe complet d'une entrée : marqueur + icône + libellé + espace.
+const ACTIVITY_PREFIX_WIDTH: usize =
+    ACTIVITY_MARKER_WIDTH + ACTIVITY_ICON_WIDTH + ACTIVITY_LABEL_WIDTH + 1;
+/// Préfixe réduit (panneau étroit) : marqueur + icône.
+const ACTIVITY_COMPACT_PREFIX_WIDTH: usize = ACTIVITY_MARKER_WIDTH + ACTIVITY_ICON_WIDTH;
+/// En dessous de cette largeur interne, le libellé de type est masqué.
+const ACTIVITY_LABEL_MIN_WIDTH: usize = 26;
+/// Nombre maximal de lignes visuelles occupées par une entrée.
+const ACTIVITY_MAX_LINES: usize = 3;
+
+/// Contenu du panneau Activité : en-tête fixe (onglets + filet) et corps
+/// défilant (entrées), avec les cibles cliquables associées.
+struct ActivityContent {
+    header_lines: Vec<Line<'static>>,
+    header_hits: Vec<PanelHit>,
+    body_lines: Vec<Line<'static>>,
+    body_hits: Vec<PanelHit>,
+    /// Décalage vertical du corps, en lignes visuelles.
+    scroll: u16,
+}
+
+fn draw_activity_panel(frame: &mut Frame, app: &mut App, inner: Rect) {
+    let content = activity_content(app, inner.width as usize, inner.height);
+    app.layout.panel_inner = Some(inner);
+    let mut targets = Vec::new();
+
+    let header_height = (content.header_lines.len() as u16).min(inner.height);
+    if header_height > 0 {
+        let header_area = Rect::new(inner.x, inner.y, inner.width, header_height);
+        targets.extend(screen_targets(
+            header_area,
+            &content.header_lines,
+            &content.header_hits,
             0,
-            Some((col, col + width)),
-            PanelTarget::ActivityTab(filter),
-        );
-        col += width;
-    }
-    content.push_line(Line::from(""));
-    for (index, entry) in app.activity.entries.iter().enumerate() {
-        if !app.activity.filter.matches(entry.kind) {
-            continue;
-        }
-        let (label, color) = match entry.kind {
-            ActivityKind::Error => ("Erreur", app.theme.error),
-            ActivityKind::Tool => ("Outil", app.theme.accent),
-            ActivityKind::Checkpoint => ("Checkpoint", app.theme.success),
-            ActivityKind::Git => ("Git", app.theme.success),
-            ActivityKind::Permission => ("Permission", app.theme.warning),
-            ActivityKind::ProviderStderr => ("stderr", app.theme.warning),
-            ActivityKind::Effect => ("Effet", app.theme.purple),
-            ActivityKind::Info => ("Info", app.theme.muted),
-        };
-        let spans = vec![
-            Span::styled(format!("{label:<11}  "), Style::default().fg(color)),
-            Span::raw(entry.message.clone()),
-        ];
-        let line_index = content.lines.len();
-        content.push_line(styled_selection_line(
-            app,
-            spans,
-            inner_width,
-            index == app.activity.selected,
         ));
-        content.push_hit(line_index, None, PanelTarget::ActivityEntry(index));
+        frame.render_widget(Paragraph::new(content.header_lines), header_area);
     }
-    if content.lines.len() <= 2 {
-        content.push_line(Line::from(Span::styled(
-            " Aucune entrée pour ce filtre",
-            app.theme.muted_style(),
+
+    let body_area = Rect::new(
+        inner.x,
+        inner.y + header_height,
+        inner.width,
+        inner.height.saturating_sub(header_height),
+    );
+    if body_area.height > 0 && !content.body_lines.is_empty() {
+        targets.extend(screen_targets(
+            body_area,
+            &content.body_lines,
+            &content.body_hits,
+            content.scroll,
+        ));
+        let paragraph = Paragraph::new(content.body_lines)
+            .scroll((content.scroll, 0))
+            .wrap(Wrap { trim: false });
+        frame.render_widget(paragraph, body_area);
+    }
+    app.layout.panel_targets = targets;
+}
+
+fn activity_content(app: &mut App, inner_width: usize, inner_height: u16) -> ActivityContent {
+    // Garde-fou : la sélection porte toujours sur une entrée visible.
+    app.activity.normalize_selection();
+    let mut header_lines = Vec::new();
+    let mut header_hits = Vec::new();
+    if inner_width > 0 && inner_height > 0 {
+        let (spans, hits) = activity_tab_line(app, inner_width);
+        header_lines.push(Line::from(spans));
+        header_hits = hits;
+    }
+    // Filet discret entre les onglets et la liste (uniquement si la place suit).
+    if inner_width > 0 && inner_height >= 3 {
+        header_lines.push(Line::from(Span::styled(
+            "─".repeat(inner_width),
+            Style::default().fg(app.theme.border),
         )));
     }
-    content
+
+    let viewport = usize::from(inner_height.saturating_sub(header_lines.len() as u16));
+    let compact = inner_width < ACTIVITY_LABEL_MIN_WIDTH;
+    let prefix_width = if compact {
+        ACTIVITY_COMPACT_PREFIX_WIDTH
+    } else {
+        ACTIVITY_PREFIX_WIDTH
+    };
+    let message_width = inner_width.saturating_sub(prefix_width).max(1);
+
+    let selected = app.activity.selected;
+    let mut body_lines: Vec<Line<'static>> = Vec::new();
+    let mut body_hits: Vec<PanelHit> = Vec::new();
+    let mut selected_block: Option<(usize, usize)> = None;
+
+    for index in app.activity.visible_indices() {
+        let entry = &app.activity.entries[index];
+        let (icon, label, color) = activity_kind_visuals(entry.kind, &app.theme);
+        let message = normalize_activity_message(&entry.message);
+        let chunks = wrap_activity_message(&message, message_width, ACTIVITY_MAX_LINES);
+        let is_selected = index == selected;
+        let first_line = body_lines.len();
+        for (row, chunk) in chunks.iter().enumerate() {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            if row == 0 {
+                spans.push(if is_selected {
+                    Span::styled("▎ ", Style::default().fg(app.theme.accent))
+                } else {
+                    Span::raw("  ")
+                });
+                spans.push(Span::styled(format!("{icon} "), Style::default().fg(color)));
+                if !compact {
+                    spans.push(Span::styled(
+                        format!("{label:<width$} ", width = ACTIVITY_LABEL_WIDTH),
+                        Style::default().fg(color),
+                    ));
+                }
+            } else {
+                // Indentation suspendue : les lignes suivantes s'alignent sur le message.
+                spans.push(Span::raw(" ".repeat(prefix_width)));
+            }
+            spans.push(Span::styled(
+                chunk.clone(),
+                Style::default().fg(app.theme.text),
+            ));
+            // Complète la ligne pour que la surbrillance couvre toute la largeur.
+            let used: usize = spans.iter().map(Span::width).sum();
+            if used < inner_width {
+                spans.push(Span::raw(" ".repeat(inner_width - used)));
+            }
+            let mut line = Line::from(spans);
+            if is_selected {
+                line = line.style(app.theme.selected_style());
+            }
+            body_lines.push(line);
+        }
+        let span = chunks.len().max(1);
+        body_hits.push(PanelHit {
+            line: first_line,
+            span,
+            cols: None,
+            target: PanelTarget::ActivityEntry(index),
+        });
+        if is_selected {
+            selected_block = Some((first_line, span));
+        }
+    }
+
+    if body_hits.is_empty() {
+        let text = if app.activity.entries.is_empty() {
+            " Aucune activité pour ce thread"
+        } else {
+            " Aucune entrée pour ce filtre"
+        };
+        body_lines.push(Line::from(Span::styled(text, app.theme.muted_style())));
+    }
+
+    // Viewport : la sélection reste toujours visible, le défilement ne bouge que
+    // lorsque c'est nécessaire (comme une console qui suit le curseur).
+    let total = body_lines.len();
+    let mut scroll = usize::from(app.activity.scroll);
+    match selected_block {
+        Some((top, span)) if total > viewport && viewport > 0 => {
+            let bottom = top + span;
+            if span >= viewport || scroll > top {
+                // Bloc plus haut que la vue, ou sélection au-dessus de la vue.
+                scroll = top;
+            } else if scroll + viewport < bottom {
+                scroll = bottom - viewport;
+            }
+            scroll = scroll.min(total - viewport);
+        }
+        _ => scroll = 0,
+    }
+    let scroll = scroll.min(usize::from(u16::MAX)) as u16;
+    app.activity.scroll = scroll;
+
+    ActivityContent {
+        header_lines,
+        header_hits,
+        body_lines,
+        body_hits,
+        scroll,
+    }
+}
+
+/// Ligne d'onglets avec compteurs par filtre, et cibles cliquables alignées.
+fn activity_tab_line(app: &App, inner_width: usize) -> (Vec<Span<'static>>, Vec<PanelHit>) {
+    let row_width = |texts: &[String]| {
+        texts
+            .iter()
+            .map(|text| UnicodeWidthStr::width(text.as_str()))
+            .sum::<usize>()
+            + texts.len().saturating_sub(1)
+    };
+    // Du plus lisible au plus compact : compteurs, libellés, libellés abrégés.
+    let candidates: [Vec<String>; 3] = [
+        ACTIVITY_TABS
+            .iter()
+            .map(|(filter, label, _)| format!(" {label} {} ", filter.count(&app.activity.entries)))
+            .collect(),
+        ACTIVITY_TABS
+            .iter()
+            .map(|(_, label, _)| format!(" {label} "))
+            .collect(),
+        ACTIVITY_TABS
+            .iter()
+            .map(|(_, _, short)| format!(" {short} "))
+            .collect(),
+    ];
+    let mut texts = candidates[2].clone();
+    for candidate in candidates {
+        if row_width(&candidate) <= inner_width {
+            texts = candidate;
+            break;
+        }
+    }
+
+    let mut spans = Vec::with_capacity(texts.len() * 2);
+    let mut hits = Vec::with_capacity(ACTIVITY_TABS.len());
+    let mut col: u16 = 0;
+    for (index, (filter, _, _)) in ACTIVITY_TABS.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw(" "));
+            col += 1;
+        }
+        let width = UnicodeWidthStr::width(texts[index].as_str()) as u16;
+        let style = if app.activity.filter == *filter {
+            Style::default()
+                .fg(app.theme.accent)
+                .bg(app.theme.inline_code_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            app.theme.muted_style()
+        };
+        spans.push(Span::styled(texts[index].clone(), style));
+        hits.push(PanelHit {
+            line: 0,
+            span: 1,
+            cols: Some((col, col + width)),
+            target: PanelTarget::ActivityTab(*filter),
+        });
+        col += width;
+    }
+    (spans, hits)
+}
+
+/// Icône, libellé court et couleur d'un type d'entrée d'activité.
+fn activity_kind_visuals(
+    kind: ActivityKind,
+    theme: &crate::theme::Theme,
+) -> (&'static str, &'static str, Color) {
+    match kind {
+        ActivityKind::Tool => ("⚙", "Outil", theme.accent),
+        ActivityKind::Error => ("✕", "Erreur", theme.error),
+        ActivityKind::ProviderStderr => ("⚠", "stderr", theme.warning),
+        ActivityKind::Checkpoint => ("✓", "Ckpt", theme.success),
+        ActivityKind::Git => ("◆", "Git", theme.success),
+        ActivityKind::Permission => ("●", "Permis", theme.warning),
+        ActivityKind::Effect => ("✦", "Effet", theme.purple),
+        ActivityKind::Info => ("•", "Info", theme.muted),
+    }
+}
+
+/// Nettoie un message d'activité : retours à la ligne, tabulations et espaces
+/// multiples ramenés à un espace simple, caractères de contrôle supprimés.
+fn normalize_activity_message(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut pending_space = false;
+    for ch in message.chars() {
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Replie `text` sur au plus `max_lines` lignes d'au plus `width` colonnes.
+/// La dernière ligne est terminée par « … » quand le message est tronqué.
+fn wrap_activity_message(text: &str, width: usize, max_lines: usize) -> Vec<String> {
+    if width == 0 || max_lines == 0 {
+        return vec![String::new()];
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split(' ').filter(|word| !word.is_empty()) {
+        let mut rest = word;
+        loop {
+            let rest_width = UnicodeWidthStr::width(rest);
+            let current_width = UnicodeWidthStr::width(current.as_str());
+            if current.is_empty() {
+                if rest_width <= width {
+                    current.push_str(rest);
+                    break;
+                }
+                // Mot plus large que la ligne : découpage au caractère.
+                let (head, tail) = split_at_width(rest, width);
+                lines.push(head.to_owned());
+                rest = tail;
+                continue;
+            }
+            if current_width + 1 + rest_width <= width {
+                current.push(' ');
+                current.push_str(rest);
+                break;
+            }
+            lines.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        let last = lines.pop().unwrap_or_default();
+        lines.push(truncate_with_ellipsis(&last, width));
+    }
+    lines
+}
+
+/// Coupe `text` au plus près de `width` colonnes sans la dépasser (au moins un
+/// caractère, pour toujours progresser).
+fn split_at_width(text: &str, width: usize) -> (&str, &str) {
+    let mut used = 0usize;
+    for (offset, ch) in text.char_indices() {
+        let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + char_width > width && offset > 0 {
+            return (&text[..offset], &text[offset..]);
+        }
+        used += char_width;
+    }
+    (text, "")
+}
+
+/// Tronque `text` pour tenir dans `width` colonnes en la terminant par « … ».
+fn truncate_with_ellipsis(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + char_width + 1 > width {
+            break;
+        }
+        out.push(ch);
+        used += char_width;
+    }
+    out.push('…');
+    out
 }
 
 fn terminal_lines(app: &App) -> Vec<Line<'static>> {

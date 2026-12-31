@@ -512,7 +512,9 @@ pub(super) async fn execute_command(app: &mut App, command: &str, client: &Clien
         "diff-uncommitted" => load_diff(app, client, DiffScope::Uncommitted).await,
         "diff-turn" => load_diff(app, client, DiffScope::Turn).await,
         "diff-branch" => load_diff(app, client, DiffScope::Branch).await,
-        "diff-commits" => load_commits_diff(app, client).await,
+        "diff-commits" => {
+            load_commits_diff(app, client).await;
+        }
         "files" => load_files(app, client, None).await,
         "activity" => {
             if let Some(thread) = app.selected_thread() {
@@ -554,14 +556,14 @@ pub(super) async fn execute_command(app: &mut App, command: &str, client: &Clien
             }
         }
         "commit" => {
-            if app.selected_thread().is_some() {
+            if git_operation_allowed(app, "commit") {
                 app.overlay = Overlay::Commit;
-            } else {
-                app.error("Aucun thread sélectionné");
             }
         }
         "push" => {
-            if let Some(thread) = app.selected_thread() {
+            if git_operation_allowed(app, "push")
+                && let Some(thread) = app.selected_thread()
+            {
                 match client
                     .call(Method::ThreadPush, Some(json!({ "threadId": thread.id })))
                     .await
@@ -576,7 +578,9 @@ pub(super) async fn execute_command(app: &mut App, command: &str, client: &Clien
             }
         }
         "pr" => {
-            if let Some(thread) = app.selected_thread() {
+            if git_operation_allowed(app, "création de PR")
+                && let Some(thread) = app.selected_thread()
+            {
                 match client
                     .call(Method::ThreadPr, Some(json!({ "threadId": thread.id })))
                     .await
@@ -787,6 +791,21 @@ pub(super) async fn execute_command(app: &mut App, command: &str, client: &Clien
         "quit" => app.quit = true,
         other => app.error(format!("Commande inconnue: {other}")),
     }
+}
+
+/// Vrai si l'opération Git `label` peut être tentée : un thread est sélectionné
+/// et son projet est un dépôt Git. Échoue tôt, sans appel RPC, sur un projet
+/// local non Git (le serveur refuserait de toute façon).
+fn git_operation_allowed(app: &mut App, label: &str) -> bool {
+    if app.selected_thread().is_none() {
+        app.error("Aucun thread sélectionné");
+        return false;
+    }
+    if !app.selected_project_is_git() {
+        app.error(format!("Projet local non Git : {label} indisponible"));
+        return false;
+    }
+    true
 }
 
 async fn organize_current<F>(app: &mut App, client: &Client, mutate: F)

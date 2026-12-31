@@ -24,6 +24,12 @@ macro_rules! define_id {
                 Self(uuid)
             }
 
+            /// Identifiant nul déterministe (UUID nil), pour les défauts de
+            /// désérialisation d'anciens payloads legacy.
+            pub const fn nil() -> Self {
+                Self(Uuid::nil())
+            }
+
             /// Retourne l'UUID sous-jacent.
             pub const fn as_uuid(self) -> Uuid {
                 self.0
@@ -64,6 +70,7 @@ define_id!(RunId);
 define_id!(MessageId);
 define_id!(PermissionId);
 define_id!(CheckpointId);
+define_id!(RestoreId);
 
 #[cfg(test)]
 mod tests {

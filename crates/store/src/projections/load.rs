@@ -69,7 +69,8 @@ fn load_thread_row(
         .query_row(
             "SELECT id, project_id, title, provider_id, model_id, model_variant, agent_id, \
              runtime_mode, worktree_path, branch, conversation_rollback, active_run_id, archived, \
-             created_at, updated_at, pinned, settled, snoozed_until, last_read_at, unread \
+             created_at, updated_at, pinned, settled, snoozed_until, last_read_at, unread, \
+             pending_restore \
              FROM threads WHERE id = ?1",
             params![thread_id.to_string()],
             |row| {
@@ -94,6 +95,7 @@ fn load_thread_row(
                     row.get::<_, Option<i64>>(17)?,
                     row.get::<_, Option<i64>>(18)?,
                     row.get::<_, i64>(19)?,
+                    row.get::<_, Option<String>>(20)?,
                 ))
             },
         )
@@ -119,10 +121,17 @@ fn load_thread_row(
         snoozed_until,
         last_read_at,
         unread,
+        pending_restore,
     )) = raw
     else {
         return Ok(None);
     };
+    // Un payload corrompu remonte une erreur plutôt que d'être ignoré
+    // silencieusement (état domaine divergent sinon).
+    let pending_restore = pending_restore
+        .as_deref()
+        .map(serde_json::from_str::<PendingRestore>)
+        .transpose()?;
     Ok(Some(ThreadRow {
         id: parse_id(&id)?,
         project_id: parse_id(&project_id)?,
@@ -144,6 +153,7 @@ fn load_thread_row(
         unread: unread != 0,
         created_at,
         updated_at,
+        pending_restore,
     }))
 }
 
@@ -368,6 +378,10 @@ fn build_detail(conn: &Connection, row: ThreadRow) -> Result<ThreadDetail, Store
         archived: row.archived,
         last_read_at: row.last_read_at,
         total_usage,
+        pending_restore: row
+            .pending_restore
+            .as_ref()
+            .map(|pending| pending.restore_id),
         created_at: row.created_at,
         updated_at: row.updated_at,
     };
@@ -523,6 +537,7 @@ pub(crate) fn load_thread_states(conn: &Connection) -> Result<Vec<ThreadState>, 
         };
         let active_run = row.active_run_id;
         let archived = row.archived;
+        let pending_restore = row.pending_restore.clone();
         let worktree = row.worktree();
         let config = ThreadConfig {
             project_id: row.project_id,
@@ -551,6 +566,7 @@ pub(crate) fn load_thread_states(conn: &Connection) -> Result<Vec<ThreadState>, 
             queue,
             pending_permissions: detail.pending_permissions,
             checkpoints: detail.checkpoints,
+            pending_restore,
         };
         states.push(state);
     }

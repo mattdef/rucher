@@ -483,7 +483,9 @@ impl EffectExecutor for ProviderRuntime {
                 self.respond_permission(thread_id, run_id, permission_id, decision)
                     .await
             }
-            Effect::CaptureCheckpoint { .. } | Effect::Rollback { .. } => Ok(()),
+            Effect::CaptureCheckpoint { .. } | Effect::Rollback { .. } | Effect::Restore { .. } => {
+                Ok(())
+            }
         }
     }
 }

@@ -11,7 +11,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 use rucher_protocol::{
-    DiffSummary, FileDiff, FileStatus, Project, RunId, ThreadCommitResult, ThreadId,
+    DiffSummary, FileDiff, FileStatus, Project, RestoreId, RunId, ThreadCommitResult, ThreadId,
     ThreadPrResult, ThreadPushResult, WorktreeInfo,
 };
 use tokio::process::Command;
@@ -55,6 +55,88 @@ pub struct ResolvedProject {
 
 struct CmdOutput {
     stdout: String,
+}
+
+/// Plafond commun (en caractères) des patchs renvoyés dans un diff.
+const MAX_PATCH_CHARS: usize = 16_000;
+
+/// Tronque un patch au plafond commun et signale la troncature.
+fn truncate_patch(patch: String) -> (Option<String>, bool) {
+    if patch.is_empty() {
+        return (None, false);
+    }
+    if patch.chars().count() > MAX_PATCH_CHARS {
+        (Some(patch.chars().take(MAX_PATCH_CHARS).collect()), true)
+    } else {
+        (Some(patch), false)
+    }
+}
+
+/// Diff d'un fichier non suivi, généré manuellement (sans `git add`, donc
+/// sans toucher au vrai index) : en-tête de nouveau fichier + lignes `+`.
+/// Le contenu est lu en perte UTF-8 raisonnable ; un fichier binaire
+/// (octet NUL dans les 8192 premiers octets) n'a ni patch ni additions.
+/// Les fins de ligne CRLF sont normalisées par `lines()`, et l'absence de
+/// saut de ligne final est signalée comme dans un vrai diff Git.
+fn untracked_file_diff(worktree: &Path, path: String) -> FileDiff {
+    let full_path = worktree.join(&path);
+    if full_path.is_dir() {
+        // Entrée de répertoire non suivi (statut Git sans
+        // `--untracked-files=all`) : aucun contenu de fichier à présenter.
+        return FileDiff {
+            path,
+            old_path: None,
+            status: FileStatus::Untracked,
+            additions: 0,
+            deletions: 0,
+            binary: false,
+            patch: None,
+            truncated: false,
+        };
+    }
+    let bytes = std::fs::read(&full_path).unwrap_or_default();
+    if bytes.iter().take(8192).any(|byte| *byte == 0) {
+        return FileDiff {
+            path,
+            old_path: None,
+            status: FileStatus::Untracked,
+            additions: 0,
+            deletions: 0,
+            binary: true,
+            patch: None,
+            truncated: false,
+        };
+    }
+    let content = String::from_utf8_lossy(&bytes).into_owned();
+    let lines: Vec<&str> = content.lines().collect();
+    let additions = lines.len() as u32;
+    let mut patch = String::new();
+    patch.push_str(&format!("diff --git a/{path} b/{path}\n"));
+    patch.push_str("new file mode 100644\n");
+    patch.push_str("--- /dev/null\n");
+    patch.push_str(&format!("+++ b/{path}\n"));
+    if !lines.is_empty() {
+        patch.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
+        for line in &lines {
+            patch.push('+');
+            patch.push_str(line);
+            patch.push('\n');
+        }
+        if !content.ends_with('\n') {
+            patch.push_str("\\ No newline at end of file\n");
+        }
+    }
+    let (patch, truncated) = truncate_patch(patch);
+    FileDiff {
+        path,
+        old_path: None,
+        status: FileStatus::Untracked,
+        additions,
+        deletions: 0,
+        binary: false,
+        patch,
+        truncated,
+    }
 }
 
 /// Opérations VCS ; les worktrees sont créés sous `worktrees_root`.
@@ -152,6 +234,17 @@ impl Vcs {
         project: &Project,
         thread_id: ThreadId,
     ) -> Result<WorktreeInfo, VcsError> {
+        self.create_worktree_at(project, thread_id, None).await
+    }
+
+    /// Comme `create_worktree`, mais la nouvelle branche part du commit donné
+    /// (checkpoint du point de coupure d'un fork) au lieu de `HEAD`.
+    pub async fn create_worktree_at(
+        &self,
+        project: &Project,
+        thread_id: ThreadId,
+        start_commit: Option<&str>,
+    ) -> Result<WorktreeInfo, VcsError> {
         let root = Path::new(&project.path);
         let _guard = self.repo_lock(root).await?.lock_owned().await;
         let path = self.worktree_path(project, thread_id);
@@ -178,10 +271,13 @@ impl Vcs {
         )
         .await
         .is_ok();
+        let start = start_commit
+            .filter(|commit| !commit.trim().is_empty())
+            .unwrap_or("HEAD");
         let status = if branch_exists {
             git_status(root, &["worktree", "add", &path_str, &branch]).await?
         } else {
-            git_status(root, &["worktree", "add", "-b", &branch, &path_str, "HEAD"]).await?
+            git_status(root, &["worktree", "add", "-b", &branch, &path_str, start]).await?
         };
         if !status.success() {
             return Err(git_failure("git worktree add", &status));
@@ -255,29 +351,25 @@ impl Vcs {
 
         let mut files = Vec::new();
         for entry in entries {
+            if entry.status == FileStatus::Untracked {
+                files.push(untracked_file_diff(worktree, entry.path));
+                continue;
+            }
             let stat = stats.get(&entry.path);
             let binary = stat.is_some_and(|s| s.binary);
             let additions = stat.map(|s| s.additions).unwrap_or(0);
             let deletions = stat.map(|s| s.deletions).unwrap_or(0);
-            let mut patch = None;
-            let mut truncated = false;
-            if !binary && entry.status != FileStatus::Untracked {
+            let (patch, truncated) = if binary {
+                (None, false)
+            } else {
                 let diff = run_git(
                     worktree,
                     &["diff", "HEAD", "--no-color", "--", &entry.path],
                     None,
                 )
                 .await?;
-                if !diff.stdout.is_empty() {
-                    let max_chars = 16_000usize;
-                    if diff.stdout.chars().count() > max_chars {
-                        truncated = true;
-                        patch = Some(diff.stdout.chars().take(max_chars).collect());
-                    } else {
-                        patch = Some(diff.stdout);
-                    }
-                }
-            }
+                truncate_patch(diff.stdout)
+            };
             files.push(FileDiff {
                 path: entry.path,
                 old_path: entry.old_path,
@@ -376,6 +468,16 @@ impl Vcs {
         Ok(ThreadPrResult { url })
     }
 
+    /// Nom de la ref baseline d'un thread (snapshot à la création du worktree).
+    pub fn baseline_ref(thread_id: ThreadId) -> String {
+        format!("refs/rucher/checkpoints/{thread_id}/baseline")
+    }
+
+    /// Nom de la ref de sécurité d'une restauration.
+    pub fn safety_ref(thread_id: ThreadId, restore_id: RestoreId) -> String {
+        format!("refs/rucher/safety/{thread_id}/{restore_id}")
+    }
+
     /// Snapshot du worktree en fin de run via index temporaire + ref cachée.
     ///
     /// La branche utilisateur n'est jamais modifiée.
@@ -386,10 +488,60 @@ impl Vcs {
         run_id: RunId,
     ) -> Result<CheckpointRef, VcsError> {
         let _guard = self.repo_lock(worktree).await?.lock_owned().await;
-        let index = std::env::temp_dir().join(format!(
-            "rucher-checkpoint-index-{}-{}.idx",
-            thread_id, run_id
-        ));
+        let git_ref = format!("refs/rucher/checkpoints/{thread_id}/{run_id}");
+        let message = format!("rucher checkpoint {thread_id}/{run_id}");
+        let key = format!("{thread_id}-{run_id}");
+        self.capture_snapshot_locked(worktree, &git_ref, &message, &key)
+            .await
+    }
+
+    /// Snapshot baseline capturé à la création du worktree (état initial).
+    pub async fn capture_baseline(
+        &self,
+        worktree: &Path,
+        thread_id: ThreadId,
+    ) -> Result<CheckpointRef, VcsError> {
+        let _guard = self.repo_lock(worktree).await?.lock_owned().await;
+        let git_ref = Self::baseline_ref(thread_id);
+        let message = format!("rucher baseline {thread_id}");
+        let key = format!("{thread_id}-baseline");
+        self.capture_snapshot_locked(worktree, &git_ref, &message, &key)
+            .await
+    }
+
+    /// Snapshot de sécurité non destructif pris avant toute restauration,
+    /// sous `refs/rucher/safety/<thread>/<restore_id>`.
+    ///
+    /// Idempotent par `restore_id` : une ref déjà présente est réutilisée
+    /// telle quelle (un retry outbox ne doit jamais réécrire le snapshot
+    /// pré-restauration avec l'arbre déjà restauré).
+    pub async fn capture_safety(
+        &self,
+        worktree: &Path,
+        thread_id: ThreadId,
+        restore_id: RestoreId,
+    ) -> Result<CheckpointRef, VcsError> {
+        let _guard = self.repo_lock(worktree).await?.lock_owned().await;
+        let git_ref = Self::safety_ref(thread_id, restore_id);
+        if let Ok(Some(commit)) = self.resolve_ref(worktree, &git_ref).await {
+            return Ok(CheckpointRef { commit, git_ref });
+        }
+        let message = format!("rucher safety {thread_id}/{restore_id}");
+        let key = format!("{thread_id}-{restore_id}");
+        self.capture_snapshot_locked(worktree, &git_ref, &message, &key)
+            .await
+    }
+
+    /// Capture un snapshot du worktree (index temporaire + `write-tree`)
+    /// sur `git_ref`. Le verrou du dépôt doit déjà être tenu.
+    async fn capture_snapshot_locked(
+        &self,
+        worktree: &Path,
+        git_ref: &str,
+        message: &str,
+        index_key: &str,
+    ) -> Result<CheckpointRef, VcsError> {
+        let index = std::env::temp_dir().join(format!("rucher-checkpoint-index-{index_key}.idx"));
         let _ = std::fs::remove_file(&index);
         let index_str = index.to_string_lossy().into_owned();
         let env = Some(("GIT_INDEX_FILE", index_str.as_str()));
@@ -400,35 +552,185 @@ impl Vcs {
             let tree = tree.stdout.trim().to_owned();
             let parent = run_git(worktree, &["rev-parse", "HEAD"], None).await?;
             let parent = parent.stdout.trim().to_owned();
-            let message = format!("rucher checkpoint {thread_id}/{run_id}");
             let commit = run_git(
                 worktree,
-                &["commit-tree", &tree, "-p", &parent, "-m", &message],
+                &["commit-tree", &tree, "-p", &parent, "-m", message],
                 None,
             )
             .await?;
             let commit = commit.stdout.trim().to_owned();
-            let git_ref = format!("refs/rucher/checkpoints/{thread_id}/{run_id}");
-            run_git(worktree, &["update-ref", &git_ref, &commit], None).await?;
-            Ok::<_, VcsError>(CheckpointRef { commit, git_ref })
+            run_git(worktree, &["update-ref", git_ref, &commit], None).await?;
+            Ok::<_, VcsError>(CheckpointRef {
+                commit,
+                git_ref: git_ref.to_owned(),
+            })
         }
         .await;
         let _ = std::fs::remove_file(&index);
         result
     }
 
-    /// Restaure les fichiers suivis du worktree depuis un commit de checkpoint.
+    /// Résout une ref vers son commit (`None` si la ref n'existe pas).
+    pub async fn resolve_ref(
+        &self,
+        worktree: &Path,
+        git_ref: &str,
+    ) -> Result<Option<String>, VcsError> {
+        let spec = format!("{git_ref}^{{commit}}");
+        match run_git(worktree, &["rev-parse", "--verify", "--quiet", &spec], None).await {
+            Ok(out) => {
+                let commit = out.stdout.trim().to_owned();
+                Ok(if commit.is_empty() {
+                    None
+                } else {
+                    Some(commit)
+                })
+            }
+            Err(VcsError::Git { .. }) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Borne les snapshots de sécurité d'un thread (les plus récents sont
+    /// conservés). Les refs plus anciennes sont supprimées.
     ///
-    /// Les fichiers non suivis ne sont pas supprimés (sémantique documentée).
-    pub async fn restore_checkpoint(&self, worktree: &Path, commit: &str) -> Result<(), VcsError> {
+    /// Tri par `refname` décroissant plutôt que `creatordate` (précision
+    /// seconde, égalités arbitraires pouvant supprimer la safety qui vient
+    /// d'être créée) : les `restore_id` sont des UUID v7, dont l'ordre
+    /// lexicographique suit l'ordre de création.
+    pub async fn prune_safety_refs(
+        &self,
+        worktree: &Path,
+        thread_id: ThreadId,
+        keep: usize,
+    ) -> Result<(), VcsError> {
         let _guard = self.repo_lock(worktree).await?.lock_owned().await;
-        let source = format!("--source={commit}");
-        run_git(
+        let prefix = format!("refs/rucher/safety/{thread_id}/");
+        let out = run_git(
             worktree,
-            &["restore", &source, "--staged", "--worktree", "."],
+            &[
+                "for-each-ref",
+                "--sort=-refname",
+                "--format=%(refname)",
+                &prefix,
+            ],
             None,
         )
         .await?;
+        for git_ref in out.stdout.lines().skip(keep) {
+            let git_ref = git_ref.trim();
+            if !git_ref.is_empty() {
+                let _ = run_git(worktree, &["update-ref", "-d", git_ref], None).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restaure les fichiers suivis du worktree depuis un commit de checkpoint.
+    ///
+    /// Les fichiers non suivis ne sont pas supprimés (sémantique historique,
+    /// conservée pour les appelants legacy ; préférer
+    /// `restore_checkpoint_exact` pour une restauration exacte).
+    pub async fn restore_checkpoint(&self, worktree: &Path, commit: &str) -> Result<(), VcsError> {
+        let _guard = self.repo_lock(worktree).await?.lock_owned().await;
+        self.restore_source_locked(worktree, commit).await
+    }
+
+    /// Restauration exacte vers un checkpoint : restaure l'arbre du checkpoint
+    /// (index + worktree, sans overlay), puis supprime les fichiers non
+    /// ignorés présents dans le snapshot de sécurité mais absents du
+    /// checkpoint. Les fichiers ignorés (`.env`, `target/`, …) ne sont jamais
+    /// touchés : ils ne figurent pas dans le snapshot (`git add -A` les exclut).
+    /// L'ignoré est évalué avec les règles en vigueur au moment de la
+    /// restauration : un fichier présent dans la safety mais devenu ignoré
+    /// depuis est donc préservé plutôt que supprimé.
+    pub async fn restore_checkpoint_exact(
+        &self,
+        worktree: &Path,
+        checkpoint_commit: &str,
+        safety_commit: Option<&str>,
+    ) -> Result<(), VcsError> {
+        let _guard = self.repo_lock(worktree).await?.lock_owned().await;
+        self.restore_source_locked(worktree, checkpoint_commit)
+            .await?;
+        let Some(safety_commit) = safety_commit else {
+            return Ok(());
+        };
+        let out = run_git(
+            worktree,
+            &[
+                "diff",
+                "--name-only",
+                "-z",
+                "--diff-filter=A",
+                checkpoint_commit,
+                safety_commit,
+            ],
+            None,
+        )
+        .await?;
+        for path in out.stdout.split('\0').filter(|path| !path.is_empty()) {
+            if !is_safe_relative_path(path) {
+                continue;
+            }
+            // Défense en profondeur : ne jamais toucher un fichier ignoré.
+            let ignored = git_status(worktree, &["check-ignore", "-q", "--", path])
+                .await
+                .map(|status| status.success())
+                .unwrap_or(false);
+            if ignored {
+                continue;
+            }
+            let _ = run_git(
+                worktree,
+                &["rm", "--cached", "-r", "--ignore-unmatch", "-q", "--", path],
+                None,
+            )
+            .await;
+            let target = worktree.join(path);
+            if target.is_dir() && !target.is_symlink() {
+                let _ = std::fs::remove_dir_all(&target);
+            } else {
+                let _ = std::fs::remove_file(&target);
+            }
+        }
+        Ok(())
+    }
+
+    async fn restore_source_locked(&self, worktree: &Path, commit: &str) -> Result<(), VcsError> {
+        let source = format!("--source={commit}");
+        run_git(
+            worktree,
+            &[
+                "restore",
+                &source,
+                "--staged",
+                "--worktree",
+                "--no-overlay",
+                ".",
+            ],
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Supprime toutes les refs sous `prefix` (nettoyage à l'archivage :
+    /// safety refs d'un thread, par exemple). Best-effort par ref.
+    pub async fn delete_refs_prefix(&self, worktree: &Path, prefix: &str) -> Result<(), VcsError> {
+        let _guard = self.repo_lock(worktree).await?.lock_owned().await;
+        let out = run_git(
+            worktree,
+            &["for-each-ref", "--format=%(refname)", prefix],
+            None,
+        )
+        .await?;
+        for git_ref in out.stdout.lines() {
+            let git_ref = git_ref.trim();
+            if !git_ref.is_empty() {
+                let _ = run_git(worktree, &["update-ref", "-d", git_ref], None).await;
+            }
+        }
         Ok(())
     }
 
@@ -496,9 +798,9 @@ impl Vcs {
             let binary = stat.is_some_and(|s| s.binary);
             let additions = stat.map(|s| s.additions).unwrap_or(0);
             let deletions = stat.map(|s| s.deletions).unwrap_or(0);
-            let mut patch = None;
-            let mut truncated = false;
-            if !binary {
+            let (patch, truncated) = if binary {
+                (None, false)
+            } else {
                 let mut args: Vec<&str> = vec!["diff", "--no-color", from];
                 if let Some(to) = to {
                     args.push(to);
@@ -506,16 +808,8 @@ impl Vcs {
                 args.push("--");
                 args.push(&entry.path);
                 let diff = run_git(worktree, &args, None).await?;
-                if !diff.stdout.is_empty() {
-                    let max_chars = 16_000usize;
-                    if diff.stdout.chars().count() > max_chars {
-                        truncated = true;
-                        patch = Some(diff.stdout.chars().take(max_chars).collect());
-                    } else {
-                        patch = Some(diff.stdout);
-                    }
-                }
-            }
+                truncate_patch(diff.stdout)
+            };
             files.push(FileDiff {
                 path: entry.path,
                 old_path: entry.old_path,
@@ -535,24 +829,7 @@ impl Vcs {
                 {
                     continue;
                 }
-                let path = worktree.join(&entry.path);
-                let bytes = std::fs::read(&path).unwrap_or_default();
-                let binary = bytes.iter().take(8192).any(|byte| *byte == 0);
-                let additions = if binary {
-                    0
-                } else {
-                    String::from_utf8_lossy(&bytes).lines().count() as u32
-                };
-                files.push(FileDiff {
-                    path: entry.path,
-                    old_path: None,
-                    status: FileStatus::Untracked,
-                    additions,
-                    deletions: 0,
-                    binary,
-                    patch: None,
-                    truncated: false,
-                });
+                files.push(untracked_file_diff(worktree, entry.path));
             }
         }
         files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -699,6 +976,21 @@ impl Vcs {
         }
         Ok(commits)
     }
+}
+
+/// Vrai si `path` est un chemin relatif sûr dans le worktree (aucun
+/// composant parent, absolu ou préfixe de volume).
+fn is_safe_relative_path(path: &str) -> bool {
+    if path.is_empty() || path.contains('\\') && path.contains(':') {
+        return false;
+    }
+    !Path::new(path).is_absolute()
+        && Path::new(path).components().all(|component| {
+            matches!(
+                component,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
 }
 
 struct NameStatusEntry {

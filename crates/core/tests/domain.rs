@@ -1,10 +1,10 @@
 use rucher_core::{
-    Command, CommandContext, DomainError, Effect, Event, ThreadConfig, ThreadLifecycle,
-    ThreadState, decide, effects_for,
+    Command, CommandContext, DomainError, Effect, Event, RestoreStrategy, ThreadConfig,
+    ThreadLifecycle, ThreadState, decide, effects_for,
 };
 use rucher_protocol::{
-    CheckpointId, MessageRole, PermissionDecision, PermissionId, ProjectId, Run, RunId, RunStatus,
-    RuntimeMode, ThreadStatus, Usage, WorktreeInfo,
+    CheckpointId, MessageId, MessageRole, PermissionDecision, PermissionId, ProjectId, RestoreId,
+    Run, RunId, RunStatus, RuntimeMode, ThreadStatus, Usage, WorktreeInfo,
 };
 
 const START: i64 = 1_000;
@@ -624,7 +624,7 @@ fn completed_run_persists_assistant_message_and_promotes_next_turn() {
 }
 
 #[test]
-fn failed_run_records_error_and_promotes_next_without_checkpoint() {
+fn failed_run_records_error_promotes_next_and_captures_checkpoint() {
     let mut harness = Harness::with_thread();
     let thread_id = harness.state.id.unwrap();
     let run1 = harness.send("Premier");
@@ -645,12 +645,19 @@ fn failed_run_records_error_and_promotes_next_without_checkpoint() {
         [Event::RunFailed { run_id, .. }, Event::RunPromoted { run_id: next, .. }]
             if *run_id == run1 && *next == run2
     ));
+    // Tout run terminal capture un checkpoint (même en échec).
     assert_eq!(
         effects_for(&events),
-        vec![Effect::StartRun {
-            thread_id,
-            run_id: run2
-        }]
+        vec![
+            Effect::CaptureCheckpoint {
+                thread_id,
+                run_id: run1
+            },
+            Effect::StartRun {
+                thread_id,
+                run_id: run2
+            },
+        ]
     );
     let failed = harness.state.run(run1).unwrap();
     assert_eq!(failed.status, RunStatus::Failed);
@@ -725,10 +732,16 @@ fn interrupt_run_marks_run_interrupted_and_promotes_next() {
     ));
     assert_eq!(
         effects_for(&events),
-        vec![Effect::StartRun {
-            thread_id: harness.state.id.unwrap(),
-            run_id: run2
-        }]
+        vec![
+            Effect::CaptureCheckpoint {
+                thread_id: harness.state.id.unwrap(),
+                run_id: run1
+            },
+            Effect::StartRun {
+                thread_id: harness.state.id.unwrap(),
+                run_id: run2
+            },
+        ]
     );
     let interrupted = harness.state.run(run1).unwrap();
     assert_eq!(interrupted.status, RunStatus::Interrupted);
@@ -804,11 +817,21 @@ fn stop_cancels_active_run_and_clears_queue() {
     assert!(harness.state.is_idle());
 
     let effects = effects_for(&events);
-    assert_eq!(effects.len(), 3);
-    assert!(
+    // Chaque run annulé : annulation provider + capture de checkpoint.
+    assert_eq!(effects.len(), 6);
+    assert_eq!(
         effects
             .iter()
-            .all(|effect| matches!(effect, Effect::CancelRun { .. }))
+            .filter(|effect| matches!(effect, Effect::CancelRun { .. }))
+            .count(),
+        3
+    );
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::CaptureCheckpoint { .. }))
+            .count(),
+        3
     );
 
     // Après Stop, un nouveau message démarre un nouveau run.
@@ -966,32 +989,76 @@ fn rollback_requires_idle_thread_capability_and_known_checkpoint() {
     let run1 = harness.send("Bonjour");
     harness.complete_run(run1, "Terminé");
     let checkpoint = harness.capture_checkpoint(run1);
+    let restore_id = RestoreId::new();
 
-    let events = harness.execute(Command::Rollback {
+    let events = harness.execute(Command::RestoreCheckpoint {
+        restore_id,
         checkpoint_id: checkpoint.id,
         conversation_rollback: true,
+        agent_delegates: false,
     });
     assert!(matches!(
         events.as_slice(),
-        [Event::RollbackRequested { checkpoint_id, run_id, .. }]
-            if *checkpoint_id == checkpoint.id && *run_id == run1
+        [Event::RestoreRequested { checkpoint_id: Some(cp), strategy: RestoreStrategy::Native, run_ids, message_ids, .. }]
+            if *cp == checkpoint.id && run_ids.is_empty() && message_ids.is_empty()
     ));
     assert_eq!(
         effects_for(&events),
-        vec![Effect::Rollback {
+        vec![Effect::Restore {
             thread_id,
-            checkpoint_id: checkpoint.id,
-            run_id: run1,
+            restore_id,
+            checkpoint_id: Some(checkpoint.id),
+            run_ids: Vec::new(),
+            strategy: RestoreStrategy::Native,
+            restore_files: true,
         }]
     );
+    // La demande seule ne tronque rien et occupe le thread.
+    assert!(harness.state.pending_restore.is_some());
+    assert_eq!(harness.state.messages.len(), 2);
+    assert_eq!(
+        harness
+            .try_execute(Command::SendMessage {
+                content: "pendant".to_owned(),
+                attachments: Vec::new(),
+                mode: rucher_protocol::SendMode::Queue,
+            })
+            .unwrap_err(),
+        DomainError::ThreadBusy
+    );
+    assert_eq!(
+        harness.try_execute(Command::ArchiveThread).unwrap_err(),
+        DomainError::ThreadBusy
+    );
+    assert_eq!(
+        harness
+            .try_execute(Command::RestoreCheckpoint {
+                restore_id: RestoreId::new(),
+                checkpoint_id: checkpoint.id,
+                conversation_rollback: true,
+                agent_delegates: false,
+            })
+            .unwrap_err(),
+        DomainError::ThreadBusy
+    );
 
-    // Checkpoint inconnu.
+    // Échec : pending levé sans troncature.
+    harness.execute(Command::RestoreFailed {
+        restore_id,
+        error: "boom".to_owned(),
+    });
+    assert!(harness.state.pending_restore.is_none());
+    assert_eq!(harness.state.messages.len(), 2);
+
+    // Checkpoint inconnu (thread au repos).
     let unknown = CheckpointId::new();
     assert_eq!(
         harness
-            .try_execute(Command::Rollback {
+            .try_execute(Command::RestoreCheckpoint {
+                restore_id: RestoreId::new(),
                 checkpoint_id: unknown,
                 conversation_rollback: true,
+                agent_delegates: false,
             })
             .unwrap_err(),
         DomainError::CheckpointNotFound(unknown)
@@ -1001,18 +1068,11 @@ fn rollback_requires_idle_thread_capability_and_known_checkpoint() {
     harness.send("Encore");
     assert_eq!(
         harness
-            .try_execute(Command::Rollback {
+            .try_execute(Command::RestoreCheckpoint {
+                restore_id: RestoreId::new(),
                 checkpoint_id: checkpoint.id,
                 conversation_rollback: true,
-            })
-            .unwrap_err(),
-        DomainError::ThreadBusy
-    );
-    assert_eq!(
-        harness
-            .try_execute(Command::Rollback {
-                checkpoint_id: unknown,
-                conversation_rollback: true,
+                agent_delegates: false,
             })
             .unwrap_err(),
         DomainError::ThreadBusy
@@ -1020,34 +1080,160 @@ fn rollback_requires_idle_thread_capability_and_known_checkpoint() {
 }
 
 #[test]
-fn rollback_is_refused_when_provider_lacks_conversation_rollback() {
+fn rollback_without_native_capability_uses_handoff_not_refusal() {
     let mut harness = Harness::with_thread();
     let run1 = harness.send("Bonjour");
     harness.complete_run(run1, "Terminé");
     let checkpoint = harness.capture_checkpoint(run1);
+    let mut run2 = harness.send("Encore");
+    harness.complete_run(run2, "Suite");
+    let messages_before = harness.state.messages.len();
 
-    // La capacité vient du provider courant (registre), pas du booléen stocké
-    // dans ThreadConfig : même un thread créé avec rollback=true la refuse si
-    // le provider courant ne la supporte plus.
+    // Sans rollback conversationnel natif (ex. ACP), la restauration passe
+    // en Handoff au lieu d'être refusée ; un agent délégant force aussi le
+    // Handoff même si le provider sait rollback.
+    for (conversation_rollback, agent_delegates) in [(false, false), (true, true)] {
+        let restore_id = RestoreId::new();
+        let events = harness.execute(Command::RestoreCheckpoint {
+            restore_id,
+            checkpoint_id: checkpoint.id,
+            conversation_rollback,
+            agent_delegates,
+        });
+        assert!(matches!(
+            events.as_slice(),
+            [Event::RestoreRequested { strategy: RestoreStrategy::Handoff, run_ids, .. }]
+                if *run_ids == vec![run2]
+        ));
+        let completed = harness.execute(Command::RestoreCompleted { restore_id });
+        assert!(matches!(
+            completed.as_slice(),
+            [Event::RestoreCompleted {
+                strategy: RestoreStrategy::Handoff,
+                ..
+            }]
+        ));
+        assert_eq!(harness.state.messages.len(), messages_before - 2);
+        assert!(harness.state.run(run2).is_none());
+        assert!(harness.state.pending_restore.is_none());
+        // Rejouer la complétion d'une restauration soldée est refusé.
+        assert_eq!(
+            harness
+                .try_execute(Command::RestoreCompleted { restore_id })
+                .unwrap_err(),
+            DomainError::RestoreNotPending(restore_id)
+        );
+        // Recrée un second tour pour la combinaison suivante.
+        run2 = harness.send("Encore");
+        harness.complete_run(run2, "Suite");
+    }
+    // Le booléen stocké dans ThreadConfig ne change rien à la stratégie.
+    let unknown = CheckpointId::new();
     assert_eq!(
         harness
-            .try_execute(Command::Rollback {
-                checkpoint_id: checkpoint.id,
+            .try_execute(Command::RestoreCheckpoint {
+                restore_id: RestoreId::new(),
+                checkpoint_id: unknown,
                 conversation_rollback: false,
+                agent_delegates: false,
             })
             .unwrap_err(),
-        DomainError::RollbackUnsupported
+        DomainError::CheckpointNotFound(unknown)
     );
-    // Même sans checkpoint, la capacité est vérifiée avant le lookup.
-    assert_eq!(
-        harness
-            .try_execute(Command::Rollback {
-                checkpoint_id: CheckpointId::new(),
-                conversation_rollback: false,
-            })
-            .unwrap_err(),
-        DomainError::RollbackUnsupported
+}
+
+#[test]
+fn restore_after_each_terminal_run_kind_and_forked_seed_messages() {
+    // Après un run échoué/annulé/interrompu, restaurer au checkpoint précédent
+    // retire exactement ce run et ses messages (par position).
+    for terminal in ["failed", "cancelled", "interrupted"] {
+        let mut harness = Harness::with_thread();
+        let run1 = harness.send("Base");
+        harness.complete_run(run1, "Base ok");
+        let checkpoint = harness.capture_checkpoint(run1);
+        let run2 = harness.send("À retirer");
+        harness.execute(Command::RunStarted { run_id: run2 });
+        match terminal {
+            "failed" => {
+                harness.execute(Command::ProviderTurnFailed {
+                    run_id: run2,
+                    message: "boom".to_owned(),
+                });
+            }
+            "cancelled" => {
+                harness.execute(Command::Stop);
+            }
+            _ => {
+                harness.execute(Command::InterruptRun { run_id: run2 });
+            }
+        }
+        let restore_id = RestoreId::new();
+        let events = harness.execute(Command::RestoreCheckpoint {
+            restore_id,
+            checkpoint_id: checkpoint.id,
+            conversation_rollback: false,
+            agent_delegates: false,
+        });
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::RestoreRequested { run_ids, message_ids, .. }]
+                    if *run_ids == vec![run2] && message_ids.len() == 1
+            ),
+            "{terminal}: {events:?}"
+        );
+        harness.execute(Command::RestoreCompleted { restore_id });
+        assert!(harness.state.run(run2).is_none(), "{terminal}");
+        assert_eq!(harness.state.messages.len(), 2, "{terminal}");
+        assert!(harness.state.check_invariants().is_ok(), "{terminal}");
+    }
+
+    // Messages seedés d'un fork (`run_id: None`) : conservés avant la
+    // frontière, retirés après (rewind au premier message seedé).
+    let mut harness = Harness::with_thread();
+    let thread_id = harness.state.id.unwrap();
+    let seeded: Vec<rucher_protocol::Message> = ["graine-1", "graine-2"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, content)| rucher_protocol::Message {
+            id: MessageId::new(),
+            thread_id,
+            run_id: None,
+            role: if index == 0 {
+                MessageRole::User
+            } else {
+                MessageRole::Assistant
+            },
+            content: content.to_owned(),
+            usage: None,
+            attachments: Vec::new(),
+            created_at: 10 + index as i64,
+        })
+        .collect();
+    let first_seed = seeded[0].id;
+    harness.execute(Command::SeedMessages { messages: seeded });
+    let run1 = harness.send("Tour");
+    harness.complete_run(run1, "Réponse");
+    let restore_id = RestoreId::new();
+    let events = harness.execute(Command::RestoreToMessage {
+        restore_id,
+        from_message_id: first_seed,
+        conversation_rollback: false,
+        agent_delegates: false,
+        restore_files: false,
+    });
+    assert!(
+        matches!(
+            events.as_slice(),
+            [Event::RestoreRequested { run_ids, message_ids, .. }]
+                if *run_ids == vec![run1] && message_ids.len() == 4
+        ),
+        "{events:?}"
     );
+    harness.execute(Command::RestoreCompleted { restore_id });
+    assert!(harness.state.messages.is_empty());
+    assert!(harness.state.runs.is_empty());
+    assert!(harness.state.check_invariants().is_ok());
 }
 
 #[test]
@@ -1068,17 +1254,28 @@ fn rewind_is_allowed_without_native_conversation_rollback() {
         .nth(1)
         .expect("second message utilisateur")
         .id;
+    // L'alias historique produit la même restauration unifiée (Handoff) ;
+    // la troncature n'a lieu qu'à `RestoreCompleted`.
     let events = harness.execute(Command::RewindThread {
         from_message_id: second_user,
         restore_files: false,
     });
-    assert!(
-        matches!(
-            events.as_slice(),
-            [Event::ThreadRewound { from_message_id, .. }] if *from_message_id == second_user
-        ),
-        "événements inattendus: {events:?}"
-    );
+    let restore_id = match events.as_slice() {
+        [
+            Event::RestoreRequested {
+                restore_id,
+                strategy: RestoreStrategy::Handoff,
+                message_ids,
+                ..
+            },
+        ] => {
+            assert!(message_ids.contains(&second_user));
+            *restore_id
+        }
+        other => panic!("événements inattendus: {other:?}"),
+    };
+    assert_eq!(harness.state.messages.len(), 4);
+    harness.execute(Command::RestoreCompleted { restore_id });
     assert_eq!(harness.state.messages.len(), 2);
     assert!(harness.state.messages.iter().all(|m| m.id != second_user));
 }
@@ -1348,4 +1545,203 @@ fn thread_updated_event_serializes_agent_id_in_camel_case() {
     legacy.as_object_mut().unwrap().remove("agentId");
     let back: Event = serde_json::from_value(legacy).unwrap();
     assert!(matches!(back, Event::ThreadUpdated { agent_id: None, .. }));
+}
+
+fn message_id_by_content(harness: &Harness, content: &str) -> MessageId {
+    harness
+        .state
+        .messages
+        .iter()
+        .find(|message| message.content == content)
+        .unwrap_or_else(|| panic!("message absent: {content}"))
+        .id
+}
+
+#[test]
+fn restore_checkpoint_with_queued_message_keeps_active_run_assistant() {
+    // Le message utilisateur du run en file est inséré AVANT l'assistant du
+    // run actif : restaurer le checkpoint du run actif doit retirer le run
+    // en file et son message, sans toucher à l'assistant conservé.
+    let mut harness = Harness::with_thread();
+    let run1 = harness.send("un");
+    let run2 = harness.send("deux");
+    harness.complete_run(run1, "rep1");
+    let checkpoint1 = harness.capture_checkpoint(run1);
+    harness.complete_run(run2, "rep2");
+    let u2 = message_id_by_content(&harness, "deux");
+    let a2 = message_id_by_content(&harness, "rep2");
+    let a1 = message_id_by_content(&harness, "rep1");
+
+    let restore_id = RestoreId::new();
+    let events = harness.execute(Command::RestoreCheckpoint {
+        restore_id,
+        checkpoint_id: checkpoint1.id,
+        conversation_rollback: false,
+        agent_delegates: false,
+    });
+    assert!(
+        matches!(
+            events.as_slice(),
+            [Event::RestoreRequested { run_ids, message_ids, .. }]
+                if *run_ids == vec![run2]
+                    && message_ids.len() == 2
+                    && message_ids.contains(&u2)
+                    && message_ids.contains(&a2)
+                    && !message_ids.contains(&a1)
+        ),
+        "{events:?}"
+    );
+    harness.execute(Command::RestoreCompleted { restore_id });
+    let contents: Vec<&str> = harness
+        .state
+        .messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect();
+    assert_eq!(contents, vec!["un", "rep1"]);
+    assert!(harness.state.run(run2).is_none());
+    assert!(harness.state.run(run1).is_some());
+}
+
+fn steer_harness() -> (
+    Harness,
+    RunId,
+    RunId,
+    RunId,
+    rucher_protocol::Checkpoint,
+    rucher_protocol::Checkpoint,
+) {
+    // run1 actif, run2 en file, run3 en `Steer` (promeut devant run2) :
+    // exécution run1 → run3 → run2, création run1 → run2 → run3.
+    let mut harness = Harness::with_thread();
+    let run1 = harness.send("un");
+    let run2 = harness.send("deux");
+    let run3 = queued_run(&harness.execute(Command::SendMessage {
+        content: "trois".to_owned(),
+        attachments: Vec::new(),
+        mode: rucher_protocol::SendMode::Steer,
+    }))
+    .id;
+    harness.complete_run(run1, "rep1");
+    let checkpoint1 = harness.capture_checkpoint(run1);
+    harness.complete_run(run3, "rep3");
+    let checkpoint3 = harness.capture_checkpoint(run3);
+    harness.complete_run(run2, "rep2");
+    (harness, run1, run2, run3, checkpoint1, checkpoint3)
+}
+
+#[test]
+fn restore_checkpoint_after_steer_uses_execution_order() {
+    let (mut harness, run1, run2, run3, _checkpoint1, checkpoint3) = steer_harness();
+    let u2 = message_id_by_content(&harness, "deux");
+    let a2 = message_id_by_content(&harness, "rep2");
+
+    // Restaurer au checkpoint du run3 (exécuté deuxième) retire seul run2.
+    let restore_id = RestoreId::new();
+    let events = harness.execute(Command::RestoreCheckpoint {
+        restore_id,
+        checkpoint_id: checkpoint3.id,
+        conversation_rollback: false,
+        agent_delegates: false,
+    });
+    assert!(
+        matches!(
+            events.as_slice(),
+            [Event::RestoreRequested { run_ids, message_ids, .. }]
+                if *run_ids == vec![run2]
+                    && message_ids.len() == 2
+                    && message_ids.contains(&u2)
+                    && message_ids.contains(&a2)
+        ),
+        "{events:?}"
+    );
+    harness.execute(Command::RestoreCompleted { restore_id });
+    assert!(harness.state.run(run1).is_some());
+    assert!(harness.state.run(run3).is_some());
+    assert!(harness.state.run(run2).is_none());
+}
+
+#[test]
+fn rewind_after_steer_uses_execution_order_and_preceding_checkpoint() {
+    let (mut harness, _run1, run2, _run3, _checkpoint1, checkpoint3) = steer_harness();
+    let u2 = message_id_by_content(&harness, "deux");
+
+    // Rewind depuis le message du run2 (créé deuxième, exécuté dernier) :
+    // seul run2 est retiré, et le checkpoint fichiers précédant est celui
+    // du run3 (exécuté juste avant run2), pas celui du run1.
+    let restore_id = RestoreId::new();
+    let events = harness.execute(Command::RestoreToMessage {
+        restore_id,
+        from_message_id: u2,
+        conversation_rollback: false,
+        agent_delegates: false,
+        restore_files: true,
+    });
+    assert!(
+        matches!(
+            events.as_slice(),
+            [Event::RestoreRequested { run_ids, checkpoint_id: Some(cp), .. }]
+                if *run_ids == vec![run2] && *cp == checkpoint3.id
+        ),
+        "{events:?}"
+    );
+    harness.execute(Command::RestoreCompleted { restore_id });
+    assert!(harness.state.run(run2).is_none());
+    assert_eq!(harness.state.messages.len(), 4);
+}
+
+#[test]
+fn rewind_on_assistant_message_removes_its_whole_run() {
+    let mut harness = Harness::with_thread();
+    let run1 = harness.send("un");
+    harness.complete_run(run1, "rep1");
+    harness.capture_checkpoint(run1);
+    let run2 = harness.send("deux");
+    harness.complete_run(run2, "rep2");
+    let a1 = message_id_by_content(&harness, "rep1");
+
+    // Cibler l'assistant retire tout le run (dont son message utilisateur,
+    // sinon orphelin d'un run supprimé) et les runs exécutés après.
+    let restore_id = RestoreId::new();
+    let events = harness.execute(Command::RestoreToMessage {
+        restore_id,
+        from_message_id: a1,
+        conversation_rollback: false,
+        agent_delegates: false,
+        restore_files: true,
+    });
+    assert!(
+        matches!(
+            events.as_slice(),
+            [Event::RestoreRequested { run_ids, message_ids, checkpoint_id, .. }]
+                if run_ids.len() == 2
+                    && run_ids.contains(&run1)
+                    && run_ids.contains(&run2)
+                    && message_ids.len() == 4
+                    && checkpoint_id.is_none()
+        ),
+        "{events:?}"
+    );
+    harness.execute(Command::RestoreCompleted { restore_id });
+    assert!(harness.state.messages.is_empty());
+    assert!(harness.state.runs.is_empty());
+    assert!(harness.state.check_invariants().is_ok());
+}
+
+#[test]
+fn legacy_run_failed_without_thread_id_deserializes_deterministically() {
+    use rucher_protocol::ThreadId;
+
+    // Ancien payload persisté avant l'unification : pas de `threadId`.
+    let payload = r#"{"type":"runFailed","runId":"0190a5c0-0000-7000-8000-000000000003","error":"boom","finishedAt":42}"#;
+    let first: Event = serde_json::from_str(payload).unwrap();
+    let second: Event = serde_json::from_str(payload).unwrap();
+    assert_eq!(
+        first, second,
+        "le défaut doit être déterministe (nil, pas un UUID aléatoire)"
+    );
+    assert!(matches!(
+        first,
+        Event::RunFailed { thread_id, .. } if thread_id == ThreadId::nil()
+    ));
 }

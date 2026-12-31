@@ -496,6 +496,7 @@ mod tests {
             archived: false,
             last_read_at: None,
             total_usage: None,
+            pending_restore: None,
             created_at: 0,
             updated_at: 0,
         }

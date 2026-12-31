@@ -12,7 +12,7 @@ mod types;
 
 pub use envelope::{JSONRPC_VERSION, JsonRpcVersion, Notification, Request, RequestId, Response};
 pub use error::{ErrorCode, RpcError};
-pub use ids::{CheckpointId, MessageId, PermissionId, ProjectId, RunId, ThreadId};
+pub use ids::{CheckpointId, MessageId, PermissionId, ProjectId, RestoreId, RunId, ThreadId};
 pub use messages::*;
 pub use methods::{Method, NotificationMethod, method_names, notification_names};
 pub use types::*;

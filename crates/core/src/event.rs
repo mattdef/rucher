@@ -1,6 +1,6 @@
 use rucher_protocol::{
-    Checkpoint, CheckpointId, Message, PermissionDecision, PermissionId, PermissionRequest, Run,
-    RunId, RuntimeMode, ThreadId, Usage,
+    Checkpoint, CheckpointId, Message, MessageId, PermissionDecision, PermissionId,
+    PermissionRequest, RestoreId, Run, RunId, RuntimeMode, ThreadId, Usage,
 };
 use serde::{Deserialize, Serialize};
 
@@ -100,6 +100,12 @@ pub enum Event {
         finished_at: i64,
     },
     RunFailed {
+        /// Défaut pour les événements persistés avant cette unification du
+        /// time travel (rejeu uniquement ; `decide` le renseigne toujours).
+        /// Défaut nil explicite et déterministe : `ThreadId::default()`
+        /// génèrerait un nouvel UUID à chaque désérialisation.
+        #[serde(default = "ThreadId::nil")]
+        thread_id: ThreadId,
         run_id: RunId,
         error: String,
         finished_at: i64,
@@ -123,6 +129,47 @@ pub enum Event {
         run_id: RunId,
         at: i64,
     },
+    /// Restauration demandée (time travel) : les runs/messages à retirer sont
+    /// calculés par position par `decide` et portés explicitement par
+    /// l'événement ; la troncature n'a lieu qu'à `RestoreCompleted`.
+    RestoreRequested {
+        thread_id: ThreadId,
+        restore_id: RestoreId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint_id: Option<CheckpointId>,
+        run_ids: Vec<RunId>,
+        message_ids: Vec<MessageId>,
+        strategy: RestoreStrategy,
+        #[serde(default)]
+        restore_files: bool,
+        at: i64,
+    },
+    RestoreCompleted {
+        thread_id: ThreadId,
+        restore_id: RestoreId,
+        run_ids: Vec<RunId>,
+        message_ids: Vec<MessageId>,
+        strategy: RestoreStrategy,
+        at: i64,
+    },
+    RestoreFailed {
+        thread_id: ThreadId,
+        restore_id: RestoreId,
+        error: String,
+        at: i64,
+    },
+}
+
+/// Stratégie de restauration conversationnelle résolue par `decide`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum RestoreStrategy {
+    /// Rollback conversationnel natif du provider avant la restauration Git.
+    Native,
+    /// Reconstruction de contexte : session provider invalidée, les messages
+    /// restants sont réinjectés bornés au run suivant.
+    #[default]
+    Handoff,
 }
 
 impl Event {
@@ -150,6 +197,9 @@ impl Event {
             Self::RunInterrupted { .. } => "runInterrupted",
             Self::CheckpointRecorded { .. } => "checkpointRecorded",
             Self::RollbackRequested { .. } => "rollbackRequested",
+            Self::RestoreRequested { .. } => "restoreRequested",
+            Self::RestoreCompleted { .. } => "restoreCompleted",
+            Self::RestoreFailed { .. } => "restoreFailed",
         }
     }
 
@@ -166,6 +216,9 @@ impl Event {
             | Self::RunPromoted { at, .. }
             | Self::QueuedTurnPromoted { at, .. }
             | Self::ThreadRewound { at, .. }
+            | Self::RestoreRequested { at, .. }
+            | Self::RestoreCompleted { at, .. }
+            | Self::RestoreFailed { at, .. }
             | Self::RollbackRequested { at, .. } => *at,
             Self::MessageAdded { message } => message.created_at,
             Self::TurnQueued { run } => run.created_at,
@@ -212,6 +265,17 @@ pub enum Effect {
         checkpoint_id: CheckpointId,
         run_id: RunId,
     },
+    /// Exécuteur unique de restauration (time travel), voie VCS.
+    Restore {
+        thread_id: ThreadId,
+        restore_id: RestoreId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint_id: Option<CheckpointId>,
+        run_ids: Vec<RunId>,
+        strategy: RestoreStrategy,
+        #[serde(default)]
+        restore_files: bool,
+    },
 }
 
 impl Effect {
@@ -223,6 +287,7 @@ impl Effect {
             Self::RespondPermission { .. } => "respondPermission",
             Self::CaptureCheckpoint { .. } => "captureCheckpoint",
             Self::Rollback { .. } => "rollback",
+            Self::Restore { .. } => "restore",
         }
     }
 
@@ -233,7 +298,8 @@ impl Effect {
             | Self::CancelRun { thread_id, .. }
             | Self::RespondPermission { thread_id, .. }
             | Self::CaptureCheckpoint { thread_id, .. }
-            | Self::Rollback { thread_id, .. } => *thread_id,
+            | Self::Rollback { thread_id, .. }
+            | Self::Restore { thread_id, .. } => *thread_id,
         }
     }
 
@@ -245,6 +311,9 @@ impl Effect {
             | Self::RespondPermission { run_id, .. }
             | Self::CaptureCheckpoint { run_id, .. }
             | Self::Rollback { run_id, .. } => *run_id,
+            // Une restauration cible plusieurs runs : on retient le premier
+            // (ou l'identifiant nil s'il n'y en a aucun) pour l'ordonnancement.
+            Self::Restore { run_ids, .. } => run_ids.first().copied().unwrap_or_else(RunId::nil),
         }
     }
 }
@@ -262,11 +331,26 @@ pub fn effects_for(events: &[Event]) -> Vec<Effect> {
             }),
             Event::RunCancelled {
                 thread_id, run_id, ..
-            } => effects.push(Effect::CancelRun {
+            } => {
+                effects.push(Effect::CancelRun {
+                    thread_id: *thread_id,
+                    run_id: *run_id,
+                });
+                effects.push(Effect::CaptureCheckpoint {
+                    thread_id: *thread_id,
+                    run_id: *run_id,
+                });
+            }
+            Event::RunCompleted {
+                thread_id, run_id, ..
+            }
+            | Event::RunFailed {
+                thread_id, run_id, ..
+            } => effects.push(Effect::CaptureCheckpoint {
                 thread_id: *thread_id,
                 run_id: *run_id,
             }),
-            Event::RunCompleted {
+            Event::RunInterrupted {
                 thread_id, run_id, ..
             } => effects.push(Effect::CaptureCheckpoint {
                 thread_id: *thread_id,
@@ -294,6 +378,22 @@ pub fn effects_for(events: &[Event]) -> Vec<Effect> {
                 checkpoint_id: *checkpoint_id,
                 run_id: *run_id,
             }),
+            Event::RestoreRequested {
+                thread_id,
+                restore_id,
+                checkpoint_id,
+                run_ids,
+                strategy,
+                restore_files,
+                ..
+            } => effects.push(Effect::Restore {
+                thread_id: *thread_id,
+                restore_id: *restore_id,
+                checkpoint_id: *checkpoint_id,
+                run_ids: run_ids.clone(),
+                strategy: *strategy,
+                restore_files: *restore_files,
+            }),
             Event::ThreadCreated { .. }
             | Event::ThreadUpdated { .. }
             | Event::ThreadOrganized { .. }
@@ -307,8 +407,8 @@ pub fn effects_for(events: &[Event]) -> Vec<Effect> {
             | Event::ThreadRewound { .. }
             | Event::RunStarted { .. }
             | Event::PermissionRequested { .. }
-            | Event::RunFailed { .. }
-            | Event::RunInterrupted { .. }
+            | Event::RestoreCompleted { .. }
+            | Event::RestoreFailed { .. }
             | Event::CheckpointRecorded { .. } => {}
         }
     }

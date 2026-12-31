@@ -1,6 +1,8 @@
 use super::*;
 use crate::keymap::{Action, Keymap};
-use crate::state::{FilePromptAction, FilePromptState, Focus, Overlay, PaletteMode, Panel};
+use crate::state::{
+    FileNav, FilePromptAction, FilePromptState, FileState, Focus, Overlay, PaletteMode, Panel,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -66,6 +68,7 @@ fn sample_app() -> App {
         archived: false,
         last_read_at: None,
         total_usage: None,
+        pending_restore: None,
         created_at: 0,
         updated_at: 0,
     };
@@ -416,6 +419,17 @@ fn slash_command_catalog_filters_and_resolves_aliases() {
     assert_eq!(
         commands::find_slash_command("réflexion").map(|command| command.name),
         Some("thinking")
+    );
+    let exit = commands::find_slash_command("exit").expect("commande /exit");
+    assert_eq!(exit.name, "exit");
+    assert_eq!(exit.action, commands::SlashAction::Command("quit"));
+    assert_eq!(
+        commands::find_slash_command("quit").map(|command| command.name),
+        Some("exit")
+    );
+    assert_eq!(
+        commands::find_slash_command("quit").map(|command| command.action),
+        Some(commands::SlashAction::Command("quit"))
     );
     assert!(commands::find_slash_command("nope").is_none());
 }
@@ -913,6 +927,33 @@ fn snapshots_new_screens() {
     });
     app.project_selection = 1;
     insta::assert_snapshot!("tui_overlay_projects", render_snapshot(&mut app));
+
+    // Panneau Diff avec beaucoup de fichiers : liste fenêtrée autour de la
+    // sélection, indicateurs de débordement et patch visible sans défilement.
+    use rucher_protocol::{DiffSummary, FileDiff, FileStatus};
+    app.overlay = Overlay::None;
+    app.panel = Panel::Diff;
+    app.focus = Focus::Panel;
+    app.diff.summary = Some(DiffSummary {
+        files: (0..12)
+            .map(|index| FileDiff {
+                path: format!("crates/tui/src/render/panels/module_{index:02}.rs"),
+                old_path: None,
+                status: FileStatus::Modified,
+                additions: 3,
+                deletions: 1,
+                binary: false,
+                patch: Some(format!(
+                    "@@ -12,7 +12,9 @@ fn exemple()\n contexte {index}\n-ancienne ligne\n+nouvelle ligne"
+                )),
+                truncated: false,
+            })
+            .collect(),
+        total_additions: 36,
+        total_deletions: 12,
+    });
+    app.diff.selected_file = 5;
+    insta::assert_snapshot!("tui_panel_diff_window", render_snapshot(&mut app));
 }
 
 #[test]
@@ -1062,11 +1103,14 @@ fn mouse_targets_diff_files_and_scope() {
         Some(PanelTarget::DiffFile(1))
     );
     let target = app.layout.panel_target_at(second.x, second.y).unwrap();
+    // Changer de fichier remet le défilement du patch à zéro.
+    app.diff.scroll = 6;
     assert_eq!(
         effects::apply_panel_target(&mut app, target),
         effects::PanelMouseAction::None
     );
     assert_eq!(app.diff.selected_file, 1);
+    assert_eq!(app.diff.scroll, 0);
 
     let scope = rect_for(&app, PanelTarget::DiffScope);
     assert_eq!(scope.y, inner.y);
@@ -1082,10 +1126,319 @@ fn mouse_targets_diff_files_and_scope() {
             .iter()
             .any(|(rect, target)| *target == PanelTarget::DiffFile(0) && rect.height == 0)
     );
+
+    // Le défilement du patch est indépendant de la liste et borné par le contenu.
     effects::scroll_diff_by(&mut app, 4);
     assert_eq!(app.diff.scroll, 4);
+    terminal
+        .draw(|frame| render::draw(frame, &mut app))
+        .unwrap();
+    assert_eq!(app.diff.scroll, 0, "patch court : défilement borné");
     effects::scroll_diff_by(&mut app, -10);
     assert_eq!(app.diff.scroll, 0);
+
+    // Avec un filtre, seules les cibles des fichiers visibles subsistent et une
+    // cible masquée n'est jamais appliquée.
+    app.diff.set_find(Some("main".to_owned()));
+    terminal
+        .draw(|frame| render::draw(frame, &mut app))
+        .unwrap();
+    let file_targets: Vec<_> = app
+        .layout
+        .panel_targets
+        .iter()
+        .filter(|(_, target)| matches!(target, PanelTarget::DiffFile(_)))
+        .map(|(_, target)| *target)
+        .collect();
+    assert_eq!(file_targets, vec![PanelTarget::DiffFile(1)]);
+    assert_eq!(
+        effects::apply_panel_target(&mut app, PanelTarget::DiffFile(0)),
+        effects::PanelMouseAction::None
+    );
+    assert_eq!(app.diff.selected_file, 1);
+}
+
+#[test]
+fn diff_selection_follows_visible_files_and_resets_patch_scroll() {
+    use crate::state::DiffState;
+    use rucher_protocol::{DiffSummary, FileDiff, FileStatus};
+
+    let file = |path: &str| FileDiff {
+        path: path.to_owned(),
+        old_path: None,
+        status: FileStatus::Modified,
+        additions: 1,
+        deletions: 0,
+        binary: false,
+        patch: Some("@@ -1 +1 @@\n-avant\n+après".to_owned()),
+        truncated: false,
+    };
+    let mut state = DiffState::default();
+    state.set_summary(DiffSummary {
+        files: vec![
+            file("src/lib.rs"),
+            file("docs/guide.md"),
+            file("src/main.rs"),
+        ],
+        total_additions: 3,
+        total_deletions: 3,
+    });
+    assert_eq!(state.selected_file, 0);
+    assert_eq!(state.visible_indices(), vec![0, 1, 2]);
+
+    // La navigation parcourt les fichiers visibles.
+    assert!(state.move_selection(true));
+    assert_eq!(state.selected_file, 1);
+    state.scroll = 12;
+    // Changer de fichier repart du début du patch.
+    assert!(state.move_selection(true));
+    assert_eq!(state.selected_file, 2);
+    assert_eq!(state.scroll, 0);
+    // Borne de liste : la sélection ne bouge plus.
+    assert!(!state.move_selection(true));
+    assert_eq!(state.selected_file, 2);
+    assert!(state.move_selection(false));
+    assert_eq!(state.selected_file, 1);
+
+    // Un filtre qui masque la sélection la recale sur le premier fichier visible.
+    state.set_find(Some("lib".to_owned()));
+    assert_eq!(state.visible_indices(), vec![0]);
+    assert_eq!(state.selected_file, 0);
+    assert!(state.selected_file_entry().is_some());
+
+    // Un fichier masqué ne peut pas être sélectionné (cible souris obsolète).
+    assert!(!state.select_file(2));
+    assert_eq!(state.selected_file, 0);
+
+    // Filtre sans résultat : aucune sélection valide.
+    state.set_find(Some("zzz".to_owned()));
+    assert!(state.visible_indices().is_empty());
+    assert_eq!(state.selected_file, 0);
+    assert!(state.selected_file_entry().is_none());
+
+    // Filtre vidé : tous les fichiers redeviennent visibles.
+    state.set_find(None);
+    assert_eq!(state.visible_indices(), vec![0, 1, 2]);
+
+    // Un rechargement conserve le fichier sélectionné s'il existe encore.
+    state.select_file(2);
+    state.set_summary(DiffSummary {
+        files: vec![file("docs/guide.md"), file("src/main.rs")],
+        total_additions: 2,
+        total_deletions: 0,
+    });
+    assert_eq!(state.selected_file, 1);
+    state.set_summary(DiffSummary {
+        files: vec![file("autre.rs")],
+        total_additions: 1,
+        total_deletions: 0,
+    });
+    assert_eq!(state.selected_file, 0);
+}
+
+#[test]
+fn diff_state_keeps_commit_hash_and_reload_target() {
+    use crate::state::{DiffReload, DiffState};
+    use rucher_protocol::{CheckpointId, DiffScope};
+
+    let mut state = DiffState::default();
+    assert_eq!(
+        state.reload_target(),
+        DiffReload::Scope(DiffScope::Uncommitted)
+    );
+
+    // Le commit affiché est mémorisé : `r` recharge ce commit précis.
+    state.scope = DiffScope::Commit;
+    state.commit = Some("4f2c1d9a8b7e6f5a".to_owned());
+    assert_eq!(
+        state.reload_target(),
+        DiffReload::Commit("4f2c1d9a8b7e6f5a".to_owned())
+    );
+
+    // Sans hash mémorisé, le rechargement repasse par la liste des commits.
+    state.commit = None;
+    assert_eq!(state.reload_target(), DiffReload::Commits);
+    state.commit = Some(String::new());
+    assert_eq!(state.reload_target(), DiffReload::Commits);
+
+    // Un diff de checkpoint garde son contexte au rechargement.
+    let checkpoint = CheckpointId::new();
+    state.checkpoint = Some(checkpoint);
+    assert_eq!(state.reload_target(), DiffReload::Checkpoint(checkpoint));
+}
+
+#[test]
+fn next_diff_scope_skips_turn_without_checkpoint() {
+    use crate::state::{DiffScopeStep, next_diff_scope};
+    use rucher_protocol::DiffScope;
+
+    assert_eq!(
+        next_diff_scope(DiffScope::Uncommitted, true),
+        DiffScopeStep {
+            scope: DiffScope::Turn,
+            skipped: None
+        }
+    );
+    // Sans checkpoint, « dernier tour » est sauté sans bloquer le cycle.
+    assert_eq!(
+        next_diff_scope(DiffScope::Uncommitted, false),
+        DiffScopeStep {
+            scope: DiffScope::Branch,
+            skipped: Some(DiffScope::Turn)
+        }
+    );
+    assert_eq!(
+        next_diff_scope(DiffScope::Turn, true).scope,
+        DiffScope::Branch
+    );
+    assert_eq!(
+        next_diff_scope(DiffScope::Branch, false).scope,
+        DiffScope::Commit
+    );
+    // Le cycle repart toujours du diff non commité après un commit.
+    assert_eq!(
+        next_diff_scope(DiffScope::Commit, false),
+        DiffScopeStep {
+            scope: DiffScope::Uncommitted,
+            skipped: None
+        }
+    );
+}
+
+#[test]
+fn diff_panel_keeps_selected_patch_visible_with_many_files() {
+    use crate::state::PanelTarget;
+    use rucher_protocol::{DiffSummary, FileDiff, FileStatus};
+
+    let mut app = rich_app();
+    let files: Vec<FileDiff> = (0..40)
+        .map(|index| FileDiff {
+            path: format!("src/module_{index:02}.rs"),
+            old_path: None,
+            status: FileStatus::Modified,
+            additions: 1,
+            deletions: 1,
+            binary: false,
+            patch: Some(format!("@@ -1 +1 @@\n-avant {index}\n+après {index}")),
+            truncated: false,
+        })
+        .collect();
+    app.diff.summary = Some(DiffSummary {
+        files,
+        total_additions: 40,
+        total_deletions: 40,
+    });
+    app.diff.selected_file = 20;
+    app.panel = Panel::Diff;
+    app.focus = Focus::Panel;
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    terminal
+        .draw(|frame| render::draw(frame, &mut app))
+        .unwrap();
+    let inner = app.layout.panel_inner.expect("zone interne du panneau");
+    let text = rendered_text(&terminal);
+
+    // La liste est bornée : le patch du fichier sélectionné est visible sans
+    // défilement, sous la liste.
+    assert_eq!(app.diff.scroll, 0);
+    assert!(
+        text.contains("+après 20"),
+        "patch du fichier sélectionné visible:\n{text}"
+    );
+    let file_rects: Vec<_> = app
+        .layout
+        .panel_targets
+        .iter()
+        .filter(|(_, target)| matches!(target, PanelTarget::DiffFile(_)))
+        .map(|(rect, target)| (*rect, *target))
+        .collect();
+    assert!(file_rects.len() <= 8, "liste bornée : {file_rects:?}");
+    let selected_rect = file_rects
+        .iter()
+        .find(|(_, target)| *target == PanelTarget::DiffFile(20))
+        .map(|(rect, _)| *rect)
+        .expect("fichier sélectionné dans la fenêtre");
+    assert!(selected_rect.y >= inner.y && selected_rect.bottom() <= inner.bottom());
+    let list_bottom = file_rects
+        .iter()
+        .map(|(rect, _)| rect.bottom())
+        .max()
+        .unwrap_or(inner.y);
+    assert!(
+        list_bottom < inner.bottom(),
+        "le patch doit disposer d'une zone sous la liste"
+    );
+    // Indicateurs discrets de débordement.
+    assert!(
+        text.contains('↑') || text.contains('↓'),
+        "snapshot:\n{text}"
+    );
+
+    // La molette fait défiler le patch, pas la liste : la sélection reste visible.
+    effects::handle_panel_scroll(&mut app, 3);
+    terminal
+        .draw(|frame| render::draw(frame, &mut app))
+        .unwrap();
+    let selected_rect = app
+        .layout
+        .panel_targets
+        .iter()
+        .find(|(_, target)| *target == PanelTarget::DiffFile(20))
+        .map(|(rect, _)| *rect)
+        .expect("fichier sélectionné toujours listé");
+    assert!(selected_rect.y >= inner.y && selected_rect.bottom() <= inner.bottom());
+
+    // Panneau étroit et peu haut : la liste se réduit, la sélection reste dans
+    // la fenêtre et le rendu ne déborde pas.
+    let mut narrow = Terminal::new(TestBackend::new(76, 18)).unwrap();
+    narrow.draw(|frame| render::draw(frame, &mut app)).unwrap();
+    let narrow_inner = app.layout.panel_inner.expect("zone interne du panneau");
+    let narrow_selected = app
+        .layout
+        .panel_targets
+        .iter()
+        .find(|(_, target)| *target == PanelTarget::DiffFile(20))
+        .map(|(rect, _)| *rect)
+        .expect("fichier sélectionné listé dans le panneau étroit");
+    assert!(
+        narrow_selected.y >= narrow_inner.y && narrow_selected.bottom() <= narrow_inner.bottom(),
+        "rect {narrow_selected:?} hors de {narrow_inner:?}"
+    );
+    assert!(rendered_text(&narrow).contains("non commité"));
+}
+
+#[test]
+fn diff_panel_reports_filter_without_match() {
+    use rucher_protocol::DiffSummary;
+
+    let mut app = rich_app();
+    app.diff.summary = Some(DiffSummary {
+        files: app.diff.summary.take().unwrap().files,
+        total_additions: 2,
+        total_deletions: 1,
+    });
+    app.diff.set_find(Some("introuvable".to_owned()));
+    app.panel = Panel::Diff;
+    app.focus = Focus::Panel;
+
+    let snapshot = render_snapshot(&mut app);
+    assert!(
+        snapshot.contains("Aucun fichier ne correspond au filtre"),
+        "snapshot:\n{snapshot}"
+    );
+    assert!(snapshot.contains("0/1 fichiers"), "snapshot:\n{snapshot}");
+}
+
+#[test]
+fn selected_project_git_flag_drives_git_operations() {
+    let mut app = sample_app();
+    assert!(app.selected_project_is_git());
+    app.projects[0].is_git = false;
+    assert!(!app.selected_project_is_git());
+    // Projet introuvable : le serveur reste seul juge.
+    app.projects.clear();
+    assert!(app.selected_project_is_git());
 }
 
 #[test]
@@ -1118,28 +1471,38 @@ fn mouse_targets_file_entries_and_scrolls_content() {
     terminal
         .draw(|frame| render::draw(frame, &mut app))
         .unwrap();
+    // À la racine (`dir = None`), `Répertoire racine` occupe la ligne 0,
+    // `src` la ligne 1 et `README.md` la ligne 2.
+    let root = app
+        .layout
+        .panel_targets
+        .iter()
+        .find(|(_, target)| *target == PanelTarget::FilesEntry(0))
+        .map(|(rect, _)| *rect)
+        .expect("cible de la racine");
     let readme = app
         .layout
         .panel_targets
         .iter()
-        .find(|(_, target)| *target == PanelTarget::FilesEntry(1))
+        .find(|(_, target)| *target == PanelTarget::FilesEntry(2))
         .map(|(rect, _)| *rect)
         .expect("cible du fichier README");
+    assert!(root.y < readme.y);
     assert_eq!(
         app.layout.panel_target_at(readme.x, readme.y),
-        Some(PanelTarget::FilesEntry(1))
+        Some(PanelTarget::FilesEntry(2))
     );
     let target = app.layout.panel_target_at(readme.x, readme.y).unwrap();
     assert_eq!(
         effects::apply_panel_target(&mut app, target),
-        effects::PanelMouseAction::OpenFile(1)
+        effects::PanelMouseAction::OpenFile(2)
     );
-    assert_eq!(app.files.selected, 1);
+    assert_eq!(app.files.selected, 2);
 
     effects::handle_panel_scroll(&mut app, -3);
-    assert_eq!(app.files.selected, 0);
-    effects::handle_panel_scroll(&mut app, 3);
     assert_eq!(app.files.selected, 1);
+    effects::handle_panel_scroll(&mut app, 3);
+    assert_eq!(app.files.selected, 2);
 
     app.files.path = Some("README.md".to_owned());
     app.files.content = Some(FileContent {
@@ -1156,6 +1519,120 @@ fn mouse_targets_file_entries_and_scrolls_content() {
     assert_eq!(app.files.scroll, 2);
     effects::handle_panel_scroll(&mut app, -10);
     assert_eq!(app.files.scroll, 0);
+}
+
+#[test]
+fn file_state_navigation_helpers() {
+    use rucher_protocol::FileEntry;
+
+    fn entry(path: &str) -> FileEntry {
+        FileEntry {
+            name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+            path: path.to_owned(),
+            is_dir: false,
+            size: 0,
+            ignored: false,
+        }
+    }
+
+    let mut files = FileState {
+        entries: vec![entry("src/lib.rs"), entry("README.md")],
+        ..Default::default()
+    };
+
+    // Racine : seul `Répertoire racine` est proposé.
+    assert_eq!(files.dir, None);
+    assert_eq!(files.parent_dir(), None);
+    assert!(!files.has_parent());
+    assert_eq!(files.nav_count(), 1);
+    assert_eq!(files.nav_entry(0), Some(FileNav::Root));
+    assert_eq!(FileNav::Root.label(), "Répertoire racine");
+    assert_eq!(files.nav_entry(1), None);
+    assert_eq!(files.total_rows(), 3);
+    assert_eq!(files.entry_at(0), None);
+    assert_eq!(
+        files.entry_at(1).map(|entry| entry.path.as_str()),
+        Some("src/lib.rs")
+    );
+    assert_eq!(
+        files.entry_at(2).map(|entry| entry.path.as_str()),
+        Some("README.md")
+    );
+    assert_eq!(files.entry_at(3), None);
+    files.selected = 0;
+    assert_eq!(files.selected_entry(), None);
+    files.selected = 2;
+    assert_eq!(
+        files.selected_entry().map(|entry| entry.path.as_str()),
+        Some("README.md")
+    );
+
+    // Répertoire vide : assimilé à la racine.
+    files.dir = Some(String::new());
+    assert_eq!(files.parent_dir(), None);
+    assert_eq!(files.nav_count(), 1);
+
+    // Premier niveau : le parent est la racine (`Some("")`).
+    files.dir = Some("src".to_owned());
+    assert_eq!(files.parent_dir().as_deref(), Some(""));
+    assert!(files.has_parent());
+    assert_eq!(files.nav_count(), 2);
+    assert_eq!(files.nav_entry(1), Some(FileNav::Parent));
+    assert_eq!(FileNav::Parent.label(), "Répertoire précédent");
+    assert_eq!(files.total_rows(), 4);
+    assert_eq!(files.entry_at(1), None);
+    assert_eq!(
+        files.entry_at(2).map(|entry| entry.path.as_str()),
+        Some("src/lib.rs")
+    );
+    files.selected = 1;
+    assert_eq!(files.selected_entry(), None);
+
+    // Sous-dossier : le parent est le dossier précédent.
+    files.dir = Some("src/sub".to_owned());
+    assert_eq!(files.parent_dir().as_deref(), Some("src"));
+    assert_eq!(files.nav_count(), 2);
+}
+
+#[test]
+fn files_panel_lists_navigation_entries_at_top() {
+    use rucher_protocol::FileEntry;
+
+    let mut app = rich_app();
+    app.files = Default::default();
+    app.files.entries = vec![FileEntry {
+        name: "lib.rs".to_owned(),
+        path: "src/sub/lib.rs".to_owned(),
+        is_dir: false,
+        size: 0,
+        ignored: false,
+    }];
+    app.files.dir = Some("src/sub".to_owned());
+    app.panel = Panel::Files;
+    app.focus = Focus::Panel;
+
+    let snapshot = render_snapshot(&mut app);
+    let root = snapshot
+        .find("Répertoire racine")
+        .expect("entrée racine en tête de liste");
+    let parent = snapshot
+        .find("Répertoire précédent")
+        .expect("entrée parent en tête de liste");
+    let file = snapshot.find("src/sub/lib.rs").expect("fichier listé");
+    assert!(root < parent, "snapshot:\n{snapshot}");
+    assert!(parent < file, "snapshot:\n{snapshot}");
+
+    // À la racine, `Répertoire précédent` n'apparaît pas.
+    app.files.dir = None;
+    let snapshot = render_snapshot(&mut app);
+    assert!(
+        snapshot.contains("Répertoire racine"),
+        "snapshot:\n{snapshot}"
+    );
+    assert!(
+        !snapshot.contains("Répertoire précédent"),
+        "snapshot:\n{snapshot}"
+    );
 }
 
 #[test]
@@ -1248,6 +1725,266 @@ fn mouse_targets_activity_tabs_and_entries() {
     assert_eq!(app.activity.selected, 2);
     effects::handle_panel_scroll(&mut app, -3);
     assert_eq!(app.activity.selected, 1);
+
+    // Une cible devenue obsolète (entrée masquée par le filtre) n'active rien.
+    app.activity.filter = ActivityFilter::Tools;
+    assert_eq!(
+        effects::apply_panel_target(&mut app, PanelTarget::ActivityEntry(2)),
+        effects::PanelMouseAction::None
+    );
+    assert_eq!(app.activity.selected, 0);
+}
+
+#[test]
+fn activity_icons_and_glyphs_are_single_width() {
+    use unicode_width::UnicodeWidthStr;
+    for glyph in ["▎", "⚙", "✕", "⚠", "✓", "◆", "●", "✦", "•", "…", "─", "↵"]
+    {
+        assert_eq!(
+            UnicodeWidthStr::width(glyph),
+            1,
+            "le glyphe {glyph} doit occuper une colonne"
+        );
+    }
+}
+
+#[test]
+fn activity_panel_keeps_selection_visible_while_navigating() {
+    use crate::state::PanelTarget;
+    use rucher_protocol::{ActivityEntry, ActivityKind};
+
+    let mut app = rich_app();
+    let thread_id = app.threads[0].id;
+    app.activity.entries = (0..60)
+        .map(|index| ActivityEntry {
+            id: index as i64 + 1000,
+            thread_id: Some(thread_id),
+            run_id: None,
+            kind: ActivityKind::Tool,
+            message: format!("outil {index} sur src/fichier_{index}.rs"),
+            created_at: index as i64,
+        })
+        .collect();
+    app.activity.selected = 0;
+    app.panel = Panel::Activity;
+    app.focus = Focus::Panel;
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    terminal
+        .draw(|frame| render::draw(frame, &mut app))
+        .unwrap();
+    let inner = app.layout.panel_inner.expect("zone interne du panneau");
+    let selected_rect = |app: &App| {
+        app.layout
+            .panel_targets
+            .iter()
+            .find(|(_, target)| *target == PanelTarget::ActivityEntry(app.activity.selected))
+            .map(|(rect, _)| *rect)
+            .unwrap_or_else(|| panic!("entrée {} sans cible", app.activity.selected))
+    };
+
+    // La molette descend d'une entrée à la fois : la sélection reste visible.
+    for expected in 1..60 {
+        effects::handle_panel_scroll(&mut app, 3);
+        assert_eq!(app.activity.selected, expected);
+        terminal
+            .draw(|frame| render::draw(frame, &mut app))
+            .unwrap();
+        let rect = selected_rect(&app);
+        assert!(
+            rect.y >= inner.y && rect.bottom() <= inner.bottom(),
+            "entrée {expected} hors du panneau (rect {rect:?}, zone {inner:?})"
+        );
+    }
+    assert!(app.activity.scroll > 0, "la liste doit avoir défilée");
+    assert!(rendered_text(&terminal).contains("src/fichier_59.rs"));
+
+    // Remontée : la sélection reste visible et le défilement suit.
+    for _ in 0..59 {
+        effects::handle_panel_scroll(&mut app, -3);
+        terminal
+            .draw(|frame| render::draw(frame, &mut app))
+            .unwrap();
+        let rect = selected_rect(&app);
+        assert!(rect.y >= inner.y && rect.bottom() <= inner.bottom());
+    }
+    assert_eq!(app.activity.selected, 0);
+    assert_eq!(app.activity.scroll, 0);
+}
+
+#[test]
+fn activity_selection_is_normalized_after_filter_reload_and_push() {
+    use crate::state::{ActivityFilter, ActivityState};
+    use rucher_protocol::{ActivityEntry, ActivityKind};
+
+    let thread_id = ThreadId::new();
+    let entry = |id: i64, kind: ActivityKind| ActivityEntry {
+        id,
+        thread_id: Some(thread_id),
+        run_id: None,
+        kind,
+        message: format!("entrée {id}"),
+        created_at: id,
+    };
+
+    let mut state = ActivityState::default();
+    state.set_entries(vec![
+        entry(1, ActivityKind::Tool),
+        entry(2, ActivityKind::Error),
+        entry(3, ActivityKind::Checkpoint),
+        entry(4, ActivityKind::ProviderStderr),
+    ]);
+    // Au chargement, la plus récente entrée visible est sélectionnée.
+    assert_eq!(state.selected, 3);
+
+    // Changement de filtre : une sélection masquée est recalée sur la première visible.
+    state.filter = ActivityFilter::Tools;
+    state.normalize_selection();
+    assert_eq!(state.selected, 0);
+    state.filter = ActivityFilter::Errors;
+    state.normalize_selection();
+    assert_eq!(state.selected, 1);
+    assert!(state.selected_entry().is_some());
+
+    // Ajout en queue de liste : la sélection suit si elle y était déjà.
+    state.filter = ActivityFilter::All;
+    state.selected = 3;
+    state.push(entry(5, ActivityKind::Tool));
+    assert_eq!(state.selected, 4);
+
+    // Ajout alors que l'utilisateur a quitté la queue : la sélection ne bouge pas.
+    state.selected = 1;
+    state.push(entry(6, ActivityKind::Info));
+    assert_eq!(state.selected, 1);
+
+    // Rechargement : l'entrée sélectionnée est conservée si elle existe encore.
+    state.selected = 5; // entrée 6
+    state.set_entries(vec![
+        entry(2, ActivityKind::Error),
+        entry(6, ActivityKind::Info),
+        entry(7, ActivityKind::Tool),
+    ]);
+    assert_eq!(state.selected, 1);
+
+    // Sinon, la plus récente entrée visible est sélectionnée.
+    state.set_entries(vec![entry(10, ActivityKind::Tool)]);
+    assert_eq!(state.selected, 0);
+
+    // Une sélection hors bornes ne casse rien.
+    state.selected = 99;
+    state.normalize_selection();
+    assert_eq!(state.selected, 0);
+}
+
+#[test]
+fn activity_errors_filter_includes_provider_stderr() {
+    use crate::state::{ActivityFilter, PanelTarget};
+    use rucher_protocol::{ActivityEntry, ActivityKind};
+
+    let mut app = rich_app();
+    let thread_id = app.threads[0].id;
+    app.activity.entries = vec![
+        ActivityEntry {
+            id: 1,
+            thread_id: Some(thread_id),
+            run_id: None,
+            kind: ActivityKind::Tool,
+            message: "outil lecture".to_owned(),
+            created_at: 1,
+        },
+        ActivityEntry {
+            id: 2,
+            thread_id: Some(thread_id),
+            run_id: None,
+            kind: ActivityKind::ProviderStderr,
+            message: "provider: sortie d'erreur".to_owned(),
+            created_at: 2,
+        },
+    ];
+    app.activity.filter = ActivityFilter::Errors;
+    app.panel = Panel::Activity;
+    app.focus = Focus::Panel;
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    terminal
+        .draw(|frame| render::draw(frame, &mut app))
+        .unwrap();
+
+    // Le filtre Erreurs couvre `Error` et `ProviderStderr`.
+    assert_eq!(app.activity.filter.count(&app.activity.entries), 1);
+    assert_eq!(app.activity.selected, 1);
+    let entries: Vec<_> = app
+        .layout
+        .panel_targets
+        .iter()
+        .filter(|(_, target)| matches!(target, PanelTarget::ActivityEntry(_)))
+        .map(|(_, target)| *target)
+        .collect();
+    assert_eq!(entries, vec![PanelTarget::ActivityEntry(1)]);
+    assert!(rendered_text(&terminal).contains("provider:"));
+}
+
+#[test]
+fn activity_messages_are_cleaned_and_wrapped_inside_the_panel() {
+    use crate::state::PanelTarget;
+    use rucher_protocol::{ActivityEntry, ActivityKind};
+
+    let mut app = rich_app();
+    let thread_id = app.threads[0].id;
+    app.activity.entries = vec![
+        ActivityEntry {
+            id: 1,
+            thread_id: Some(thread_id),
+            run_id: None,
+            kind: ActivityKind::Tool,
+            message: "première ligne\nseconde ligne\tavec tabulation".to_owned(),
+            created_at: 1,
+        },
+        ActivityEntry {
+            id: 2,
+            thread_id: Some(thread_id),
+            run_id: None,
+            kind: ActivityKind::Error,
+            message: format!("mot très long {} fin", "x".repeat(200)),
+            created_at: 2,
+        },
+    ];
+    app.activity.selected = 0;
+    app.panel = Panel::Activity;
+    app.focus = Focus::Panel;
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    terminal
+        .draw(|frame| render::draw(frame, &mut app))
+        .unwrap();
+    let inner = app.layout.panel_inner.expect("zone interne du panneau");
+    let text = rendered_text(&terminal);
+
+    // Les retours à la ligne internes sont nettoyés (un message brut aurait collé
+    // « première ligne » et « seconde ligne » sans espace).
+    assert!(text.contains("première ligne seconde"));
+    assert!(text.contains("ligne avec tabulation"));
+    assert!(!text.contains('\n'));
+    assert!(!text.contains('\t'));
+
+    // Chaque entrée tient dans le panneau, sur au plus trois lignes, et les
+    // cibles cliquables restent contiguës.
+    let rects: Vec<_> = app
+        .layout
+        .panel_targets
+        .iter()
+        .filter(|(_, target)| matches!(target, PanelTarget::ActivityEntry(_)))
+        .map(|(rect, _)| *rect)
+        .collect();
+    assert_eq!(rects.len(), 2);
+    for rect in &rects {
+        assert!(rect.height >= 1 && rect.height <= 3, "rect {rect:?}");
+        assert!(rect.x >= inner.x && rect.right() <= inner.right());
+        assert!(rect.y >= inner.y && rect.bottom() <= inner.bottom());
+    }
+    assert_eq!(rects[1].y, rects[0].y + rects[0].height);
+    // Le message trop long est tronqué proprement.
+    assert!(text.contains('…'));
 }
 
 #[test]
@@ -1313,7 +2050,7 @@ fn rendered_selection_extracts_transcript_and_composer_text() {
 }
 
 #[test]
-fn ctrl_c_copies_active_selection_instead_of_quitting() {
+fn ctrl_c_copies_active_selection_and_never_quits() {
     use crate::selection::{CellPos, RenderedRow, RenderedTextArea, SelectionArea, TextSelection};
     use ratatui::layout::Rect;
 
@@ -1346,12 +2083,12 @@ fn ctrl_c_copies_active_selection_instead_of_quitting() {
         &mut app,
         crate::update::Action::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
     );
-    assert!(app.quit);
+    assert!(!app.quit);
     assert!(effects.is_empty());
 }
 
 #[test]
-fn ctrl_c_with_click_without_selection_quits() {
+fn ctrl_c_with_click_without_selection_does_not_quit() {
     use crate::selection::{CellPos, RenderedRow, RenderedTextArea, SelectionArea, TextSelection};
     use ratatui::layout::Rect;
 
@@ -1373,8 +2110,24 @@ fn ctrl_c_with_click_without_selection_quits() {
         &mut app,
         crate::update::Action::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
     );
-    assert!(app.quit);
+    assert!(!app.quit);
     assert!(effects.is_empty());
+}
+
+#[test]
+fn ctrl_c_copies_composer_text_without_selection_and_never_quits() {
+    let mut app = sample_app();
+    app.focus = Focus::Composer;
+    app.composer.set_text("brouillon à copier");
+    let effects = crate::update::reduce(
+        &mut app,
+        crate::update::Action::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+    );
+    assert!(!app.quit);
+    assert!(matches!(
+        effects.as_slice(),
+        [crate::update::Effect::CopyText(text)] if text == "brouillon à copier"
+    ));
 }
 
 #[test]

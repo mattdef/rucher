@@ -284,6 +284,25 @@ pub(super) async fn dispatch(
             } else {
                 None
             };
+            // Baseline du worktree, pour restaurer avant le premier tour.
+            // Sans worktree mais avec un projet Git, baseline sur le dépôt
+            // projet (best-effort, même logique).
+            if let Some(worktree_info) = &worktree
+                && let Err(err) = state
+                    .vcs
+                    .capture_baseline(Path::new(&worktree_info.path), thread_id)
+                    .await
+            {
+                tracing::warn!(%thread_id, error = %err, "baseline capture failed (thread creation continues)");
+            } else if worktree.is_none()
+                && project.is_git
+                && let Err(err) = state
+                    .vcs
+                    .capture_baseline(Path::new(&project.path), thread_id)
+                    .await
+            {
+                tracing::warn!(%thread_id, error = %err, "baseline capture failed (thread creation continues)");
+            }
             let config = rucher_core::ThreadConfig {
                 project_id: params.project_id,
                 title: params
@@ -399,24 +418,26 @@ pub(super) async fn dispatch(
             let detail = thread_detail(state, params.thread_id).await?;
             // Capacité lue sur le provider courant du registre (le booléen stocké
             // dans ThreadConfig peut être obsolète après un changement de provider).
-            // Garde orchestrateur : pas de rollback conversationnel natif pour un
-            // thread piloté par un agent délégant (un run = plusieurs tours provider).
+            // `decide` tranche Native/Handoff : sans rollback conversationnel
+            // natif (ou avec un agent délégant), restauration Handoff acceptée
+            // au lieu d'être refusée. La réponse n'arrive qu'après exécution.
             let conversation_rollback = state
                 .registry
                 .get(&detail.summary.provider_id)
-                .is_some_and(|provider| provider.info().capabilities.conversation_rollback)
-                && !agent_delegates(state, detail.summary.agent_id.as_deref());
+                .is_some_and(|provider| provider.info().capabilities.conversation_rollback);
+            let delegates = agent_delegates(state, detail.summary.agent_id.as_deref());
             state
                 .orchestrator
-                .rollback(
+                .restore_checkpoint_wait(
                     params.thread_id,
                     params.checkpoint_id,
                     conversation_rollback,
+                    delegates,
                 )
                 .await
                 .map_err(orchestrator_error)?;
             let detail = thread_detail(state, params.thread_id).await?;
-            to_value(&detail.summary)
+            to_value(&detail)
         }
         Method::ThreadArchive => {
             check_scopes(scopes, Scopes::OPERATE)?;
@@ -426,26 +447,75 @@ pub(super) async fn dispatch(
             // aussi les threads déjà archivés ou avec une file en attente,
             // pas seulement ceux avec un run actif.
             ensure_thread_idle(&detail)?;
-            if detail.summary.worktree.is_some() {
-                let project = state
-                    .store
-                    .get_project(detail.summary.project_id)
-                    .await
-                    .map_err(store_error)?
-                    .ok_or_else(|| {
-                        protocol_error(ErrorCode::NotFound, "projet du thread introuvable")
-                    })?;
-                state
-                    .vcs
-                    .remove_worktree(&project, params.thread_id, params.force)
-                    .await
-                    .map_err(vcs_error)?;
-            }
+            // Commit domaine D'ABORD : l'acteur est l'autorité finale (une
+            // restauration soumise entre la validation ci-dessus et cet
+            // appel fait refuser `decide` sans qu'aucun filesystem n'ait été
+            // touché). Le nettoyage filesystem suit, en best-effort : un
+            // échec laisse un worktree orphelin loggé, jamais un thread
+            // actif sans worktree.
             state
                 .orchestrator
                 .archive_thread(params.thread_id)
                 .await
                 .map_err(orchestrator_error)?;
+            // Nettoyage filesystem : le worktree lui-même seulement s'il
+            // existe, mais les refs `refs/rucher/...` et la baseline sont
+            // aussi purgées pour un thread sans worktree d'un projet Git
+            // (dépôt projet).
+            match state.store.get_project(detail.summary.project_id).await {
+                Ok(Some(project)) => {
+                    let has_worktree = detail.summary.worktree.is_some();
+                    if has_worktree || project.is_git {
+                        if has_worktree
+                            && let Err(err) = state
+                                .vcs
+                                .remove_worktree(&project, params.thread_id, params.force)
+                                .await
+                        {
+                            tracing::warn!(thread_id = %params.thread_id, error = %err, "failed to remove worktree after archive");
+                        }
+                        // Les refs du thread archivé ne servent plus :
+                        // suppression depuis le dépôt projet (les commits
+                        // restent joignables via le reflog/bundle si besoin).
+                        let project_path = Path::new(&project.path);
+                        for checkpoint in &detail.checkpoints {
+                            if let Err(err) = state
+                                .vcs
+                                .delete_checkpoint_ref(project_path, &checkpoint.git_ref)
+                                .await
+                            {
+                                tracing::warn!(git_ref = %checkpoint.git_ref, error = %err, "failed to delete archived checkpoint ref");
+                            }
+                        }
+                        if let Err(err) = state
+                            .vcs
+                            .delete_checkpoint_ref(
+                                project_path,
+                                &rucher_vcs::Vcs::baseline_ref(params.thread_id),
+                            )
+                            .await
+                        {
+                            tracing::warn!(thread_id = %params.thread_id, error = %err, "failed to delete archived baseline ref");
+                        }
+                        let safety_prefix = format!("refs/rucher/safety/{}/", params.thread_id);
+                        if let Err(err) = state
+                            .vcs
+                            .delete_refs_prefix(project_path, &safety_prefix)
+                            .await
+                        {
+                            tracing::warn!(thread_id = %params.thread_id, error = %err, "failed to delete archived safety refs");
+                        }
+                    }
+                }
+                Ok(None) => {
+                    if detail.summary.worktree.is_some() {
+                        tracing::warn!(thread_id = %params.thread_id, project_id = %detail.summary.project_id, "projet du thread introuvable après archivage; nettoyage ignoré");
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(thread_id = %params.thread_id, error = %err, "failed to load project after archive; cleanup skipped");
+                }
+            }
             state.terminals.close_thread(params.thread_id);
             let detail = thread_detail(state, params.thread_id).await?;
             to_value(&detail.summary)

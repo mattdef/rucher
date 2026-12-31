@@ -114,18 +114,26 @@ pub(super) async fn handle_review_comment_key(app: &mut App, key: KeyEvent, clie
 }
 
 pub(super) async fn handle_diff_find_key(app: &mut App, key: KeyEvent, client: &Client) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
-        KeyCode::Esc => app.overlay = Overlay::None,
-        KeyCode::Backspace => {
-            if let Some(find) = app.diff.find.as_mut() {
-                find.pop();
-            }
+        KeyCode::Esc => {
+            app.overlay = Overlay::None;
+            app.diff.set_find(app.diff.find.clone());
         }
+        KeyCode::Backspace => {
+            let mut find = app.diff.find.clone().unwrap_or_default();
+            find.pop();
+            app.diff.set_find(Some(find));
+        }
+        KeyCode::Char('u') if ctrl => app.diff.set_find(None),
         KeyCode::Char(ch) if is_text_input(key.modifiers) => {
-            app.diff.find.get_or_insert_with(String::new).push(ch);
+            let mut find = app.diff.find.clone().unwrap_or_default();
+            find.push(ch);
+            app.diff.set_find(Some(find));
         }
         KeyCode::Enter => {
             app.overlay = Overlay::None;
+            app.diff.set_find(app.diff.find.clone());
         }
         _ => {}
     }

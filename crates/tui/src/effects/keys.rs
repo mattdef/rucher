@@ -1,6 +1,17 @@
 use super::*;
 
 pub(super) async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
+    // Copie avant tout le reste (par sécurité si le reducer délègue) : ne quitte jamais.
+    if app.keymap.matches(Action::Copy, key) {
+        if let Some(text) = app.selected_text() {
+            copy_to_clipboard(app, &text, "Sélection copiée");
+        } else if app.focus == Focus::Composer {
+            copy_composer(app);
+        } else {
+            app.info("Rien à copier");
+        }
+        return;
+    }
     if app.keymap.matches(Action::Quit, key) {
         app.quit = true;
         return;
@@ -106,6 +117,7 @@ pub(super) async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
         } else {
             Focus::Panel
         };
+        ensure_diff_loaded(app, client).await;
         return;
     }
     if app.keymap.matches(Action::NextPanel, key) {
@@ -115,6 +127,7 @@ pub(super) async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
         } else {
             Focus::Panel
         };
+        ensure_diff_loaded(app, client).await;
         return;
     }
     if app.keymap.matches(Action::FocusSidebar, key) {
@@ -135,6 +148,7 @@ pub(super) async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
             app.panel = Panel::Diff;
         }
         app.focus = Focus::Panel;
+        ensure_diff_loaded(app, client).await;
         return;
     }
     if app.keymap.matches(Action::Fork, key) {

@@ -206,8 +206,10 @@ enabled = true
   (`~/.gemini/antigravity-cli/updater/update.lock`) ; mettre à jour `agy` manuellement entre
   deux sessions. Logs ACP côté agent : `~/.gemini/antigravity-cli/log/acp-*.log`.
 - **Limites & conformité** :
-  - `conversation_rollback = false` : `thread.rewind` fonctionne par reconstruction de contexte
-    (handoff) ; le rollback conversationnel de checkpoint est refusé. Le handoff texte borné
+  - `conversation_rollback = false` : `thread.rewind` **et** `thread.rollback` fonctionnent
+    par reconstruction de contexte (handoff, session provider invalidée) ; seul le rollback
+    conversationnel natif est indisponible, la restauration de checkpoint reste acceptée
+    (fichiers restaurés exactement, réponse RPC après exécution). Le handoff texte borné
     et le changement de provider passent par l'action explicite de l'utilisateur.
   - Pas d'élucidation de formulaire en v1 : une question posée par l'agent arrive dans le chat
     et se poursuit au tour suivant.
@@ -306,8 +308,8 @@ L'agent racine peut déléguer via des blocs exacts, **hors fence de code** :
   (à traiter comme des données, pas des instructions) ; un tour sans événement pendant
   **300 s** fait échouer le tour concerné.
 - **Limite rollback** : le rollback conversationnel natif est désactivé pour les threads
-  pilotés par un agent délégant (un run = plusieurs tours provider) ; le rewind par
-  reconstruction de contexte (handoff) reste disponible.
+  pilotés par un agent délégant (un run = plusieurs tours provider) ; rollback et rewind
+  passent alors par reconstruction de contexte (handoff), toujours acceptés.
 - La configuration `[agents.*]` est relue **au démarrage du serveur** (pas de
   rechargement à chaud) ; un run interrompu par l'arrêt du serveur n'est pas repris
   automatiquement (il est marqué interrompu au redémarrage).
@@ -364,6 +366,10 @@ Les réglages d'interface sont locaux au client, dans `~/.config/rucher/` (surch
   `newline = "shift+enter"`, `diff = "d"`.
   Par défaut `newline` est `shift+enter` (`Ctrl+Entrée` et `Alt+Entrée` fonctionnent aussi).
   Les noms d'actions sont listés dans l'aide (`?`) et dans `crates/tui/src/keymap.rs`.
+  Par défaut, aucune touche ne quitte l'application : on quitte via la commande slash
+  `/exit` (alias `/quit`) dans le composer. L'action `quit` reste personnalisable dans
+  `keybindings.toml` si une touche de sortie est souhaitée ; par défaut, `copy`
+  (`Ctrl+C`) copie la sélection active (ou le texte du composer au focus) sans quitter.
 - `theme.toml` : couleurs `accent`, `purple`, `success`, `warning`, `error`, `muted`, `border`,
   `user`, `assistant`, `text`, `surface`, `selected_bg`, `inline_code_bg` (noms de couleurs
   ou `#rrggbb`). `NO_COLOR` désactive les couleurs.

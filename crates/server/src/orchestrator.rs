@@ -1,15 +1,21 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
-use rucher_core::{Command, CommandContext, Event, ThreadConfig, ThreadState, decide, effects_for};
+use rucher_core::{
+    Command, CommandContext, Event, RestoreStrategy, ThreadConfig, ThreadState, decide, effects_for,
+};
 use rucher_protocol::{
-    ActivityKind, CheckpointId, Message, MessageAttachment, Notification, NotificationMethod,
-    PermissionDecision, PermissionId, PermissionResolved, QueueUpdated, RunCompleted, RunId,
-    RunStarted, RuntimeMode, SendMode, SubagentUpdated, ThreadDetail, ThreadId,
+    ActivityKind, CheckpointId, Message, MessageAttachment, MessageId, Notification,
+    NotificationMethod, PermissionDecision, PermissionId, PermissionResolved, QueueUpdated,
+    RestoreId, RunCompleted, RunId, RunStarted, RuntimeMode, SendMode, SubagentUpdated,
+    ThreadDetail, ThreadId,
 };
 use rucher_store::{CommitBatch, NewActivity, Store};
 use serde::Serialize;
 use tokio::sync::{broadcast, mpsc, oneshot};
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::error::OrchestratorError;
 use crate::now_ms;
@@ -40,10 +46,19 @@ enum ActorMessage {
 ///
 /// Un acquittement signifie « intention commitée » (événements + projections +
 /// outbox dans une transaction), pas « effet terminé ».
+/// Délai maximal d'attente d'une restauration par les handlers RPC.
+pub const RESTORE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Attenteurs de fin de restauration, par `restore_id` (notifiés par l'acteur
+/// sur `RestoreCompleted`/`RestoreFailed` ; l'acteur n'attend jamais).
+type RestoreWaiters =
+    Arc<std::sync::Mutex<HashMap<RestoreId, oneshot::Sender<Result<(), String>>>>>;
+
 #[derive(Debug, Clone)]
 pub struct Orchestrator {
     tx: mpsc::Sender<ActorMessage>,
     notifications: broadcast::Sender<Notification>,
+    restore_waiters: RestoreWaiters,
 }
 
 impl Orchestrator {
@@ -56,12 +71,18 @@ impl Orchestrator {
         // sans couper les clients WebSocket.
         let (notifications, _) = broadcast::channel(4096);
         let (tx, rx) = mpsc::channel(256);
+        let restore_waiters: RestoreWaiters = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let actor_store = store.clone();
         let actor_notifications = notifications.clone();
+        let actor_waiters = Arc::clone(&restore_waiters);
         tokio::spawn(async move {
-            run_actor(actor_store, states, actor_notifications, rx).await;
+            run_actor(actor_store, states, actor_notifications, actor_waiters, rx).await;
         });
-        Ok(Self { tx, notifications })
+        Ok(Self {
+            tx,
+            notifications,
+            restore_waiters,
+        })
     }
 
     /// Abonnement aux notifications JSON-RPC poussées aux clients.
@@ -223,13 +244,16 @@ impl Orchestrator {
     pub async fn rewind_thread(
         &self,
         thread_id: ThreadId,
-        from_message_id: rucher_protocol::MessageId,
+        from_message_id: MessageId,
         restore_files: bool,
     ) -> Result<SubmitOutcome, OrchestratorError> {
         self.submit(
             Some(thread_id),
-            Command::RewindThread {
+            Command::RestoreToMessage {
+                restore_id: RestoreId::new(),
                 from_message_id,
+                conversation_rollback: false,
+                agent_delegates: false,
                 restore_files,
             },
         )
@@ -307,6 +331,99 @@ impl Orchestrator {
         .await
     }
 
+    /// Restauration unifiée par checkpoint : soumet la demande, puis attend
+    /// sa fin (borne `RESTORE_TIMEOUT`) sans jamais bloquer l'acteur.
+    pub async fn restore_checkpoint_wait(
+        &self,
+        thread_id: ThreadId,
+        checkpoint_id: CheckpointId,
+        conversation_rollback: bool,
+        agent_delegates: bool,
+    ) -> Result<RestoreId, OrchestratorError> {
+        let restore_id = RestoreId::new();
+        let rx = self.register_restore_waiter(restore_id);
+        if let Err(err) = self
+            .submit(
+                Some(thread_id),
+                Command::RestoreCheckpoint {
+                    restore_id,
+                    checkpoint_id,
+                    conversation_rollback,
+                    agent_delegates,
+                },
+            )
+            .await
+        {
+            self.drop_restore_waiter(restore_id);
+            return Err(err);
+        }
+        self.await_restore(restore_id, rx).await?;
+        Ok(restore_id)
+    }
+
+    /// Variante « rewind » de `restore_checkpoint_wait`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn restore_to_message_wait(
+        &self,
+        thread_id: ThreadId,
+        from_message_id: MessageId,
+        conversation_rollback: bool,
+        agent_delegates: bool,
+        restore_files: bool,
+    ) -> Result<RestoreId, OrchestratorError> {
+        let restore_id = RestoreId::new();
+        let rx = self.register_restore_waiter(restore_id);
+        if let Err(err) = self
+            .submit(
+                Some(thread_id),
+                Command::RestoreToMessage {
+                    restore_id,
+                    from_message_id,
+                    conversation_rollback,
+                    agent_delegates,
+                    restore_files,
+                },
+            )
+            .await
+        {
+            self.drop_restore_waiter(restore_id);
+            return Err(err);
+        }
+        self.await_restore(restore_id, rx).await?;
+        Ok(restore_id)
+    }
+
+    fn register_restore_waiter(
+        &self,
+        restore_id: RestoreId,
+    ) -> oneshot::Receiver<Result<(), String>> {
+        let (tx, rx) = oneshot::channel();
+        crate::lock_mutex(&self.restore_waiters).insert(restore_id, tx);
+        rx
+    }
+
+    fn drop_restore_waiter(&self, restore_id: RestoreId) {
+        crate::lock_mutex(&self.restore_waiters).remove(&restore_id);
+    }
+
+    async fn await_restore(
+        &self,
+        restore_id: RestoreId,
+        rx: oneshot::Receiver<Result<(), String>>,
+    ) -> Result<(), OrchestratorError> {
+        match tokio::time::timeout(RESTORE_TIMEOUT, rx).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(message))) => Err(OrchestratorError::RestoreFailed(message)),
+            Ok(Err(_)) => Err(OrchestratorError::RestoreFailed(
+                "restauration interrompue".to_owned(),
+            )),
+            Err(_) => {
+                self.drop_restore_waiter(restore_id);
+                Err(OrchestratorError::RestoreTimeout)
+            }
+        }
+    }
+
     /// Commande interne venue d'un worker ou d'un runtime provider.
     pub async fn submit_internal(
         &self,
@@ -335,6 +452,7 @@ async fn run_actor(
     store: Store,
     mut states: HashMap<ThreadId, ThreadState>,
     notifications: broadcast::Sender<Notification>,
+    restore_waiters: RestoreWaiters,
     mut rx: mpsc::Receiver<ActorMessage>,
 ) {
     while let Some(message) = rx.recv().await {
@@ -344,8 +462,15 @@ async fn run_actor(
                 command,
                 reply,
             } => {
-                let result =
-                    handle_submit(&store, &mut states, &notifications, thread_id, *command).await;
+                let result = handle_submit(
+                    &store,
+                    &mut states,
+                    &notifications,
+                    &restore_waiters,
+                    thread_id,
+                    *command,
+                )
+                .await;
                 let _ = reply.send(result);
             }
             ActorMessage::Shutdown { reply } => {
@@ -368,6 +493,116 @@ async fn recover(store: &Store) -> Result<HashMap<ThreadId, ThreadState>, Orches
         let Some(thread_id) = state.id else {
             continue;
         };
+        // Restauration interrompue par l'arrêt : la troncature n'a pas été
+        // commitée, le domaine est intact. On retire l'effet en attente,
+        // on restaure le snapshot de sécurité s'il existe (le disque a pu
+        // être restauré, voire le rollback natif déjà appliqué : remettre
+        // le disque cohérent avec le domaine intact et invalider la
+        // session provider), puis on lève `pending_restore`.
+        if let Some(pending) = state.pending_restore.clone() {
+            if let Err(err) = store
+                .discard_restore_effects(thread_id, pending.restore_id)
+                .await
+            {
+                error!(%thread_id, restore_id = %pending.restore_id, error = %err, "recovery: cannot discard pending restore effects");
+            }
+            let mut safety_restored = false;
+            if pending.restore_files {
+                // Dépôt Git : worktree du thread, sinon dépôt projet
+                // (thread sans worktree d'un projet Git).
+                let mut git_path: Option<PathBuf> = state
+                    .config
+                    .as_ref()
+                    .and_then(|config| config.worktree.clone())
+                    .map(|worktree| PathBuf::from(worktree.path));
+                if git_path.is_none()
+                    && let Some(project_id) = state.config.as_ref().map(|config| config.project_id)
+                {
+                    match store.get_project(project_id).await {
+                        Ok(Some(project)) if project.is_git => {
+                            git_path = Some(PathBuf::from(project.path));
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            error!(%thread_id, restore_id = %pending.restore_id, error = %err, "recovery: cannot load project for safety restore")
+                        }
+                    }
+                }
+                if let Some(path_buf) = git_path
+                    && let path = path_buf.as_path()
+                    && path.exists()
+                {
+                    // `Vcs::new` : seul le chemin du dépôt compte pour
+                    // resolve/restore (la racine des worktrees est inutilisée).
+                    let vcs = rucher_vcs::Vcs::new(std::path::PathBuf::new());
+                    let safety_ref = rucher_vcs::Vcs::safety_ref(thread_id, pending.restore_id);
+                    match vcs.resolve_ref(path, &safety_ref).await {
+                        Ok(Some(safety_commit)) => {
+                            match vcs
+                                .restore_checkpoint_exact(path, &safety_commit, None)
+                                .await
+                            {
+                                Ok(()) => safety_restored = true,
+                                Err(err) => {
+                                    error!(%thread_id, restore_id = %pending.restore_id, error = %err, "recovery: failed to restore safety snapshot")
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            error!(%thread_id, restore_id = %pending.restore_id, error = %err, "recovery: cannot resolve safety ref")
+                        }
+                    }
+                }
+            }
+            if safety_restored
+                && let Err(err) = store
+                    .delete_meta(format!("provider_session:{thread_id}"))
+                    .await
+            {
+                error!(%thread_id, error = %err, "recovery: cannot invalidate provider session after safety restore");
+            }
+            for key in [
+                format!("restore_native_done:{}", pending.restore_id),
+                format!("restore_git_done:{}", pending.restore_id),
+            ] {
+                if let Err(err) = store.delete_meta(key.clone()).await {
+                    warn!(%thread_id, key, error = %err, "recovery: cannot clear restore marker");
+                }
+            }
+            let now = now_ms();
+            let ctx = CommandContext::new(now);
+            match decide(
+                &state,
+                Command::RestoreFailed {
+                    restore_id: pending.restore_id,
+                    error: "restauration interrompue par redémarrage".to_owned(),
+                },
+                &ctx,
+            ) {
+                Ok(events) if !events.is_empty() => {
+                    let batch = CommitBatch::new(thread_id, now)
+                        .with_events(events.clone())
+                        .with_effects(effects_for(&events));
+                    if let Err(err) = store.commit(batch).await {
+                        error!(%thread_id, error = %err, "recovery: cannot commit restore failure");
+                    } else {
+                        state.apply_all(&events);
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    error!(%thread_id, error = %err, "recovery: cannot clear pending restore");
+                }
+            }
+            warn!(
+                %thread_id,
+                restore_id = %pending.restore_id,
+                safety_ref = %format!("refs/rucher/safety/{thread_id}/{}", pending.restore_id),
+                safety_restored,
+                "pending restore cleared after restart; disk restored from the safety snapshot when one existed, domain left intact"
+            );
+        }
         if let Some(run_id) = state.active_run {
             // Les effets encore en attente pour ce run orphelin sont retirés.
             store.discard_run_effects(thread_id, run_id).await?;
@@ -402,6 +637,7 @@ async fn handle_submit(
     store: &Store,
     states: &mut HashMap<ThreadId, ThreadState>,
     notifications: &broadcast::Sender<Notification>,
+    restore_waiters: &RestoreWaiters,
     thread_id: Option<ThreadId>,
     command: Command,
 ) -> Result<SubmitOutcome, OrchestratorError> {
@@ -436,13 +672,26 @@ async fn handle_submit(
     }
 
     let effects = effects_for(&events);
-    let batch = CommitBatch::new(resolved_id, now)
+    let mut batch = CommitBatch::new(resolved_id, now)
         .with_events(events.clone())
         .with_effects(effects);
+    // Troncature + invalidation de session dans la même transaction (Handoff).
+    if events.iter().any(|event| {
+        matches!(
+            event,
+            Event::RestoreCompleted {
+                strategy: RestoreStrategy::Handoff,
+                ..
+            }
+        )
+    }) {
+        batch.meta_deletes = vec![format!("provider_session:{resolved_id}")];
+    }
     store.commit(batch).await?;
 
     let state = states.entry(resolved_id).or_default();
     state.apply_all(&events);
+    notify_restore_waiters(restore_waiters, &events);
     if let Err(err) = state.check_invariants() {
         error!(%resolved_id, error = %err, "domain invariants broken after commit");
         debug_assert!(false, "domain invariants broken: {err}");
@@ -454,6 +703,22 @@ async fn handle_submit(
         queued,
         events,
     })
+}
+
+/// Notifie les handlers RPC attendant la fin d'une restauration.
+fn notify_restore_waiters(waiters: &RestoreWaiters, events: &[Event]) {
+    for event in events {
+        let (restore_id, outcome) = match event {
+            Event::RestoreCompleted { restore_id, .. } => (*restore_id, Ok(())),
+            Event::RestoreFailed {
+                restore_id, error, ..
+            } => (*restore_id, Err(error.clone())),
+            _ => continue,
+        };
+        if let Some(sender) = crate::lock_mutex(waiters).remove(&restore_id) {
+            let _ = sender.send(outcome);
+        }
+    }
 }
 
 async fn publish_for_events(
@@ -545,6 +810,46 @@ async fn publish_for_events(
                     run_id: Some(*run_id),
                     kind: ActivityKind::Effect,
                     message: format!("Rollback demandé vers le checkpoint {checkpoint_id}"),
+                    created_at: *at,
+                };
+                append_and_publish(store, notifications, entry).await;
+            }
+            Event::RestoreRequested {
+                checkpoint_id,
+                run_ids,
+                at,
+                ..
+            } => {
+                let entry = NewActivity {
+                    thread_id: Some(thread_id),
+                    run_id: run_ids.first().copied(),
+                    kind: ActivityKind::Effect,
+                    message: match checkpoint_id {
+                        Some(checkpoint_id) => {
+                            format!("Restauration demandée vers le checkpoint {checkpoint_id}")
+                        }
+                        None => "Rewind demandé".to_owned(),
+                    },
+                    created_at: *at,
+                };
+                append_and_publish(store, notifications, entry).await;
+            }
+            Event::RestoreCompleted { at, run_ids, .. } => {
+                let entry = NewActivity {
+                    thread_id: Some(thread_id),
+                    run_id: run_ids.first().copied(),
+                    kind: ActivityKind::Checkpoint,
+                    message: "Restauration terminée".to_owned(),
+                    created_at: *at,
+                };
+                append_and_publish(store, notifications, entry).await;
+            }
+            Event::RestoreFailed { error, at, .. } => {
+                let entry = NewActivity {
+                    thread_id: Some(thread_id),
+                    run_id: None,
+                    kind: ActivityKind::Error,
+                    message: format!("Restauration échouée: {error}"),
                     created_at: *at,
                 };
                 append_and_publish(store, notifications, entry).await;

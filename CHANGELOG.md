@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.4.0 — 2026-12-31 — Time travel unifié et TUI
+
+- Restauration unifiée à la frontière d'un run (`RestoreRequested/Completed/Failed` dans
+  le domaine pur, calcul des runs/messages retirés par position) derrière un exécuteur
+  unique côté serveur : snapshot de sécurité (`refs/rucher/safety/...`, 5/thread) →
+  rollback conversationnel natif si supporté (sinon handoff avec invalidation de session
+  dans la même transaction) → restauration Git exacte (les fichiers créés après le
+  checkpoint et non ignorés sont supprimés, les ignorés jamais touchés) →
+  `RestoreCompleted`/`RestoreFailed`. `thread.rollback` et `thread.rewind` attendent la
+  fin d'exécution avant de répondre (le thread est occupé pendant la restauration) ;
+  le rollback de checkpoint n'est plus refusé pour les providers sans rollback natif
+  ni les agents délégants (stratégie Handoff).
+- Checkpoints capturés pour tout run terminal (échec/annulation/interruption inclus) et
+  baseline à la création du worktree ; `thread.fork` avec worktree démarre la nouvelle
+  branche au commit du checkpoint du point de coupure ; refs des checkpoints retirés
+  supprimées ; restauration interrompue par un redémarrage soldée sans troncature
+  (domaine intact, ref safety présentée). Migration SQLite v7 (`pending_restore`) ;
+  protocole v3 inchangé côté wire.
+- TUI : le succès du rollback n'est affiché qu'après la réponse RPC, avec le détail
+  restauré appliqué comme pour le rewind.
+- TUI : sortie via la commande slash `/exit` (alias `/quit`) plutôt qu'au clavier
+  (`quit` n'a plus de raccourci par défaut, mais reste personnalisable) ; `Ctrl+C`
+  copie désormais la sélection active (ou le texte du composer au focus) sans quitter,
+  `Ctrl+Y` continuant de copier le composer.
+
 ## 0.3.1 — 2026-12-30 — Images jointes (copier/coller, glisser-déposer) et fiabilité
 
 - Pièces jointes images (protocole v3) : `ModelInfo.supportsImages`,

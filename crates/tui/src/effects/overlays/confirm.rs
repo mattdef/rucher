@@ -50,13 +50,17 @@ pub(super) async fn handle_commit_key(app: &mut App, key: KeyEvent, client: &Cli
                     .await
                 {
                     Ok(value) => {
-                        app.success(format!(
-                            "Commit {} sur {}",
-                            value["commit"].as_str().unwrap_or("?"),
-                            value["branch"].as_str().unwrap_or("?")
-                        ));
+                        let commit = value["commit"].as_str().unwrap_or("?");
+                        let branch = value["branch"].as_str().unwrap_or("?");
                         app.commit_message.clear();
                         app.overlay = Overlay::None;
+                        // Le commit change le worktree : le détail (checkpoints) et
+                        // le diff affiché sont rafraîchis avant le message de succès.
+                        load_thread(app, client, thread.id).await;
+                        if app.diff.summary.is_some() {
+                            reload_diff(app, client).await;
+                        }
+                        app.success(format!("Commit {} sur {}", short_sha(commit), branch));
                     }
                     Err(err) => app.error(format!("Commit échoué: {err}")),
                 }
@@ -147,8 +151,16 @@ pub(super) async fn handle_confirm_key(app: &mut App, key: KeyEvent, client: &Cl
                         .call(Method::ThreadRollback, params_value(&params))
                         .await
                     {
-                        Ok(_) => {
-                            load_thread(app, client, thread_id).await;
+                        // Le serveur ne répond qu'après la restauration
+                        // complète : le succès affiché est donc réel, et le
+                        // détail retourné est appliqué comme pour `rewind`.
+                        Ok(value) => {
+                            if let Ok(detail) = serde_json::from_value::<ThreadDetail>(value) {
+                                upsert_thread(app, detail.summary.clone());
+                                app.detail = Some(detail);
+                            } else {
+                                load_thread(app, client, thread_id).await;
+                            }
                             app.success("Rollback effectué");
                         }
                         Err(err) => app.error(format!("Rollback échoué: {err}")),

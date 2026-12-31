@@ -45,6 +45,7 @@ pub(super) async fn dispatch(
             check_scopes(scopes, Scopes::OPERATE)?;
             let params: ThreadForkParams = parse_params(request)?;
             let source = thread_detail(state, params.thread_id).await?;
+            ensure_no_pending_restore(&source)?;
             let project = project_for_thread(state, &source).await?;
             ensure_project_directory(&project)?;
             let cut_index = match params.from_message_id {
@@ -73,14 +74,56 @@ pub(super) async fn dispatch(
                 })
                 .collect();
             let new_thread_id = ThreadId::new();
+            // Point de départ du worktree du fork : commit du dernier
+            // checkpoint dont le tour est ENTIÈREMENT inclus dans la copie
+            // (dernier message du run ≤ point de coupure), sinon baseline du
+            // thread source, sinon HEAD. Un fork depuis le message
+            // utilisateur du run N choisit donc le checkpoint N-1 (état avant
+            // le run N), jamais celui du run N (état après).
+            let start_commit: Option<String> = source
+                .checkpoints
+                .iter()
+                .filter_map(|checkpoint| {
+                    let last_index = source
+                        .messages
+                        .iter()
+                        .rposition(|message| message.run_id == Some(checkpoint.run_id))?;
+                    (last_index <= cut_index).then(|| (last_index, checkpoint.commit.clone()))
+                })
+                .max_by_key(|(index, _)| *index)
+                .map(|(_, commit)| commit);
+            let mut start_commit = start_commit;
+            // La baseline n'est résolue que si un worktree sera créé : un
+            // fork sans worktree ne doit pas échouer si celui de la source
+            // a disparu.
+            if start_commit.is_none()
+                && params.use_worktree
+                && project.is_git
+                && let Some(source_worktree) = source.summary.worktree.as_ref()
+            {
+                start_commit = state
+                    .vcs
+                    .resolve_ref(
+                        Path::new(&source_worktree.path),
+                        &rucher_vcs::Vcs::baseline_ref(params.thread_id),
+                    )
+                    .await
+                    .map_err(vcs_error)?;
+            }
             let worktree = if params.use_worktree && project.is_git {
-                Some(
-                    state
-                        .vcs
-                        .create_worktree(&project, new_thread_id)
-                        .await
-                        .map_err(vcs_error)?,
-                )
+                let created = state
+                    .vcs
+                    .create_worktree_at(&project, new_thread_id, start_commit.as_deref())
+                    .await
+                    .map_err(vcs_error)?;
+                if let Err(err) = state
+                    .vcs
+                    .capture_baseline(Path::new(&created.path), new_thread_id)
+                    .await
+                {
+                    tracing::warn!(thread_id = %new_thread_id, error = %err, "fork baseline capture failed");
+                }
+                Some(created)
             } else {
                 source
                     .summary
@@ -88,6 +131,17 @@ pub(super) async fn dispatch(
                     .clone()
                     .filter(|_| params.use_worktree)
             };
+            // Fork sans worktree d'un projet Git : baseline sur le dépôt
+            // projet, pour pouvoir restaurer avant le premier tour.
+            if worktree.is_none()
+                && project.is_git
+                && let Err(err) = state
+                    .vcs
+                    .capture_baseline(Path::new(&project.path), new_thread_id)
+                    .await
+            {
+                tracing::warn!(thread_id = %new_thread_id, error = %err, "fork baseline capture failed (fork sans worktree)");
+            }
             let conversation_rollback = state
                 .registry
                 .get(&source.summary.provider_id)
@@ -140,102 +194,31 @@ pub(super) async fn dispatch(
             check_scopes(scopes, Scopes::OPERATE)?;
             let params: ThreadRewindParams = parse_params(request)?;
             let detail = thread_detail(state, params.thread_id).await?;
-            let target = detail
-                .messages
-                .iter()
-                .find(|message| message.id == params.from_message_id)
-                .ok_or_else(|| protocol_error(ErrorCode::NotFound, "message introuvable"))?;
-            // 1) Validation pure, avant toute mutation (provider ou
-            //    filesystem) : miroir de `decide::rewind_thread` (thread
-            //    actif et au repos ; le message cible est déjà résolu).
-            ensure_thread_idle(&detail)?;
-            // Résolution du checkpoint à restaurer (lecture seule).
-            let restore_target: Option<(PathBuf, String)> = if params.restore_files {
-                let worktree = detail.summary.worktree.as_ref().ok_or_else(|| {
-                    protocol_error(ErrorCode::InvalidState, "thread sans worktree Git")
-                })?;
-                let checkpoint = detail
-                    .checkpoints
-                    .iter()
-                    .filter(|checkpoint| checkpoint.created_at <= target.created_at)
-                    .max_by_key(|checkpoint| checkpoint.created_at)
-                    .ok_or_else(|| {
-                        protocol_error(
-                            ErrorCode::InvalidState,
-                            "aucun checkpoint antérieur au message",
-                        )
-                    })?;
-                Some((PathBuf::from(&worktree.path), checkpoint.commit.clone()))
-            } else {
-                None
-            };
-            // 2) Rollback conversationnel provider AVANT la restauration des
-            //    fichiers (même ordre que `VcsExecutor::rollback`) : son
-            //    échec ne doit pas laisser les fichiers déjà restaurés.
-            // Un thread piloté par un agent délégant n'a pas de rollback
-            // conversationnel natif (plusieurs tours provider par run) : il
-            // passe par la reconstruction de contexte (handoff) ci-dessous.
-            let native_rollback = state
+            // Restauration de fichiers : refusée seulement sans dépôt Git
+            // (projet local sans Git). Un dépôt Git sans worktree est
+            // résolu sur le répertoire du projet par `thread_git_path`.
+            if params.restore_files {
+                thread_git_path(state, params.thread_id).await?;
+            }
+            // Même machine à états que `thread.rollback` : `decide` calcule
+            // la frontière par position, l'exécuteur VCS unique restaure,
+            // et la réponse n'arrive qu'après `RestoreCompleted`.
+            let conversation_rollback = state
                 .registry
                 .get(&detail.summary.provider_id)
-                .is_some_and(|provider| provider.info().capabilities.conversation_rollback)
-                && !agent_delegates(state, detail.summary.agent_id.as_deref());
-            if let Some(provider) = state.registry.get(&detail.summary.provider_id)
-                && native_rollback
-            {
-                let cutoff = target
-                    .run_id
-                    .and_then(|run_id| {
-                        detail
-                            .runs
-                            .iter()
-                            .find(|run| run.id == run_id)
-                            .map(|run| run.created_at)
-                    })
-                    .unwrap_or(target.created_at);
-                let turns = detail
-                    .runs
-                    .iter()
-                    .filter(|run| run.created_at >= cutoff && run.started_at.is_some())
-                    .count();
-                if turns > 0 {
-                    let resume_id = crate::provider_runtime::stored_resume_id(
-                        &state.store,
-                        params.thread_id,
-                        &detail.summary.provider_id,
-                    )
-                    .await;
-                    provider
-                        .rollback_conversation(params.thread_id, resume_id, turns)
-                        .await
-                        .map_err(|err| protocol_error(ErrorCode::ProviderError, err.to_string()))?;
-                }
-            }
-            // 3) Restauration des fichiers, une fois le provider validé.
-            if let Some((path, commit)) = &restore_target {
-                state
-                    .vcs
-                    .restore_checkpoint(path, commit)
-                    .await
-                    .map_err(vcs_error)?;
-            }
-            // 4) Commit de domaine (revalidation par l'acteur).
+                .is_some_and(|provider| provider.info().capabilities.conversation_rollback);
+            let delegates = agent_delegates(state, detail.summary.agent_id.as_deref());
             state
                 .orchestrator
-                .rewind_thread(
+                .restore_to_message_wait(
                     params.thread_id,
                     params.from_message_id,
+                    conversation_rollback,
+                    delegates,
                     params.restore_files,
                 )
                 .await
                 .map_err(orchestrator_error)?;
-            if !native_rollback {
-                // Pas de rewind natif côté provider (ex. ACP) : la prochaine session
-                // repart d'une conversation vierge et reçoit le contexte borné des
-                // messages restants (handoff) au lieu de recharger l'ancienne session.
-                let key = format!("provider_session:{}", params.thread_id);
-                state.store.delete_meta(key).await.map_err(store_error)?;
-            }
             let detail = thread_detail(state, params.thread_id).await?;
             to_value(&detail)
         }
@@ -257,7 +240,7 @@ pub(super) async fn dispatch(
         Method::ThreadCommits => {
             check_scopes(scopes, Scopes::READ)?;
             let params: ThreadCommitsParams = parse_params(request)?;
-            let (_detail, path) = thread_worktree(state, params.thread_id).await?;
+            let (_detail, path) = thread_git_path(state, params.thread_id).await?;
             let commits = state
                 .vcs
                 .list_commits(&path, params.limit.unwrap_or(50))
@@ -268,7 +251,7 @@ pub(super) async fn dispatch(
         Method::ThreadCheckpointDiff => {
             check_scopes(scopes, Scopes::READ)?;
             let params: ThreadCheckpointDiffParams = parse_params(request)?;
-            let (detail, path) = thread_worktree(state, params.thread_id).await?;
+            let (detail, path) = thread_git_path(state, params.thread_id).await?;
             let checkpoint = detail
                 .checkpoints
                 .iter()
@@ -436,7 +419,7 @@ pub(super) async fn dispatch(
         Method::ThreadDiff => {
             check_scopes(scopes, Scopes::READ)?;
             let params: ThreadDiffParams = parse_params(request)?;
-            let (detail, path) = thread_worktree(state, params.thread_id).await?;
+            let (detail, path) = thread_git_path(state, params.thread_id).await?;
             let diff = match params.scope {
                 DiffScope::Uncommitted => state.vcs.diff(&path).await.map_err(vcs_error)?,
                 DiffScope::Turn => {
@@ -499,7 +482,7 @@ pub(super) async fn dispatch(
             if message.is_empty() {
                 return Err(protocol_error(ErrorCode::InvalidParams, "message vide"));
             }
-            let (_detail, path) = thread_worktree(state, params.thread_id).await?;
+            let (_detail, path) = thread_git_path(state, params.thread_id).await?;
             let result: ThreadCommitResult = state
                 .vcs
                 .commit_all(&path, message)
@@ -510,14 +493,14 @@ pub(super) async fn dispatch(
         Method::ThreadPush => {
             check_scopes(scopes, Scopes::OPERATE)?;
             let params: ThreadPushParams = parse_params(request)?;
-            let (_detail, path) = thread_worktree(state, params.thread_id).await?;
+            let (_detail, path) = thread_git_path(state, params.thread_id).await?;
             let result = state.vcs.push(&path).await.map_err(vcs_error)?;
             to_value(&result)
         }
         Method::ThreadPr => {
             check_scopes(scopes, Scopes::OPERATE)?;
             let params: ThreadPrParams = parse_params(request)?;
-            let (_detail, path) = thread_worktree(state, params.thread_id).await?;
+            let (_detail, path) = thread_git_path(state, params.thread_id).await?;
             let result = state
                 .vcs
                 .create_pr(

@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 
 use rucher_core::{
-    Command, CommandContext, Effect, Event, ThreadConfig, ThreadState, decide, effects_for,
+    Command, CommandContext, Effect, Event, RestoreStrategy, ThreadConfig, ThreadState, decide,
+    effects_for,
 };
 use rucher_protocol::{
-    ActivityKind, Message, MessageId, MessageRole, PermissionDecision, Project, ProjectId, Run,
-    RunId, RuntimeMode, ThreadId, WorktreeInfo,
+    ActivityKind, Message, MessageId, MessageRole, PermissionDecision, Project, ProjectId,
+    RestoreId, Run, RunId, RuntimeMode, ThreadId, WorktreeInfo,
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -113,6 +114,40 @@ impl Harness {
         self.state.check_invariants().unwrap();
         events
     }
+}
+
+async fn complete_turn(harness: &mut Harness, content: &str) -> rucher_protocol::CheckpointId {
+    let run = run_id_of(
+        &harness
+            .run(Command::SendMessage {
+                content: content.to_owned(),
+                attachments: Vec::new(),
+                mode: rucher_protocol::SendMode::Queue,
+            })
+            .await,
+    );
+    harness.run(Command::RunStarted { run_id: run }).await;
+    harness
+        .run(Command::ProviderTurnCompleted {
+            run_id: run,
+            content: format!("réponse {content}"),
+            usage: None,
+        })
+        .await;
+    let events = harness
+        .run(Command::CheckpointCaptured {
+            run_id: run,
+            commit: format!("commit-{content}"),
+            git_ref: format!("refs/rucher/checkpoints/demo/{run}"),
+        })
+        .await;
+    events
+        .iter()
+        .find_map(|event| match event {
+            Event::CheckpointRecorded { checkpoint } => Some(checkpoint.id),
+            _ => None,
+        })
+        .expect("checkpoint")
 }
 
 fn run_id_of(events: &[Event]) -> RunId {
@@ -657,6 +692,281 @@ async fn commit_persists_events_projections_and_reloads_identically() {
         let value: serde_json::Value = serde_json::from_str(payload).unwrap();
         assert_eq!(value["type"], kind.as_str());
     }
+}
+
+#[tokio::test]
+async fn restore_projections_match_domain_state_including_pending_and_meta_delete() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    let store = Store::open(&path).unwrap();
+    let project = new_project("/repos/restore");
+    store.insert_project(project.clone()).await.unwrap();
+    let mut harness = Harness::create(store.clone(), project.id).await;
+    let thread_id = harness.thread_id;
+
+    // Message seedé façon fork (`run_id: None`) avant les tours.
+    let seed = Message {
+        id: MessageId::new(),
+        thread_id,
+        run_id: None,
+        role: MessageRole::User,
+        content: "graine".to_owned(),
+        usage: None,
+        attachments: Vec::new(),
+        created_at: T0,
+    };
+    let seed_id = seed.id;
+    harness
+        .run(Command::SeedMessages {
+            messages: vec![seed],
+        })
+        .await;
+
+    let checkpoint1 = complete_turn(&mut harness, "un").await;
+    let _checkpoint2 = complete_turn(&mut harness, "deux").await;
+
+    let session_key = format!("provider_session:{thread_id}");
+    harness
+        .store
+        .set_meta(session_key.clone(), "{}".to_owned())
+        .await
+        .unwrap();
+
+    // Demande de restauration (Handoff) : `pending_restore` persisté, rien
+    // n'est encore tronqué, et le store relit un état identique au domaine.
+    let restore_id = RestoreId::new();
+    harness
+        .run(Command::RestoreCheckpoint {
+            restore_id,
+            checkpoint_id: checkpoint1,
+            conversation_rollback: false,
+            agent_delegates: false,
+        })
+        .await;
+    let loaded = harness.store.load_thread_states().await.unwrap();
+    assert_eq!(loaded[0], harness.state);
+    assert!(loaded[0].pending_restore.is_some());
+
+    // Achèvement : troncature par identifiants + suppression meta dans la
+    // même transaction (commit manuel, comme l'orchestrateur).
+    harness.now += 100;
+    let ctx = CommandContext::new(harness.now);
+    let events = decide(
+        &harness.state,
+        Command::RestoreCompleted { restore_id },
+        &ctx,
+    )
+    .unwrap();
+    harness
+        .store
+        .commit(
+            CommitBatch::new(thread_id, harness.now)
+                .with_events(events.clone())
+                .with_effects(effects_for(&events))
+                .with_meta_deletes(vec![session_key.clone()]),
+        )
+        .await
+        .unwrap();
+    harness.state.apply_all(&events);
+    assert!(harness.store.get_meta(session_key).await.unwrap().is_none());
+
+    let loaded = harness.store.load_thread_states().await.unwrap();
+    assert_eq!(loaded[0], harness.state);
+    assert_eq!(harness.state.messages.len(), 3, "seed + tour 1 conservés");
+    assert_eq!(harness.state.runs.len(), 1);
+    assert_eq!(harness.state.checkpoints.len(), 1);
+
+    // Rewind positionnel jusqu'au message seedé : tout est retiré, parité
+    // stricte après achèvement.
+    let restore_id = RestoreId::new();
+    harness
+        .run(Command::RestoreToMessage {
+            restore_id,
+            from_message_id: seed_id,
+            conversation_rollback: false,
+            agent_delegates: false,
+            restore_files: false,
+        })
+        .await;
+    harness.run(Command::RestoreCompleted { restore_id }).await;
+    let loaded = harness.store.load_thread_states().await.unwrap();
+    assert_eq!(loaded[0], harness.state);
+    assert!(harness.state.messages.is_empty());
+    assert!(harness.state.runs.is_empty());
+    assert!(harness.state.checkpoints.is_empty());
+}
+
+#[tokio::test]
+async fn restore_with_queued_message_preserves_active_assistant_in_store() {
+    // Parité apply/SQL avec message en file : le message utilisateur du run2
+    // (inséré avant l'assistant du run1) est retiré, l'assistant du run1
+    // conservé, et aucun message ne pointe vers un run supprimé.
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    let store = Store::open(&path).unwrap();
+    let project = new_project("/repos/restore-queued");
+    store.insert_project(project.clone()).await.unwrap();
+    let mut harness = Harness::create(store.clone(), project.id).await;
+
+    let send = |content: &str| Command::SendMessage {
+        content: content.to_owned(),
+        attachments: Vec::new(),
+        mode: rucher_protocol::SendMode::Queue,
+    };
+    let run1 = run_id_of(&harness.run(send("un")).await);
+    let run2 = run_id_of(&harness.run(send("deux")).await);
+    harness.run(Command::RunStarted { run_id: run1 }).await;
+    harness
+        .run(Command::ProviderTurnCompleted {
+            run_id: run1,
+            content: "rep1".to_owned(),
+            usage: None,
+        })
+        .await;
+    harness
+        .run(Command::CheckpointCaptured {
+            run_id: run1,
+            commit: "commit-un".to_owned(),
+            git_ref: format!("refs/rucher/checkpoints/demo/{run1}"),
+        })
+        .await;
+    harness.run(Command::RunStarted { run_id: run2 }).await;
+    harness
+        .run(Command::ProviderTurnCompleted {
+            run_id: run2,
+            content: "rep2".to_owned(),
+            usage: None,
+        })
+        .await;
+    let checkpoint1 = harness.state.checkpoints[0].id;
+
+    let restore_id = RestoreId::new();
+    harness
+        .run(Command::RestoreCheckpoint {
+            restore_id,
+            checkpoint_id: checkpoint1,
+            conversation_rollback: false,
+            agent_delegates: false,
+        })
+        .await;
+    harness.run(Command::RestoreCompleted { restore_id }).await;
+
+    let loaded = harness.store.load_thread_states().await.unwrap();
+    assert_eq!(loaded[0], harness.state, "parité stricte apply/SQL");
+    let contents: Vec<&str> = harness
+        .state
+        .messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect();
+    assert_eq!(contents, vec!["un", "rep1"]);
+    assert!(harness.state.messages.iter().all(|message| {
+        message
+            .run_id
+            .is_none_or(|run_id| harness.state.run(run_id).is_some())
+    }));
+    assert!(harness.state.run(run2).is_none());
+}
+
+#[tokio::test]
+async fn stale_restore_completed_is_ignored_by_store_projection() {
+    // Un `RestoreCompleted` périmé (restore_id différent de celui en
+    // attente) ne tronque rien et ne lève pas le pending : parité avec
+    // `ThreadState::apply`.
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    let store = Store::open(&path).unwrap();
+    let project = new_project("/repos/restore-stale");
+    store.insert_project(project.clone()).await.unwrap();
+    let mut harness = Harness::create(store.clone(), project.id).await;
+    let thread_id = harness.thread_id;
+
+    let checkpoint1 = complete_turn(&mut harness, "un").await;
+    let _checkpoint2 = complete_turn(&mut harness, "deux").await;
+
+    let restore_id = RestoreId::new();
+    let requested = harness
+        .run(Command::RestoreCheckpoint {
+            restore_id,
+            checkpoint_id: checkpoint1,
+            conversation_rollback: false,
+            agent_delegates: false,
+        })
+        .await;
+    let (run_ids, message_ids) = match &requested[0] {
+        Event::RestoreRequested {
+            run_ids,
+            message_ids,
+            ..
+        } => (run_ids.clone(), message_ids.clone()),
+        other => panic!("RestoreRequested attendu: {other:?}"),
+    };
+
+    harness.now += 100;
+    let stale = Event::RestoreCompleted {
+        thread_id,
+        restore_id: RestoreId::new(),
+        run_ids,
+        message_ids,
+        strategy: RestoreStrategy::Handoff,
+        at: harness.now,
+    };
+    harness
+        .store
+        .commit(CommitBatch::new(thread_id, harness.now).with_events(vec![stale.clone()]))
+        .await
+        .unwrap();
+    harness.state.apply_all(&[stale]);
+
+    let loaded = harness.store.load_thread_states().await.unwrap();
+    assert_eq!(loaded[0], harness.state, "le stale ne doit rien changer");
+    assert!(
+        loaded[0].pending_restore.is_some(),
+        "pending toujours en attente"
+    );
+    assert_eq!(loaded[0].messages.len(), 4);
+
+    // La vraie complétion tronque ensuite normalement.
+    harness.run(Command::RestoreCompleted { restore_id }).await;
+    let loaded = harness.store.load_thread_states().await.unwrap();
+    assert_eq!(loaded[0], harness.state);
+    assert_eq!(loaded[0].messages.len(), 2);
+    assert!(loaded[0].pending_restore.is_none());
+}
+
+#[tokio::test]
+async fn corrupt_pending_restore_payload_is_reported() {
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    let store = Store::open(&path).unwrap();
+    let project = new_project("/repos/restore-corrupt");
+    store.insert_project(project.clone()).await.unwrap();
+    let mut harness = Harness::create(store.clone(), project.id).await;
+
+    let checkpoint1 = complete_turn(&mut harness, "un").await;
+    harness
+        .run(Command::RestoreCheckpoint {
+            restore_id: RestoreId::new(),
+            checkpoint_id: checkpoint1,
+            conversation_rollback: false,
+            agent_delegates: false,
+        })
+        .await;
+
+    raw_connection(&path)
+        .execute(
+            "UPDATE threads SET pending_restore = '{corrompu' WHERE id = ?1",
+            rusqlite::params![harness.thread_id.to_string()],
+        )
+        .unwrap();
+    let err = harness.store.load_thread_states().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::Serde(_) | StoreError::InvalidStoredValue(_)
+        ),
+        "erreur de désérialisation attendue: {err:?}"
+    );
 }
 
 #[tokio::test]

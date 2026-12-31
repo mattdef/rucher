@@ -1,11 +1,13 @@
+use std::collections::{HashMap, HashSet};
+
 use rucher_protocol::{
-    Checkpoint, Message, MessageRole, PermissionDecision, PermissionRequest, Run, RunId, RunStatus,
-    ThreadId,
+    Checkpoint, CheckpointId, Message, MessageId, MessageRole, PermissionDecision,
+    PermissionRequest, RestoreId, Run, RunId, RunStatus, ThreadId,
 };
 
 use crate::command::{Command, CommandContext};
 use crate::error::DomainError;
-use crate::event::Event;
+use crate::event::{Event, RestoreStrategy};
 use crate::state::{ThreadConfig, ThreadLifecycle, ThreadState};
 
 /// Fonction de décision pure : aucune I/O, aucune lecture d'horloge.
@@ -66,6 +68,38 @@ pub fn decide(
             checkpoint_id,
             conversation_rollback,
         } => rollback(state, checkpoint_id, conversation_rollback, ctx),
+        Command::RestoreCheckpoint {
+            restore_id,
+            checkpoint_id,
+            conversation_rollback,
+            agent_delegates,
+        } => restore_checkpoint(
+            state,
+            restore_id,
+            checkpoint_id,
+            conversation_rollback,
+            agent_delegates,
+            ctx,
+        ),
+        Command::RestoreToMessage {
+            restore_id,
+            from_message_id,
+            conversation_rollback,
+            agent_delegates,
+            restore_files,
+        } => restore_to_message(
+            state,
+            restore_id,
+            from_message_id,
+            conversation_rollback,
+            agent_delegates,
+            restore_files,
+            ctx,
+        ),
+        Command::RestoreCompleted { restore_id } => restore_completed(state, restore_id, ctx),
+        Command::RestoreFailed { restore_id, error } => {
+            restore_failed(state, restore_id, error, ctx)
+        }
         Command::RunStarted { run_id } => run_started(state, run_id, ctx),
         Command::ProviderTurnCompleted {
             run_id,
@@ -181,7 +215,7 @@ fn create_thread(
 
 fn archive_thread(state: &ThreadState, ctx: &CommandContext) -> Result<Vec<Event>, DomainError> {
     require_active(state)?;
-    if state.has_active_run() || !state.queue.is_empty() {
+    if state.has_active_run() || !state.queue.is_empty() || state.pending_restore.is_some() {
         return Err(DomainError::ThreadBusy);
     }
     Ok(vec![Event::ThreadArchived { at: ctx.now }])
@@ -202,6 +236,9 @@ fn send_message(
     ctx: &CommandContext,
 ) -> Result<Vec<Event>, DomainError> {
     require_active(state)?;
+    if state.pending_restore.is_some() {
+        return Err(DomainError::ThreadBusy);
+    }
     let thread_id = require_thread_id(state)?;
     let has_image = attachments
         .iter()
@@ -428,51 +465,342 @@ fn organize_thread(
 
 fn seed_messages(state: &ThreadState, messages: Vec<Message>) -> Result<Vec<Event>, DomainError> {
     require_active(state)?;
+    if state.pending_restore.is_some() {
+        return Err(DomainError::ThreadBusy);
+    }
     Ok(messages
         .into_iter()
         .map(|message| Event::MessageAdded { message })
         .collect())
 }
 
-fn rewind_thread(
-    state: &ThreadState,
-    from_message_id: rucher_protocol::MessageId,
-    restore_files: bool,
-    ctx: &CommandContext,
-) -> Result<Vec<Event>, DomainError> {
+/// Garde commune aux restaurations : thread actif, au repos, sans
+/// restauration déjà en cours.
+fn require_restore_idle(state: &ThreadState) -> Result<ThreadId, DomainError> {
     require_active(state)?;
     let thread_id = require_thread_id(state)?;
-    if state.has_active_run() || !state.queue.is_empty() {
+    if state.has_active_run() || !state.queue.is_empty() || state.pending_restore.is_some() {
         return Err(DomainError::ThreadBusy);
     }
     if state.config.is_none() {
         return Err(DomainError::ThreadNotCreated);
     }
-    // Le rewind est autorisé même sans rollback conversationnel natif du provider :
-    // le runtime reconstruit alors le contexte des messages restants à la session
-    // suivante (session provider invalidée côté serveur).
-    if !state
+    Ok(thread_id)
+}
+
+fn restore_strategy(conversation_rollback: bool, agent_delegates: bool) -> RestoreStrategy {
+    if conversation_rollback && !agent_delegates {
+        RestoreStrategy::Native
+    } else {
+        RestoreStrategy::Handoff
+    }
+}
+
+/// Ordre d'exécution des runs.
+///
+/// Choix de design : l'ordre de *création* (`state.runs`) ne reflète ni
+/// l'exécution (un `Steer` promeut un run créé plus tard devant la file) ni
+/// l'ordre des messages (le message utilisateur d'un run en file est
+/// inséré avant le message assistant du run actif). L'ordre d'exécution
+/// est donc reconstruit par `started_at` (repli `finished_at`, puis
+/// `created_at` pour un run annulé sans avoir démarré), départagé par
+/// `finished_at`, puis par l'ordre des checkpoints (capture après le run
+/// terminal, donc ordre de complétion) et enfin par la création. Les runs
+/// s'exécutent séquentiellement, donc `started_at` est monotone en
+/// exécution réelle ; le repli checkpoint départage les égalités à la
+/// milliseconde près.
+fn execution_positions(state: &ThreadState) -> HashMap<RunId, usize> {
+    let mut checkpoint_index: HashMap<RunId, usize> = HashMap::new();
+    for (index, checkpoint) in state.checkpoints.iter().enumerate() {
+        checkpoint_index.entry(checkpoint.run_id).or_insert(index);
+    }
+    let mut order: Vec<(usize, &Run)> = state.runs.iter().enumerate().collect();
+    order.sort_by_key(|(creation_index, run)| {
+        let started = run
+            .started_at
+            .unwrap_or_else(|| run.finished_at.unwrap_or(run.created_at));
+        let finished = run.finished_at.unwrap_or(i64::MAX);
+        let checkpoint = checkpoint_index.get(&run.id).copied().unwrap_or(usize::MAX);
+        (
+            started,
+            finished,
+            checkpoint,
+            run.created_at,
+            *creation_index,
+        )
+    });
+    order
+        .into_iter()
+        .enumerate()
+        .map(|(position, (_, run))| (run.id, position))
+        .collect()
+}
+
+/// Runs retirés (`>= first_removed` dans l'ordre d'exécution), triés par
+/// exécution.
+fn removed_runs(
+    state: &ThreadState,
+    positions: &HashMap<RunId, usize>,
+    first_removed: usize,
+) -> Vec<RunId> {
+    let mut removed: Vec<RunId> = state
+        .runs
+        .iter()
+        .filter(|run| positions.get(&run.id).copied().unwrap_or(usize::MAX) >= first_removed)
+        .map(|run| run.id)
+        .collect();
+    removed.sort_by_key(|run_id| positions.get(run_id).copied().unwrap_or(usize::MAX));
+    removed
+}
+
+/// Message non rattaché à un run connu (seedé `run_id: None` d'un fork, ou
+/// orphelin legacy) : sélectionné par index dans `state.messages`.
+fn is_unassigned(message: &Message, positions: &HashMap<RunId, usize>) -> bool {
+    message
+        .run_id
+        .is_none_or(|run_id| !positions.contains_key(&run_id))
+}
+
+/// Messages à retirer : tous ceux des runs retirés (où qu'ils soient dans
+/// `state.messages` — un message utilisateur en file précède l'assistant du
+/// run actif) plus les messages non rattachés satisfaisant `include_none`.
+/// Aucun message conservé ne peut donc pointer vers un run supprimé.
+fn select_message_ids(
+    state: &ThreadState,
+    positions: &HashMap<RunId, usize>,
+    removed: &HashSet<RunId>,
+    include_none: impl Fn(usize) -> bool,
+) -> Vec<MessageId> {
+    state
         .messages
         .iter()
-        .any(|message| message.id == from_message_id)
-    {
-        return Err(DomainError::MessageNotFound(from_message_id));
-    }
-    if restore_files
-        && !state
-            .checkpoints
-            .iter()
-            .any(|checkpoint| checkpoint.commit.len() >= 7)
-    {
-        return Err(DomainError::InvalidConfig(
-            "aucun checkpoint disponible pour restaurer les fichiers".to_owned(),
-        ));
-    }
-    Ok(vec![Event::ThreadRewound {
+        .enumerate()
+        .filter(|(index, message)| {
+            message
+                .run_id
+                .is_some_and(|run_id| removed.contains(&run_id))
+                || (is_unassigned(message, positions) && include_none(*index))
+        })
+        .map(|(_, message)| message.id)
+        .collect()
+}
+
+/// Checkpoint précédant la frontière d'exécution : dernier checkpoint dont
+/// le run est en position `< first_removed` dans l'ordre d'exécution.
+fn preceding_checkpoint(
+    state: &ThreadState,
+    positions: &HashMap<RunId, usize>,
+    first_removed: Option<usize>,
+) -> Option<CheckpointId> {
+    let first_removed = first_removed?;
+    state
+        .checkpoints
+        .iter()
+        .filter_map(|checkpoint| {
+            positions
+                .get(&checkpoint.run_id)
+                .copied()
+                .filter(|position| *position < first_removed)
+                .map(|position| (position, checkpoint.id))
+        })
+        .max_by_key(|(position, _)| *position)
+        .map(|(_, id)| id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_requested_event(
+    state: &ThreadState,
+    restore_id: RestoreId,
+    checkpoint_id: Option<CheckpointId>,
+    run_ids: Vec<RunId>,
+    message_ids: Vec<MessageId>,
+    strategy: RestoreStrategy,
+    restore_files: bool,
+    ctx: &CommandContext,
+) -> Result<Vec<Event>, DomainError> {
+    let thread_id = require_thread_id(state)?;
+    Ok(vec![Event::RestoreRequested {
         thread_id,
-        from_message_id,
+        restore_id,
+        checkpoint_id,
+        run_ids,
+        message_ids,
+        strategy,
+        restore_files,
         at: ctx.now,
     }])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_to_message(
+    state: &ThreadState,
+    restore_id: RestoreId,
+    from_message_id: MessageId,
+    conversation_rollback: bool,
+    agent_delegates: bool,
+    restore_files: bool,
+    ctx: &CommandContext,
+) -> Result<Vec<Event>, DomainError> {
+    require_restore_idle(state)?;
+    let message_index = state
+        .messages
+        .iter()
+        .position(|message| message.id == from_message_id)
+        .ok_or(DomainError::MessageNotFound(from_message_id))?;
+    let positions = execution_positions(state);
+    // Frontière par run (granularité « tour ») : cibler un message retire
+    // tout son run — y compris le message utilisateur d'un assistant ciblé,
+    // sinon il resterait orphelin d'un run supprimé — et tous les runs
+    // exécutés ensuite. Pour une cible non rattachée (seed), la frontière
+    // est le premier run présent à partir de la cible dans l'ordre des
+    // messages.
+    let first_removed = match state.messages[message_index]
+        .run_id
+        .and_then(|run_id| positions.get(&run_id).copied())
+    {
+        Some(position) => Some(position),
+        None => state.messages[message_index..].iter().find_map(|message| {
+            message
+                .run_id
+                .and_then(|run_id| positions.get(&run_id).copied())
+        }),
+    };
+    let run_ids: Vec<RunId> = match first_removed {
+        Some(position) => removed_runs(state, &positions, position),
+        None => Vec::new(),
+    };
+    let removed: HashSet<RunId> = run_ids.iter().copied().collect();
+    let message_ids =
+        select_message_ids(state, &positions, &removed, |index| index >= message_index);
+    let checkpoint_id = if restore_files {
+        preceding_checkpoint(state, &positions, first_removed)
+    } else {
+        None
+    };
+    restore_requested_event(
+        state,
+        restore_id,
+        checkpoint_id,
+        run_ids,
+        message_ids,
+        restore_strategy(conversation_rollback, agent_delegates),
+        restore_files,
+        ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_checkpoint(
+    state: &ThreadState,
+    restore_id: RestoreId,
+    checkpoint_id: CheckpointId,
+    conversation_rollback: bool,
+    agent_delegates: bool,
+    ctx: &CommandContext,
+) -> Result<Vec<Event>, DomainError> {
+    require_restore_idle(state)?;
+    let checkpoint = state
+        .checkpoints
+        .iter()
+        .find(|item| item.id == checkpoint_id)
+        .ok_or(DomainError::CheckpointNotFound(checkpoint_id))?;
+    let positions = execution_positions(state);
+    let frontier = positions
+        .get(&checkpoint.run_id)
+        .copied()
+        .ok_or(DomainError::CheckpointNotFound(checkpoint_id))?;
+    // Runs strictement après le run du checkpoint dans l'ordre d'exécution
+    // (pas de création : un `Steer` peut avoir exécuté un run créé plus
+    // tard avant un run créé plus tôt). Messages : tous ceux des runs
+    // retirés — y compris un message utilisateur en file, inséré avant
+    // l'assistant conservé du run frontière — plus les messages non
+    // rattachés situés après le dernier message conservé.
+    let run_ids = removed_runs(state, &positions, frontier + 1);
+    let removed: HashSet<RunId> = run_ids.iter().copied().collect();
+    let last_retained = state.messages.iter().rposition(|message| {
+        message
+            .run_id
+            .and_then(|run_id| positions.get(&run_id).copied())
+            .is_some_and(|position| position <= frontier)
+    });
+    let message_ids = select_message_ids(state, &positions, &removed, |index| {
+        last_retained.is_none_or(|last| index > last)
+    });
+    restore_requested_event(
+        state,
+        restore_id,
+        Some(checkpoint_id),
+        run_ids,
+        message_ids,
+        restore_strategy(conversation_rollback, agent_delegates),
+        true,
+        ctx,
+    )
+}
+
+fn restore_completed(
+    state: &ThreadState,
+    restore_id: RestoreId,
+    ctx: &CommandContext,
+) -> Result<Vec<Event>, DomainError> {
+    require_active(state)?;
+    let thread_id = require_thread_id(state)?;
+    let pending = state
+        .pending_restore
+        .as_ref()
+        .filter(|pending| pending.restore_id == restore_id)
+        .ok_or(DomainError::RestoreNotPending(restore_id))?;
+    Ok(vec![Event::RestoreCompleted {
+        thread_id,
+        restore_id,
+        run_ids: pending.run_ids.clone(),
+        message_ids: pending.message_ids.clone(),
+        strategy: pending.strategy,
+        at: ctx.now,
+    }])
+}
+
+fn restore_failed(
+    state: &ThreadState,
+    restore_id: RestoreId,
+    error: String,
+    ctx: &CommandContext,
+) -> Result<Vec<Event>, DomainError> {
+    require_active(state)?;
+    let thread_id = require_thread_id(state)?;
+    if !state
+        .pending_restore
+        .as_ref()
+        .is_some_and(|pending| pending.restore_id == restore_id)
+    {
+        return Err(DomainError::RestoreNotPending(restore_id));
+    }
+    Ok(vec![Event::RestoreFailed {
+        thread_id,
+        restore_id,
+        error,
+        at: ctx.now,
+    }])
+}
+
+fn rewind_thread(
+    state: &ThreadState,
+    from_message_id: MessageId,
+    restore_files: bool,
+    ctx: &CommandContext,
+) -> Result<Vec<Event>, DomainError> {
+    // Alias historique : même machine à états que `RestoreToMessage`, en
+    // stratégie Handoff (la capacité native est résolue par les appelants
+    // via `RestoreToMessage`).
+    restore_to_message(
+        state,
+        ctx.restore_id,
+        from_message_id,
+        false,
+        false,
+        restore_files,
+        ctx,
+    )
 }
 
 fn stop(state: &ThreadState, ctx: &CommandContext) -> Result<Vec<Event>, DomainError> {
@@ -528,33 +856,22 @@ fn respond_permission(
 
 fn rollback(
     state: &ThreadState,
-    checkpoint_id: rucher_protocol::CheckpointId,
+    checkpoint_id: CheckpointId,
     conversation_rollback: bool,
     ctx: &CommandContext,
 ) -> Result<Vec<Event>, DomainError> {
-    require_active(state)?;
-    let thread_id = require_thread_id(state)?;
-    if state.has_active_run() || !state.queue.is_empty() {
-        return Err(DomainError::ThreadBusy);
-    }
-    if state.config.is_none() {
-        return Err(DomainError::ThreadNotCreated);
-    }
-    if !conversation_rollback {
-        return Err(DomainError::RollbackUnsupported);
-    }
-    let checkpoint = state
-        .checkpoints
-        .iter()
-        .find(|item| item.id == checkpoint_id)
-        .ok_or(DomainError::CheckpointNotFound(checkpoint_id))?;
-
-    Ok(vec![Event::RollbackRequested {
-        thread_id,
+    // Alias historique de `RestoreCheckpoint` (agent non délégant) : sans
+    // capacité native, la restauration passe en Handoff au lieu d'être
+    // refusée. Les anciens événements `RollbackRequested` persistés restent
+    // rejouables (voir `ThreadState::apply`).
+    restore_checkpoint(
+        state,
+        ctx.restore_id,
         checkpoint_id,
-        run_id: checkpoint.run_id,
-        at: ctx.now,
-    }])
+        conversation_rollback,
+        false,
+        ctx,
+    )
 }
 
 fn run_started(
@@ -635,6 +952,7 @@ fn provider_turn_failed(
     }
 
     let mut events = vec![Event::RunFailed {
+        thread_id,
         run_id,
         error: message,
         finished_at: ctx.now,
@@ -731,7 +1049,7 @@ fn checkpoint_captured(
     require_active(state)?;
     let thread_id = require_thread_id(state)?;
     let run = state.run(run_id).ok_or(DomainError::RunNotFound(run_id))?;
-    if run.status != RunStatus::Completed {
+    if !run.status.is_terminal() {
         return Err(DomainError::RunNotCompleted(run_id));
     }
     if state.checkpoints.iter().any(|item| item.run_id == run_id) {

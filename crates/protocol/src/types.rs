@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{CheckpointId, MessageId, PermissionId, ProjectId, RunId, ThreadId};
+use crate::ids::{CheckpointId, MessageId, PermissionId, ProjectId, RestoreId, RunId, ThreadId};
 
 /// Identifiant de l'agent de base (orchestrateur intégré).
 pub const ORCHESTRATOR_AGENT_ID: &str = "orchestrator";
@@ -371,6 +371,10 @@ pub struct ThreadSummary {
     pub total_usage: Option<Usage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// Restauration en cours (time travel), le cas échéant : le thread est
+    /// occupé et refuse envoi, archivage et mutations de fichiers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_restore: Option<RestoreId>,
     pub created_at: i64,
     pub updated_at: i64,
 }

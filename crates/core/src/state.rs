@@ -1,11 +1,29 @@
 use std::collections::{HashSet, VecDeque};
 
 use rucher_protocol::{
-    Checkpoint, Message, PermissionRequest, Run, RunId, RunStatus, ThreadId, ThreadStatus,
+    Checkpoint, CheckpointId, Message, MessageId, PermissionRequest, RestoreId, Run, RunId,
+    RunStatus, ThreadId, ThreadStatus,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::event::Event;
+use crate::event::{Event, RestoreStrategy};
+
+/// Restauration en cours (time travel) : posée par `RestoreRequested`, levée
+/// par `RestoreCompleted` (avec troncature des identifiants portés) ou par
+/// `RestoreFailed` (sans troncature). Tant qu'elle est active, le thread est
+/// occupé (`send_message`/`archive_thread` refusés par `decide`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingRestore {
+    pub restore_id: RestoreId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<CheckpointId>,
+    pub run_ids: Vec<RunId>,
+    pub message_ids: Vec<MessageId>,
+    pub strategy: RestoreStrategy,
+    #[serde(default)]
+    pub restore_files: bool,
+}
 
 /// Cycle de vie d'un thread dans le domaine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -54,6 +72,8 @@ pub struct ThreadState {
     pub queue: VecDeque<RunId>,
     pub pending_permissions: Vec<PermissionRequest>,
     pub checkpoints: Vec<Checkpoint>,
+    /// Restauration en cours (`RestoreRequested` non soldé), le cas échéant.
+    pub pending_restore: Option<PendingRestore>,
 }
 
 impl ThreadState {
@@ -82,11 +102,12 @@ impl ThreadState {
         self.active_run.is_some()
     }
 
-    /// Vrai si le thread est actif, sans run actif ni file.
+    /// Vrai si le thread est actif, sans run actif, sans file ni restauration.
     pub fn is_idle(&self) -> bool {
         self.lifecycle == ThreadLifecycle::Active
             && self.active_run.is_none()
             && self.queue.is_empty()
+            && self.pending_restore.is_none()
     }
 
     /// Statut observable du thread pour les résumés et badges du TUI.
@@ -241,6 +262,7 @@ impl ThreadState {
                 run_id,
                 error,
                 finished_at,
+                ..
             } => {
                 if let Some(run) = self.run_mut(*run_id) {
                     run.status = RunStatus::Failed;
@@ -276,7 +298,66 @@ impl ThreadState {
             Event::CheckpointRecorded { checkpoint } => {
                 self.checkpoints.push(checkpoint.clone());
             }
+            // Compatibilité de rejeu : les anciens `RollbackRequested` déjà
+            // persistés ne tronquaient rien (l'exécution était un effet
+            // séparé) ; on conserve ce comportement pour les anciens logs.
             Event::RollbackRequested { .. } => {}
+            Event::RestoreRequested {
+                restore_id,
+                checkpoint_id,
+                run_ids,
+                message_ids,
+                strategy,
+                restore_files,
+                ..
+            } => {
+                // Aucune troncature tant que la restauration n'est pas soldée.
+                self.pending_restore = Some(PendingRestore {
+                    restore_id: *restore_id,
+                    checkpoint_id: *checkpoint_id,
+                    run_ids: run_ids.clone(),
+                    message_ids: message_ids.clone(),
+                    strategy: *strategy,
+                    restore_files: *restore_files,
+                });
+            }
+            Event::RestoreCompleted {
+                restore_id,
+                run_ids,
+                message_ids,
+                ..
+            } => {
+                if self
+                    .pending_restore
+                    .as_ref()
+                    .is_some_and(|pending| pending.restore_id == *restore_id)
+                {
+                    let removed_runs: HashSet<RunId> = run_ids.iter().copied().collect();
+                    let removed_messages: HashSet<MessageId> =
+                        message_ids.iter().copied().collect();
+                    self.messages
+                        .retain(|message| !removed_messages.contains(&message.id));
+                    self.runs.retain(|run| !removed_runs.contains(&run.id));
+                    self.queue.retain(|id| !removed_runs.contains(id));
+                    self.checkpoints
+                        .retain(|checkpoint| !removed_runs.contains(&checkpoint.run_id));
+                    self.pending_permissions
+                        .retain(|permission| !removed_runs.contains(&permission.run_id));
+                    if self.active_run.is_some_and(|id| removed_runs.contains(&id)) {
+                        self.active_run = None;
+                    }
+                    self.pending_restore = None;
+                }
+            }
+            Event::RestoreFailed { restore_id, .. } => {
+                if self
+                    .pending_restore
+                    .as_ref()
+                    .is_some_and(|pending| pending.restore_id == *restore_id)
+                {
+                    self.pending_restore = None;
+                }
+            }
         }
     }
 
@@ -306,6 +387,7 @@ impl ThreadState {
                     || !self.queue.is_empty()
                     || !self.pending_permissions.is_empty()
                     || !self.checkpoints.is_empty()
+                    || self.pending_restore.is_some()
                 {
                     return Err("new thread must be empty".to_owned());
                 }
@@ -391,8 +473,8 @@ impl ThreadState {
             let Some(run) = self.run(checkpoint.run_id) else {
                 return Err("checkpoint references unknown run".to_owned());
             };
-            if run.status != RunStatus::Completed {
-                return Err("checkpoint must reference a completed run".to_owned());
+            if !run.status.is_terminal() {
+                return Err("checkpoint must reference a terminal run".to_owned());
             }
         }
 

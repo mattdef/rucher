@@ -371,6 +371,7 @@ mod tests {
                 archived: false,
                 last_read_at: None,
                 total_usage: None,
+                pending_restore: None,
                 created_at: 1_700_000_000_000,
                 updated_at: 1_700_000_060_000,
             },

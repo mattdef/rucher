@@ -12,5 +12,5 @@ mod state;
 pub use command::{Command, CommandContext};
 pub use decide::decide;
 pub use error::DomainError;
-pub use event::{Effect, Event, effects_for};
-pub use state::{ThreadConfig, ThreadLifecycle, ThreadState};
+pub use event::{Effect, Event, RestoreStrategy, effects_for};
+pub use state::{PendingRestore, ThreadConfig, ThreadLifecycle, ThreadState};

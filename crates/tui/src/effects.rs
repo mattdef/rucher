@@ -23,9 +23,10 @@ use serde_json::{Value, json};
 use crate::commands::palette_items;
 use crate::keymap::{Action, is_text_input};
 use crate::state::{
-    App, CatalogFetch, CatalogTarget, ConfirmAction, ConfirmState, FilePromptAction,
-    FilePromptState, Focus, LayoutState, MessageActionsState, Overlay, PaletteItemKind,
-    PaletteMode, Panel, ReviewCommentState, ThreadSettingsState, UndoAction,
+    App, CatalogFetch, CatalogTarget, ConfirmAction, ConfirmState, DiffReload, FileNav,
+    FilePromptAction, FilePromptState, Focus, LayoutState, MessageActionsState, Overlay,
+    PaletteItemKind, PaletteMode, Panel, ReviewCommentState, ThreadSettingsState, UndoAction,
+    next_diff_scope,
 };
 
 use crate::update::Effect;
@@ -57,9 +58,9 @@ use catalog::{apply_catalog, request_catalog};
 use composer::{execute_command, handle_composer_key};
 use keys::handle_key;
 use loaders::{
-    adopt_project_threads, create_terminal, load_activity, load_diff, load_files, load_terminals,
-    load_thread, open_file, open_thread_in_project, save_file, save_settings, select_thread,
-    switch_project,
+    adopt_project_threads, create_terminal, load_activity, load_diff, load_diff_for, load_files,
+    load_terminals, load_thread, open_file, open_thread_in_project, save_file, save_settings,
+    select_thread, switch_project,
 };
 #[cfg(test)]
 use new_thread::reset_new_thread;
@@ -70,8 +71,9 @@ use new_thread::{
 use notifications::{handle_notification, upsert_thread};
 use overlays::handle_overlay_key;
 use panels::{
-    adapt_open_file_after_move, clear_open_file_under, handle_file_edit_key, handle_panel_key,
-    handle_sidebar_key, handle_terminal_input, handle_transcript_key,
+    adapt_open_file_after_move, clear_open_file_under, ensure_diff_loaded, handle_file_edit_key,
+    handle_panel_key, handle_sidebar_key, handle_terminal_input, handle_transcript_key,
+    reload_diff, short_sha,
 };
 #[cfg(test)]
 use panels::{extract_path_from_activity, first_changed_line};
@@ -338,7 +340,7 @@ pub async fn execute_effects(app: &mut App, effects: Vec<Effect>, client: &Clien
                 handle_notification(app, client, notification).await
             }
             Effect::ApplyCatalog(fetch) => apply_catalog(app, fetch),
-            Effect::CopyText(text) => copy_to_clipboard(app, &text, "Sélection copiée"),
+            Effect::CopyText(text) => copy_to_clipboard(app, &text, "Texte copié"),
             Effect::Tick => tick(app, client).await,
         }
     }
@@ -424,6 +426,7 @@ mod tests {
             archived: false,
             last_read_at: None,
             total_usage: None,
+            pending_restore: None,
             created_at: 0,
             updated_at: 0,
         }

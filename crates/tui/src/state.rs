@@ -5,7 +5,7 @@ use ratatui::layout::Rect;
 use ratatui::text::Line;
 use rucher_protocol::{
     ActivityEntry, ActivityKind, AgentInfo, CheckpointId, DeltaKind, DiffScope, DiffSummary,
-    FileContent, FileEntry, FileSearchMatch, MessageAttachment, ModelInfo, ModelVariant,
+    FileContent, FileDiff, FileEntry, FileSearchMatch, MessageAttachment, ModelInfo, ModelVariant,
     PermissionRequest, PlanEntry, Project, ProjectId, ProviderCommand, ProviderInfo, QueuedTurn,
     RunId, RuntimeMode, SettingsResult, SubagentInfo, TerminalInfo, ThreadDetail, ThreadId,
     ThreadSearchResult, ThreadSummary,
@@ -200,13 +200,196 @@ pub struct ReviewCommentState {
     pub comment: String,
 }
 
+/// Diff affiché dans le panneau Diff : périmètre courant, commit ou checkpoint
+/// affiché, sélection parmi les fichiers visibles et défilement du patch.
 #[derive(Debug, Clone, Default)]
 pub struct DiffState {
     pub summary: Option<DiffSummary>,
     pub scope: DiffScope,
+    /// Hash du commit affiché lorsque `scope == DiffScope::Commit`.
+    pub commit: Option<String>,
+    /// Checkpoint affiché (diff de checkpoint) : prioritaire sur le périmètre.
+    pub checkpoint: Option<CheckpointId>,
+    /// Index (dans `summary.files`) du fichier sélectionné.
     pub selected_file: usize,
+    /// Décalage de la fenêtre de liste, en fichiers visibles.
+    pub file_scroll: usize,
+    /// Décalage vertical du patch du fichier sélectionné.
     pub scroll: u16,
+    /// Filtre de fichiers (chemin ou contenu de patch), insensible à la casse.
     pub find: Option<String>,
+}
+
+/// Cible de rechargement du diff affiché (`r` dans le panneau Diff).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffReload {
+    /// Diff du checkpoint affiché.
+    Checkpoint(CheckpointId),
+    /// Diff du commit mémorisé.
+    Commit(String),
+    /// Recharge la liste des commits locaux (aucun commit mémorisé).
+    Commits,
+    /// Diff du périmètre courant.
+    Scope(DiffScope),
+}
+
+/// Étape du cycle de périmètres (`s` ou clic sur l'en-tête du panneau Diff).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiffScopeStep {
+    pub scope: DiffScope,
+    /// Périmètre sauté faute de checkpoint disponible.
+    pub skipped: Option<DiffScope>,
+}
+
+/// Prochain périmètre du cycle `non commité → dernier tour → branche → commit`,
+/// en sautant `dernier tour` quand le thread n'a aucun checkpoint (le serveur ne
+/// pourrait pas le servir) : le cycle reste ainsi toujours utilisable au clavier.
+pub fn next_diff_scope(current: DiffScope, has_checkpoint: bool) -> DiffScopeStep {
+    let mut scope = match current {
+        DiffScope::Uncommitted => DiffScope::Turn,
+        DiffScope::Turn => DiffScope::Branch,
+        DiffScope::Branch => DiffScope::Commit,
+        DiffScope::Commit => DiffScope::Uncommitted,
+    };
+    let mut skipped = None;
+    if scope == DiffScope::Turn && !has_checkpoint {
+        skipped = Some(DiffScope::Turn);
+        scope = DiffScope::Branch;
+    }
+    DiffScopeStep { scope, skipped }
+}
+
+impl DiffState {
+    /// Nombre total de fichiers du diff chargé.
+    pub fn file_count(&self) -> usize {
+        self.summary
+            .as_ref()
+            .map(|diff| diff.files.len())
+            .unwrap_or(0)
+    }
+
+    /// Vrai si un filtre de fichiers est actif.
+    pub fn is_filtered(&self) -> bool {
+        self.find.as_deref().is_some_and(|find| !find.is_empty())
+    }
+
+    /// Vrai si `file` passe le filtre courant (chemin ou contenu du patch).
+    pub fn matches(&self, file: &FileDiff) -> bool {
+        let Some(find) = self.find.as_deref().filter(|find| !find.is_empty()) else {
+            return true;
+        };
+        let needle = find.to_lowercase();
+        file.path.to_lowercase().contains(&needle)
+            || file
+                .patch
+                .as_deref()
+                .is_some_and(|patch| patch.to_lowercase().contains(&needle))
+    }
+
+    /// Index globaux des fichiers visibles avec le filtre courant.
+    pub fn visible_indices(&self) -> Vec<usize> {
+        let Some(diff) = &self.summary else {
+            return Vec::new();
+        };
+        diff.files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| self.matches(file))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Fichier sélectionné, uniquement s'il est visible avec le filtre courant.
+    pub fn selected_file_entry(&self) -> Option<&FileDiff> {
+        let file = self.summary.as_ref()?.files.get(self.selected_file)?;
+        self.matches(file).then_some(file)
+    }
+
+    /// Ramène la sélection sur un fichier visible : le premier si la sélection
+    /// courante est masquée par le filtre ou hors bornes, `0` si aucun fichier
+    /// n'est visible.
+    pub fn normalize_selection(&mut self) {
+        if self.selected_file_entry().is_some() {
+            return;
+        }
+        self.selected_file = self.visible_indices().first().copied().unwrap_or(0);
+        self.scroll = 0;
+    }
+
+    /// Déplace la sélection parmi les fichiers visibles du filtre courant.
+    /// Retourne `true` si la sélection a changé.
+    pub fn move_selection(&mut self, forward: bool) -> bool {
+        let visible = self.visible_indices();
+        let Some(last) = visible.last().copied() else {
+            return false;
+        };
+        let next = match visible
+            .iter()
+            .position(|index| *index == self.selected_file)
+        {
+            Some(position) if forward => visible[(position + 1).min(visible.len() - 1)],
+            Some(position) => visible[position.saturating_sub(1)],
+            // Sélection hors filtre : on se rabat sur une extrémité de la liste.
+            None if forward => visible[0],
+            None => last,
+        };
+        self.set_selected(next)
+    }
+
+    /// Sélectionne le fichier d'index global `index` s'il est visible avec le
+    /// filtre courant. Retourne `true` si la sélection a changé.
+    pub fn select_file(&mut self, index: usize) -> bool {
+        if !self.visible_indices().contains(&index) {
+            return false;
+        }
+        self.set_selected(index)
+    }
+
+    fn set_selected(&mut self, index: usize) -> bool {
+        if self.selected_file == index {
+            return false;
+        }
+        self.selected_file = index;
+        // Le patch affiché change : son défilement repart du début.
+        self.scroll = 0;
+        true
+    }
+
+    /// Remplace le filtre courant (un filtre vide est effacé) et recale la
+    /// sélection sur un fichier visible.
+    pub fn set_find(&mut self, find: Option<String>) {
+        self.find = find.filter(|query| !query.is_empty());
+        self.file_scroll = 0;
+        self.normalize_selection();
+    }
+
+    /// Remplace le diff chargé en conservant le fichier sélectionné s'il existe
+    /// encore, puis recale la sélection sur un fichier visible.
+    pub fn set_summary(&mut self, summary: DiffSummary) {
+        let previous = self
+            .selected_file_entry()
+            .map(|file| file.path.clone())
+            .and_then(|path| summary.files.iter().position(|file| file.path == path));
+        self.summary = Some(summary);
+        self.selected_file = previous.unwrap_or(0);
+        self.file_scroll = 0;
+        self.scroll = 0;
+        self.normalize_selection();
+    }
+
+    /// Cible de rechargement du diff affiché (périmètre, commit ou checkpoint).
+    pub fn reload_target(&self) -> DiffReload {
+        if let Some(checkpoint) = self.checkpoint {
+            return DiffReload::Checkpoint(checkpoint);
+        }
+        if self.scope == DiffScope::Commit {
+            return match self.commit.clone().filter(|hash| !hash.is_empty()) {
+                Some(hash) => DiffReload::Commit(hash),
+                None => DiffReload::Commits,
+            };
+        }
+        DiffReload::Scope(self.scope)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -231,8 +414,17 @@ impl ActivityFilter {
         match self {
             Self::All => true,
             Self::Tools => kind == ActivityKind::Tool,
-            Self::Errors => kind == ActivityKind::Error,
+            // Les sorties d'erreur du provider sont des erreurs comme les autres.
+            Self::Errors => matches!(kind, ActivityKind::Error | ActivityKind::ProviderStderr),
         }
+    }
+
+    /// Nombre d'entrées visibles avec ce filtre.
+    pub fn count(self, entries: &[ActivityEntry]) -> usize {
+        entries
+            .iter()
+            .filter(|entry| self.matches(entry.kind))
+            .count()
     }
 }
 
@@ -243,28 +435,112 @@ pub const MAX_ACTIVITY_ENTRIES: usize = 500;
 pub struct ActivityState {
     pub entries: Vec<ActivityEntry>,
     pub filter: ActivityFilter,
+    /// Index (dans `entries`) de l'entrée sélectionnée.
     pub selected: usize,
+    /// Décalage vertical du viewport, en lignes visuelles. Recalculé à chaque
+    /// rendu pour que l'entrée sélectionnée reste visible.
+    pub scroll: u16,
 }
 
 impl ActivityState {
+    /// Index des entrées visibles avec le filtre courant, dans l'ordre
+    /// chronologique (les plus récentes en dernier).
+    pub fn visible_indices(&self) -> Vec<usize> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| self.filter.matches(entry.kind))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Entrée sélectionnée, uniquement si elle est visible avec le filtre courant.
+    pub fn selected_entry(&self) -> Option<&ActivityEntry> {
+        self.entries
+            .get(self.selected)
+            .filter(|entry| self.filter.matches(entry.kind))
+    }
+
+    /// Ramène la sélection sur une entrée visible : la première si la sélection
+    /// courante est masquée par le filtre, `0` si aucune entrée n'est visible.
+    pub fn normalize_selection(&mut self) {
+        if self.selected_entry().is_some() {
+            return;
+        }
+        self.selected = self
+            .entries
+            .iter()
+            .position(|entry| self.filter.matches(entry.kind))
+            .unwrap_or(0);
+    }
+
+    /// Déplace la sélection parmi les entrées visibles du filtre courant.
+    pub fn move_selection(&mut self, forward: bool) {
+        let visible = self.visible_indices();
+        let Some(last) = visible.last().copied() else {
+            return;
+        };
+        let next = match visible.iter().position(|index| *index == self.selected) {
+            Some(position) if forward => visible[(position + 1).min(visible.len() - 1)],
+            Some(position) => visible[position.saturating_sub(1)],
+            // Sélection hors filtre : on se rabat sur une extrémité de la liste.
+            None if forward => visible[0],
+            None => last,
+        };
+        self.selected = next;
+    }
+
     /// Ajoute une entrée et conserve au plus `MAX_ACTIVITY_ENTRIES`.
+    ///
+    /// La sélection suit la queue de liste (l'entrée la plus récente) si elle y
+    /// était déjà ; sinon elle reste sur l'entrée courante.
     pub fn push(&mut self, entry: ActivityEntry) {
+        let was_at_tail = self.is_at_tail();
         self.entries.push(entry);
         if self.entries.len() > MAX_ACTIVITY_ENTRIES {
             let excess = self.entries.len() - MAX_ACTIVITY_ENTRIES;
             self.entries.drain(..excess);
             self.selected = self.selected.saturating_sub(excess);
         }
+        if was_at_tail {
+            self.selected = self.visible_indices().last().copied().unwrap_or(0);
+        } else {
+            self.normalize_selection();
+        }
     }
 
-    /// Remplace les entrées (en gardant les plus récentes) et borne la sélection.
+    /// Remplace les entrées (en gardant les plus récentes) et recale la sélection.
+    ///
+    /// L'entrée précédemment sélectionnée est conservée si elle existe encore et
+    /// reste visible ; sinon la plus récente entrée visible est sélectionnée.
     pub fn set_entries(&mut self, mut entries: Vec<ActivityEntry>) {
+        let previous_id = self.entries.get(self.selected).map(|entry| entry.id);
         if entries.len() > MAX_ACTIVITY_ENTRIES {
             let excess = entries.len() - MAX_ACTIVITY_ENTRIES;
             entries.drain(..excess);
         }
         self.entries = entries;
-        self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+        let visible = self.visible_indices();
+        self.selected = previous_id
+            .and_then(|id| self.entries.iter().position(|entry| entry.id == id))
+            .filter(|index| visible.contains(index))
+            .or_else(|| visible.last().copied())
+            .unwrap_or(0);
+    }
+
+    /// Vide les entrées (changement de thread) en conservant le filtre courant.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.selected = 0;
+        self.scroll = 0;
+    }
+
+    /// Vrai si la sélection est sur l'entrée visible la plus récente.
+    fn is_at_tail(&self) -> bool {
+        match self.visible_indices().last() {
+            Some(last) => *last == self.selected,
+            None => true,
+        }
     }
 }
 
@@ -554,9 +830,27 @@ fn byte_offset_at_char(text: &str, start: usize, end: usize, col_chars: usize) -
         .unwrap_or(end)
 }
 
+/// Entrée virtuelle de navigation affichée en tête de la liste Fichiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileNav {
+    Root,
+    Parent,
+}
+
+impl FileNav {
+    pub fn label(self) -> &'static str {
+        match self {
+            FileNav::Root => "Répertoire racine",
+            FileNav::Parent => "Répertoire précédent",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FileState {
     pub entries: Vec<FileEntry>,
+    /// Index de ligne combiné (lignes de navigation incluses, entrées réelles
+    /// décalées de `nav_count()`).
     pub selected: usize,
     pub path: Option<String>,
     pub content: Option<FileContent>,
@@ -581,6 +875,55 @@ pub struct FileState {
     pub search_truncated: bool,
     /// Nombre de fichiers scannés par la dernière recherche.
     pub search_files_scanned: u32,
+}
+
+impl FileState {
+    /// Dossier parent relatif du répertoire courant (`None` à la racine,
+    /// `Some("")` pour un répertoire de premier niveau).
+    pub fn parent_dir(&self) -> Option<String> {
+        let dir = self.dir.as_deref()?;
+        if dir.is_empty() {
+            return None;
+        }
+        let trimmed = dir.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(match trimmed.rfind('/') {
+            Some(index) => trimmed[..index].to_owned(),
+            None => String::new(),
+        })
+    }
+
+    pub fn has_parent(&self) -> bool {
+        self.parent_dir().is_some()
+    }
+
+    /// Nombre de lignes de navigation virtuelles en tête de liste (toujours
+    /// `Root`, plus `Parent` hors racine).
+    pub fn nav_count(&self) -> usize {
+        1 + usize::from(self.has_parent())
+    }
+
+    pub fn nav_entry(&self, row: usize) -> Option<FileNav> {
+        match row {
+            0 => Some(FileNav::Root),
+            1 if self.has_parent() => Some(FileNav::Parent),
+            _ => None,
+        }
+    }
+
+    pub fn total_rows(&self) -> usize {
+        self.nav_count() + self.entries.len()
+    }
+
+    pub fn entry_at(&self, row: usize) -> Option<&FileEntry> {
+        self.entries.get(row.checked_sub(self.nav_count())?)
+    }
+
+    pub fn selected_entry(&self) -> Option<&FileEntry> {
+        self.entry_at(self.selected)
+    }
 }
 
 #[derive(Default)]
@@ -952,6 +1295,18 @@ impl App {
         self.threads.get(self.selected).cloned()
     }
 
+    /// Vrai si le projet du thread sélectionné est un dépôt Git. Un projet
+    /// introuvable est considéré comme Git : le serveur reste seul juge.
+    pub fn selected_project_is_git(&self) -> bool {
+        let project_id = self
+            .selected_thread()
+            .map(|thread| thread.project_id)
+            .or_else(|| self.detail.as_ref().map(|detail| detail.summary.project_id));
+        project_id
+            .and_then(|id| self.projects.iter().find(|project| project.id == id))
+            .is_none_or(|project| project.is_git)
+    }
+
     /// Réinitialise l'état lié au projet/thread courant lors d'un changement de projet.
     pub fn reset_project_context(&mut self) {
         self.selected = 0;
@@ -971,8 +1326,7 @@ impl App {
         self.transcript.max_scroll = 0;
         self.transcript.search = None;
         self.transcript.search_index = 0;
-        self.activity.entries.clear();
-        self.activity.selected = 0;
+        self.activity.clear();
         self.files = Default::default();
         self.diff = Default::default();
         self.terminals = Default::default();

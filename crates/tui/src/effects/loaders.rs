@@ -108,7 +108,7 @@ pub(super) async fn load_thread(
                 if !same_thread {
                     app.transcript.follow = true;
                     app.transcript.scroll = 0;
-                    app.activity.entries.clear();
+                    app.activity.clear();
                     app.files = Default::default();
                     app.diff = Default::default();
                     app.terminals = Default::default();
@@ -169,31 +169,56 @@ pub(super) async fn load_activity(
     }
 }
 
+/// Charge le diff d'un périmètre pour le thread sélectionné.
 pub(super) async fn load_diff(app: &mut App, client: &Client, scope: DiffScope) {
+    load_diff_for(app, client, scope, None).await;
+}
+
+/// Charge le diff d'un périmètre (avec le hash du commit pour `DiffScope::Commit`).
+///
+/// Retourne `true` si le diff a été chargé : en cas d'échec, le diff affiché
+/// reste en place et le périmètre courant n'est pas modifié.
+pub(super) async fn load_diff_for(
+    app: &mut App,
+    client: &Client,
+    scope: DiffScope,
+    commit: Option<String>,
+) -> bool {
     let Some(thread) = app.selected_thread() else {
         app.error("Aucun thread sélectionné");
-        return;
+        return false;
     };
     let params = ThreadDiffParams {
         thread_id: thread.id,
         scope,
         run_id: None,
-        commit: None,
+        commit: commit.clone(),
         base: None,
     };
     match client.call(Method::ThreadDiff, params_value(&params)).await {
         Ok(value) => match serde_json::from_value::<DiffSummary>(value) {
             Ok(diff) => {
-                app.diff.summary = Some(diff);
+                app.diff.set_summary(diff);
                 app.diff.scope = scope;
-                app.diff.selected_file = 0;
-                app.diff.scroll = 0;
+                app.diff.commit = if scope == DiffScope::Commit {
+                    commit.filter(|hash| !hash.is_empty())
+                } else {
+                    None
+                };
+                app.diff.checkpoint = None;
                 app.panel = Panel::Diff;
                 app.focus = Focus::Panel;
+                true
             }
-            Err(err) => app.error(format!("Diff invalide: {err}")),
+            Err(err) => {
+                app.error(format!("Diff invalide: {err}"));
+                false
+            }
         },
-        Err(err) => app.error(format!("Diff indisponible: {err}")),
+        Err(err) => {
+            app.error(format!("Diff indisponible: {err}"));
+            false
+        }
     }
 }
 
@@ -212,7 +237,11 @@ pub(super) async fn load_files(app: &mut App, client: &Client, path: Option<Stri
             Ok(list) => {
                 app.files.entries = list.entries;
                 app.files.dir = dir;
-                app.files.selected = 0;
+                app.files.selected = if app.files.entries.is_empty() {
+                    app.files.total_rows().saturating_sub(1)
+                } else {
+                    app.files.nav_count()
+                };
                 app.files.scroll = 0;
                 app.files.search_active = false;
                 app.files.search_editing = false;
