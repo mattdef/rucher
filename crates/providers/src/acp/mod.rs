@@ -12,6 +12,30 @@ pub(crate) enum AcpFlavor {
     Vibe,
     OpenCode,
     Antigravity,
+    Claude,
+    DeepSeek,
+    Grok,
+    Kimi,
+    Muse,
+    Copilot,
+}
+
+impl AcpFlavor {
+    /// L'agent annonce-t-il l'extension non standard
+    /// `clientCapabilities.subagents` ? Omise pour les agents stricts
+    /// (Antigravity, DeepSeek Harness, Grok Build, Kimi Code, Muse Code,
+    /// GitHub Copilot).
+    pub(crate) fn announces_subagents(self) -> bool {
+        !matches!(
+            self,
+            AcpFlavor::Antigravity
+                | AcpFlavor::DeepSeek
+                | AcpFlavor::Grok
+                | AcpFlavor::Kimi
+                | AcpFlavor::Muse
+                | AcpFlavor::Copilot
+        )
+    }
 }
 
 const CATALOG_TTL: Duration = Duration::from_secs(60);
@@ -35,6 +59,52 @@ const ANTIGRAVITY_PERMISSION_MODES: &[RuntimeMode] = &[
 const ANTIGRAVITY_BYPASS_PERMISSION_MODES: &[RuntimeMode] = &[
     RuntimeMode::ReadOnly,
     RuntimeMode::AutoAcceptEdits,
+    RuntimeMode::Auto,
+    RuntimeMode::FullAccess,
+];
+const CLAUDE_PERMISSION_MODES: &[RuntimeMode] = &[
+    RuntimeMode::ReadOnly,
+    RuntimeMode::AutoAcceptEdits,
+    RuntimeMode::Auto,
+];
+const CLAUDE_BYPASS_PERMISSION_MODES: &[RuntimeMode] = &[
+    RuntimeMode::ReadOnly,
+    RuntimeMode::AutoAcceptEdits,
+    RuntimeMode::Auto,
+    RuntimeMode::FullAccess,
+];
+/// DeepSeek Harness n'expose aucun mode ACP : seul `Auto` est annoncé
+/// (approbations par outil via `session/request_permission`).
+const DEEPSEEK_PERMISSION_MODES: &[RuntimeMode] = &[RuntimeMode::Auto];
+/// Grok Build expose des modes de session (`plan`, `acceptEdits`, `default`,
+/// `bypassPermissions`…) : `FullAccess` est un opt-in explicite via les args
+/// de démarrage (`--always-approve`/`--yolo`/`--permission-mode …`).
+const GROK_PERMISSION_MODES: &[RuntimeMode] = &[
+    RuntimeMode::ReadOnly,
+    RuntimeMode::AutoAcceptEdits,
+    RuntimeMode::Auto,
+];
+const GROK_BYPASS_PERMISSION_MODES: &[RuntimeMode] = &[
+    RuntimeMode::ReadOnly,
+    RuntimeMode::AutoAcceptEdits,
+    RuntimeMode::Auto,
+    RuntimeMode::FullAccess,
+];
+/// Kimi Code expose ses quatre modes ACP (`plan`, `yolo`, `default`, `auto`).
+const KIMI_PERMISSION_MODES: &[RuntimeMode] = &[
+    RuntimeMode::ReadOnly,
+    RuntimeMode::AutoAcceptEdits,
+    RuntimeMode::Auto,
+    RuntimeMode::FullAccess,
+];
+/// Muse Code (Meta) n'a ni mode lecture seule/plan ni mode édition
+/// spécifique : seuls `Auto` (`onRequest`) et `FullAccess` (`allowAll`)
+/// sont exposés.
+const MUSE_PERMISSION_MODES: &[RuntimeMode] = &[RuntimeMode::Auto, RuntimeMode::FullAccess];
+/// GitHub Copilot : pas de mode édition spécifique ; `ReadOnly` via le mode
+/// `plan` + `allow_all = off`, `FullAccess` via `allow_all = on`.
+const COPILOT_PERMISSION_MODES: &[RuntimeMode] = &[
+    RuntimeMode::ReadOnly,
     RuntimeMode::Auto,
     RuntimeMode::FullAccess,
 ];

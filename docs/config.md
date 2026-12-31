@@ -6,7 +6,9 @@ Données : `~/.rucher` (surcharge : `RUCHER_HOME`), base SQLite `rucher.db`, wor
 ## Configuration automatique
 
 `rucher setup` détecte les agents installés (Codex CLI, OpenCode, Mistral Vibe, Google
-Antigravity CLI) et écrit un `config.toml` minimal avec `enabled = true` pour chacun :
+Antigravity CLI, Claude CLI via `claude-agent-acp`, DeepSeek Harness via `dsh`,
+Grok Build via `grok agent stdio`, Kimi Code via `kimi acp`, Muse Code via
+`muse acp`, GitHub Copilot via `copilot --acp --stdio`) et écrit un `config.toml` minimal avec `enabled = true` pour chacun :
 - `--dry-run` affiche le chemin cible et le TOML sans rien écrire ;
 - sans `--force`, une configuration existante n'est jamais écrasée ;
 - les étapes suivantes (auth, sandbox Windows Codex, `rucher doctor`, lancement) sont
@@ -15,6 +17,40 @@ Antigravity CLI) et écrit un `config.toml` minimal avec `enabled = true` pour c
 `rucher doctor --json` produit le même diagnostic que `rucher doctor` au format JSON
 structuré (outils, config, providers/auth/sandbox, agents détectés non configurés,
 répertoire de données, suggestions) pour le scripting.
+
+### Menu de configuration dans la TUI (`/setup`)
+
+Dans la TUI, la commande `/setup` (alias `/config`, également entrée de la palette
+« Configurer providers, CLI et agents ») ouvre un overlay de configuration qui lit et
+écrit `config.toml` via le serveur (`config.get` / `config.update`) :
+
+- onglet **Providers** : activer/désactiver chaque provider et éditer sa CLI
+  (`command` et `args` ; `command = "auto"` ou vide redonne la détection automatique,
+  et les `args` vides redonnent les arguments par défaut du provider) ;
+- onglet **Agents** : définir pour chaque agent `provider`, `model` et `variant`
+  (les trois champs de `[agents.<id>]`), par cycles `←`/`→` ou saisie libre, avec le
+  catalogue de modèles du provider chargé à la demande.
+
+`s` enregistre : le serveur réécrit `config.toml` et **recharge à chaud** le registre
+des providers et le catalogue d'agents, sans redémarrage ni relance de `rucher serve`
+(confirmation inline dans l'overlay) ; `r` recharge le snapshot depuis le serveur en
+abandonnant le brouillon, `Échap` ferme l'overlay. Au tout premier démarrage de la
+TUI, si `config.toml` n'existe pas encore, l'overlay s'ouvre automatiquement avec les
+providers détectés pré-activés dans le brouillon (rien n'est écrit tant que `s` n'est
+pas pressé ; `Échap` les ignore). Lors d'une réécriture, les sections inconnues du
+fichier (`[server]`, `[notifications]`, clés supplémentaires d'un provider ou d'un
+agent, etc.) sont préservées, mais les commentaires du fichier ne le sont pas.
+
+```toml
+[providers.codex]
+enabled = true
+# command / args modifiables dans /setup ; absents = auto-détection
+
+[agents.coder]
+provider = "codex"
+model = "..."
+variant = "high"
+```
 
 ## Providers
 
@@ -221,6 +257,386 @@ enabled = true
     `clientInfo.name = "rucher"` et laisse Antigravity gérer son identité, ses outils et son
     historique. Le quota du compte est partagé avec les autres surfaces Antigravity.
 
+## Claude CLI (ACP)
+
+Claude Code CLI n'a pas de mode ACP natif : Rucher le pilote via l'adaptateur ACP
+officiel `@agentclientprotocol/claude-agent-acp` (binaire `claude-agent-acp`, ACP v1
+sur stdio). L'ancien nom `claude-code-acp` est toléré en fallback de résolution.
+
+```toml
+[providers.claude]
+enabled = true
+# command absent ou "auto" : détection automatique de claude-agent-acp
+# ordre : command explicite > PATH (claude-agent-acp) > PATH (claude-code-acp)
+# command = "claude-agent-acp"
+# args omis = [] (aucun argument obligatoire)
+# args = ["--dangerously-skip-permissions"]   # FullAccess opt-in explicite
+```
+
+- **Installation** : `npm install -g @agentclientprotocol/claude-agent-acp` (binaire
+  `claude-agent-acp` dans le `PATH`), ou l'exécutable autonome publié par le projet
+  adaptateur (`claude-agent-acp` pour sa plateforme, à placer dans le `PATH` ou à
+  désigner via `command`). Claude CLI (`claude`) doit aussi être installé et
+  authentifié : c'est lui que l'adaptateur lance en arrière-plan. Rucher ne lance
+  jamais `claude` directement en ACP.
+- **Authentification** : Claude CLI gère seul ses credentials ; Rucher ne lit ni ne
+  copie aucun jeton et ne journalise jamais de secret.
+  - Se connecter : `claude auth login`, ou lancer `claude` puis `/login` ; vérifier
+    avec `claude auth status` (sonde `rucher doctor`/`rucher setup`, bornée à 5 s :
+    exit 0 = authentifié, exit 1 = non authentifié, autre code ou timeout =
+    `unchecked`).
+  - Variables d'environnement héritées par l'adaptateur (jamais loggées) :
+    `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` ;
+    le répertoire de configuration Claude peut être surchargé par
+    `CLAUDE_CONFIG_DIR`. Le programme `claude` de la sonde d'auth suit
+    `CLAUDE_CODE_EXECUTABLE` s'il est défini, sinon `claude` dans le `PATH`.
+  - En l'absence d'identifiants, un tour échoue avec un message actionnable
+    (`claude auth login`, `claude` puis `/login`, `ANTHROPIC_API_KEY`).
+- **Modèles & variants** : `claude-default` côté Rucher conserve le modèle par
+  défaut de la configuration Claude. Le catalogue `provider.models` est dynamique
+  (`configOptions` `model` et `effort` de `session/new`, cache court) ; les
+  variants d'`effort` sont exposés comme variants du modèle.
+- **Modes (`RuntimeMode` → option ACP `mode`)** :
+
+  | Rucher | Claude (`claude-agent-acp`) | Comportement |
+  |---|---|---|
+  | `ReadOnly` | `plan` | Exigé : si l'option `mode` ou la valeur `plan` est absente, le démarrage échoue explicitement plutôt que de continuer en mode permissif. |
+  | `AutoAcceptEdits` | `acceptEdits` (repli `default`) | Éditions approuvées automatiquement, commandes shell demandées. |
+  | `Auto` | `default` (repli `plan` **averti**) | Si `default` n'est pas proposé, repli sûr sur `plan` avec avertissement dans l'activité ; `None` si ni `default` ni `plan`. |
+  | `FullAccess` | `bypassPermissions` | **Non proposé par défaut** ; exposé seulement si `args` contient `--dangerously-skip-permissions` (le flag process reste l'opt-in, pas de repli permissif). |
+
+- **Reprise** : `session/resume` (sans replay d'historique) si annoncé, sinon
+  `session/load` (si `loadSession`) via la reprise générique ACP, sinon
+  `session/new` sur session introuvable. Une authentification requise ou une
+  connexion morte n'est jamais convertie en repli silencieux.
+- **Limites** : pas de mode ACP natif dans Claude Code CLI (tout passe par
+  l'adaptateur externe, qui doit être installé) ; `conversation_rollback = false` :
+  `thread.rollback` et `thread.rewind` fonctionnent par reconstruction de
+  contexte (handoff, session provider invalidée), comme pour les autres
+  providers ACP sans rollback natif.
+
+## DeepSeek Harness (ACP)
+
+Rucher pilote **DeepSeek Harness** via son harnais CLI officiel `dsh`
+(package npm `@deepseek-ai/dsh`), avec le profil ACP `dsh --profile acp`
+(ACP v1 sur stdio ; `stdout` est réservé au protocole). Le profil ACP
+officiel annonce `sessionCapabilities: { close, list, resume }`, pas de
+`session/load`, pas de modes ACP, et `authMethods: []` (authentification
+gérée par le harnais lui-même).
+
+```toml
+[providers.deepseek]
+enabled = true
+# command absent ou "auto" : détection automatique de dsh dans le PATH
+# ordre : command explicite (fichier ou PATH) > PATH (dsh)
+# command = "dsh"
+# args omis = ["--profile", "acp"] ; un args explicite remplace le défaut
+# args = ["--profile", "acp"]
+```
+
+- **Installation** : `npm install -g @deepseek-ai/dsh` (prérequis :
+  Node.js/npm ; le harnais est en preview officielle). Vérifier la
+  présence du binaire avec `dsh --profile acp --help`.
+- **Authentification** : le harnais gère seul ses credentials ; Rucher ne
+  lit, ne copie ni ne journalise aucun secret.
+  - `DEEPSEEK_API_KEY` dans l'environnement du serveur Rucher (héritée par
+    le processus enfant), ou dans `$DSH_HOME/.env`
+    (`DSH_HOME` vaut `~/.dsh` par défaut) ;
+  - ou store `$DSH_HOME/.credentials.yaml`, écrit par `dsh web`
+    (**Settings → Models**) lors de la configuration d'un fournisseur.
+  - La sonde `rucher doctor`/`rucher setup` ne teste que la présence :
+    variable non vide, clé non vide dans `.env`, ou fichier de credentials
+    non vide (`metadata` uniquement, contenu jamais lu ni journalisé).
+  - En l'absence d'identifiants, un tour échoue avec un message
+    actionnable (`DEEPSEEK_API_KEY`, `~/.dsh/.env`, `dsh web` Settings →
+    Models) ; Rucher ne tente aucun `authenticate` inventé (`authMethods`
+    est vide).
+- **Modèles & variants** : `deepseek-default` côté Rucher conserve le
+  modèle actif configuré côté DSH. Le catalogue `provider.models` est
+  dynamique (`configOptions` de `session/new`, cache court) : l'option
+  `model` expose des modèles groupés par fournisseur, dont les valeurs
+  opaques (chaînes JSON, ex. `["deepseek-official","deepseek-v4-pro"]`)
+  sont conservées telles quelles comme ids de modèles. Les niveaux
+  `reasoning_effort` (catégorie `thought_level`) sont exposés comme
+  variants ; la valeur `""` (défaut du fournisseur) est ignorée comme
+  variant. La sélection passe par `session/set_config_option` (`model`
+  puis `reasoning_effort`), qui renvoie le nouvel état complet.
+- **Modes** : DSH n'expose **aucun mode ACP** — seul le mode `Auto` de
+  Rucher est annoncé (jamais `ReadOnly` ni `FullAccess`, qui seraient
+  mensongers). Les demandes d'approbation passent donc par outil, via
+  `session/request_permission` (choix `allow_once`/`reject_once`). Le
+  harnais a sa propre variable `DSH_PERMISSION_MODE` (défaut
+  `workspace-write`) : `danger-full-access` désactive les approbations
+  côté DSH ; elle est **hors** des modes Rucher et n'est jamais posée ni
+  surchargée par Rucher.
+- **Reprise** : `session/resume` (annoncée par l'agent) restaure l'état
+  sans replay d'historique ; `session/load` n'existe pas chez DSH et
+  n'est jamais tenté. Le shutdown envoie `session/close` (annoncé)
+  avant l'arrêt du processus.
+- **Limites** : pas de `session/load`/replay au-delà de `session/resume` ;
+  pas de plans, commandes disponibles, terminaux ni élicitation annoncés
+  par le profil ACP officiel ; pas de sous-agents ACP (le profil n'émet
+  pas `subagent_update`, `subagents = false`) ; `conversation_rollback =
+  false` : `thread.rollback` et `thread.rewind` passent par reconstruction
+  de contexte (handoff), comme pour les autres providers ACP sans
+  rollback natif.
+
+## Grok Build (ACP)
+
+Rucher pilote **Grok Build** (xAI, CLI `grok`) via sa commande ACP
+`grok agent stdio` (ACP v1 sur stdio).
+
+```toml
+[providers.grok]
+enabled = true
+# command absent ou "auto" : détection automatique de grok
+# ordre : command explicite > PATH (grok) > $GROK_HOME/bin/grok(.exe)
+#         > ~/.grok/bin/grok(.exe) (source user-install)
+# command = "grok"
+# args omis = ["agent", "stdio"] ; un args explicite remplace tout le défaut
+# (--model/--always-approve/--yolo/--permission-mode vont après "agent", avant "stdio")
+# args = ["agent", "--always-approve", "stdio"]   # FullAccess opt-in explicite
+```
+
+- **Installation** : `curl -fsSL https://x.ai/cli/install.sh | bash` (macOS/Linux),
+  `irm https://x.ai/cli/install.ps1 | iex` (Windows PowerShell), ou
+  `npm install -g @xai-official/grok`. Le binaire arrive souvent dans
+  `~/.grok/bin`.
+- **Authentification** : après `initialize`, l'agent annonce ses `authMethods`
+  (`xai.api_key` si `XAI_API_KEY`/BYOK, `cached_token` si login en cache via
+  `grok login`, et une méthode interactive `grok.com`/`oidc`). Un appel
+  `authenticate` est **obligatoire** avant `session/new`/`session/prompt`,
+  sinon les opérations de session sont rejetées. Rucher choisit :
+  `xai.api_key` si `XAI_API_KEY` est définie non vide et annoncée, sinon
+  `cached_token` si annoncée, sinon aucun appel (le `session/new` renverra
+  alors l'erreur d'auth). L'appel envoie toujours `_meta: { "headless": true }`.
+  La variable `RUCHER_GROK_AUTH_METHOD` force la méthode via
+  `with_auth_method`. Se connecter : `grok login` (ou `grok login --device-auth`
+  en SSH/headless), ou définir `XAI_API_KEY`. La sonde `rucher doctor`/`setup`
+  teste la présence de `XAI_API_KEY` ou d'un `$GROK_HOME/auth.json` non vide
+  (`metadata` uniquement, contenu jamais lu ni journalisé).
+- **Modèles & variants** : `grok-default` côté Rucher conserve le modèle par
+  défaut de Grok. Le catalogue `provider.models` est dynamique
+  (`configOptions` de `session/new` : `model`, catégorie `model`, et
+  `reasoning_effort`, catégorie `thought_level`, valeurs `low`/`medium`/`high`/
+  `xhigh`) ; la sélection passe par `session/set_config_option`.
+- **Modes (`RuntimeMode` → mode ACP)** :
+
+  | Rucher | Grok Build | Comportement |
+  |---|---|---|
+  | `ReadOnly` | `plan` | Exigé : erreur explicite si la surface de modes est absente ou `plan` non proposé (jamais de mode permissif silencieux). |
+  | `AutoAcceptEdits` | `acceptEdits` (repli `default`/`agent`) | Éditions approuvées automatiquement. |
+  | `Auto` | `default` (repli `ask`/`agent`) | Approbations demandées selon la politique Grok. |
+  | `FullAccess` | `bypassPermissions` | **Non proposé par défaut** ; exposé seulement si les args contiennent `--always-approve`, `--yolo` ou `--permission-mode=bypassPermissions` (ou la paire) — le flag process reste l'opt-in. |
+
+  Les modes peuvent arriver via l'option `mode` des `configOptions`
+  (`session/set_config_option`) ou via `modes.availableModes`
+  (`session/set_mode`) ; Rucher préfère la première surface.
+- **Reprise** : `resume = true` (reprise générique ACP `session/resume` →
+  `session/load` → `session/new` selon les capacités annoncées, repli
+  uniquement sur session introuvable) ; `dynamic_models = true`,
+  `subagents = false`, `conversation_rollback = false`.
+- **Limites** : Grok n'expose pas de surface de modes native complète selon
+  les versions (les modes passent par la surface ACP adaptée, quand elle
+  existe) ; `thread.rollback`/`thread.rewind` passent par reconstruction de
+  contexte (handoff, session provider invalidée), comme pour les autres
+  providers ACP sans rollback natif.
+
+## Kimi Code (ACP)
+
+Rucher pilote **Kimi Code** (Moonshot, CLI `kimi`) via sa commande ACP
+`kimi acp` (ACP v1 sur stdio ; `loadSession: true`,
+`sessionCapabilities: {list, resume, close, delete, fork, additionalDirectories}`,
+`promptCapabilities.image: true`).
+
+```toml
+[providers.kimi]
+enabled = true
+# command absent ou "auto" : détection automatique de kimi
+# ordre : command explicite > PATH (kimi)
+#         > $KIMI_INSTALL_DIR/bin/kimi(.exe) si défini, sinon ~/.kimi-code/bin/kimi(.exe)
+#         (Windows : %USERPROFILE%\.kimi-code\bin\kimi.exe), et ~/.local/bin/kimi (Unix)
+# command = "kimi"
+# args omis = ["acp"] ; un args explicite remplace tout le défaut
+# args = ["acp"]
+```
+
+- **Installation** : `curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash`,
+  Windows PowerShell `irm https://code.kimi.com/kimi-code/install.ps1 | iex`
+  (Git for Windows requis), ou `npm install -g @moonshot-ai/kimi-code`
+  (Node 22.19+). Le binaire arrive sous `~/.kimi-code/bin`.
+- **Authentification** : `kimi login` (OAuth device flow) se lance **dans un
+  terminal** — la méthode annoncée est de type `terminal` et Rucher ne
+  l'appelle jamais via `authenticate`. Credentials dans
+  `$KIMI_CODE_HOME/credentials/*.json` (`KIMI_CODE_HOME` vaut `~/.kimi-code`
+  par défaut), ou provider configuré dans `$KIMI_CODE_HOME/config.toml`
+  (`[providers.*]` avec `api_key` ou `api_key_env`), ou paire d'env
+  `KIMI_MODEL_NAME` + `KIMI_MODEL_API_KEY` (les deux non vides). `KIMI_API_KEY`
+  seul est ignoré par la CLI actuelle et n'est pas présenté comme suffisant.
+  `session/new`/`session/prompt` non authentifiés échouent en `-32000`
+  (`AUTH_REQUIRED`) avec un message actionnable (`kimi login`, config
+  provider, paire d'env). La sonde `rucher doctor`/`setup` teste la présence
+  (env, au moins un `.json` non vide dans `credentials/`, `[providers.*]`
+  avec `api_key`/`api_key_env` non vide parse via TOML) sans jamais lire ni
+  journaliser de secret.
+- **Modèles & variants** : `kimi-default` côté Rucher conserve le modèle par
+  défaut de Kimi. Le catalogue `provider.models` est dynamique
+  (`configOptions` de `session/new` : `model`, catégorie `model` ; `thinking`,
+  catégorie `thought_level`, valeurs `off`/`on` ou `off`/`low`/`high`/`max`
+  selon le modèle) ; la sélection passe par `session/set_config_option`.
+- **Modes (`RuntimeMode` → mode ACP)** :
+
+  | Rucher | Kimi Code | Comportement |
+  |---|---|---|
+  | `ReadOnly` | `plan` | Exigé : erreur explicite si `plan` absent ou surface de modes absente. |
+  | `AutoAcceptEdits` | `yolo` (repli `default`) | Auto-approuve les opérations courantes, demande encore pour les actions sensibles. |
+  | `Auto` | `default` (repli sûr `plan` **averti**) | Approbations manuelles ; si `default` absent, repli `plan` avec avertissement. |
+  | `FullAccess` | `auto` (repli `yolo`) | Approuve automatiquement les opérations sensibles (deny rules honorées côté Kimi). |
+
+  Les modes peuvent arriver via l'option `mode` des `configOptions`
+  (catégorie `mode`) et/ou les `modes.availableModes` top-level : Rucher
+  utilise `session/set_config_option` si l'option mode existe, sinon
+  `session/set_mode`.
+- **Reprise** : `resume = true`, `dynamic_models = true`,
+  `subagents = false`, `conversation_rollback = false` (reprise générique
+  ACP `session/resume`/`session/load` selon les capacités annoncées).
+- **Limites** : l'authentification `kimi login` est terminale (pas de
+  `authenticate` côté Rucher) ; `thread.rollback`/`thread.rewind` passent par
+  reconstruction de contexte (handoff), comme pour les autres providers ACP
+  sans rollback natif.
+
+## Muse Code (ACP)
+
+Rucher pilote **Muse Code** — produit **Meta Platforms** (pas Amazon) —
+via le CLI `muse` et sa commande ACP `muse acp` (ACP v1 sur stdio).
+
+```toml
+[providers.muse]
+enabled = true
+# command absent ou "auto" : détection automatique de muse
+# ordre : command explicite > PATH (muse) > $MUSE_INSTALL_DIR/muse(.exe)
+#         ou $MUSE_INSTALL_DIR/bin/muse(.exe)
+#         > ~/.local/bin/muse (Unix) / %LOCALAPPDATA%\Programs\muse\muse.exe (Windows)
+# command = "muse"
+# args omis = ["acp"] ; un args explicite remplace tout le défaut
+# args = ["acp", "--trust-workspace"]
+```
+
+- **Installation** : macOS/Linux `curl -fsSL https://dev.meta.ai/install.sh | bash` ;
+  Windows PowerShell `irm https://dev.meta.ai/install.ps1 | iex`. Le binaire
+  arrive sous `~/.local/bin/muse` (Unix) ou
+  `%LOCALAPPDATA%\Programs\muse\muse.exe` (Windows) ; `MUSE_INSTALL_DIR`
+  peut déplacer l'installation.
+- **Options** : après `acp`, `--trust-workspace` (skills/règles + réglages
+  MCP), `--model`, `--no-session-log`, `--disable-request-user-input`,
+  `-c KEY=VALUE`. Les flags d'approbation (`--yolo`, `--approval-mode`) sont
+  **refusés** côté `muse acp` : l'approbation se choisit par mode de session.
+- **Authentification** : `muse login` (device code) au terminal,
+  `muse auth set` (clé API Meta) ou `META_API_KEY` dans l'environnement du
+  serveur Rucher. Credential sauvegardé dans `~/.config/muse/auth.json`
+  (schéma v1, map `providers`) — ordre de résolution respecté par la sonde :
+  `MUSE_AUTH_PATH`, puis `XDG_CONFIG_HOME/muse/auth.json`, puis
+  `$HOME/.config/muse/auth.json` / `%USERPROFILE%\.config\muse\auth.json`.
+  Après `muse logout`, le fichier subsiste mais `providers` est vidé : la
+  sonde vérifie donc que `providers` est un **objet non vide** (JSON parsé,
+  valeurs jamais lues ni journalisées). Côté ACP, l'agent n'annonce qu'une
+  méthode de login (URL d'elicitation non supportée par Rucher) : Rucher
+  guide vers `muse login` au terminal et n'appelle jamais `authenticate`
+  automatiquement. Une session refusée (« log in to Muse before opening a
+  session », ou `-32000`) devient une erreur actionnable.
+- **Modèles & variants** : `muse-default` côté Rucher conserve le modèle par
+  défaut de Muse. Le catalogue `provider.models` est dynamique
+  (`configOptions` `model`, catégorie `model`, et effort
+  `effort`/`reasoning_effort`, catégorie `thought_level`) ; la sélection
+  passe par `session/set_config_option`.
+- **Modes (`RuntimeMode` → mode ACP)** :
+
+  | Rucher | Muse Code | Comportement |
+  |---|---|---|
+  | `Auto` | `onRequest` (repli `promptUnmatched`, `askFirst`, `agent`) | Sans surface/valeur de mode : aucun changement (le défaut Muse est déjà `onRequest`/`promptUnmatched`). |
+  | `FullAccess` | `allowAll` (repli `yolo`) | **Exigé** : erreur explicite si aucune surface/valeur n'est trouvée (jamais laisser croire que FullAccess est actif). |
+  | `ReadOnly`, `AutoAcceptEdits` | — | **Non supportés** (pas de mode lecture seule/plan ni d'édition spécifique) : seuls `Auto`/`FullAccess` sont exposés. |
+
+  Les valeurs officielles sont `allowAll`, `promptUnmatched`, `onRequest`,
+  `denyUnmatched` (alias `askFirst`, `denyUnlisted`, `yolo` tolérés
+  s'ils apparaissent). Application via l'option `mode` des `configOptions`
+  (`session/set_config_option`) sinon `session/set_mode`.
+- **Reprise** : `resume = true`, `dynamic_models = true`,
+  `subagents = false`, `conversation_rollback = false`. L'agent annonce
+  list/resume/load (avec replay) mais **pas de `session/close`** : Rucher ne
+  le force jamais.
+- **Limites** : pas de mode lecture seule (un plan Muse n'empêche pas les
+  écritures comme chez les autres providers) ; `thread.rollback`/
+  `thread.rewind` passent par reconstruction de contexte (handoff), comme
+  pour les autres providers ACP sans rollback natif.
+
+## GitHub Copilot (ACP)
+
+Rucher pilote **GitHub Copilot CLI** via sa commande ACP
+`copilot --acp --stdio` (ACP v1, public preview, sur stdio).
+`--acp --port` serait TCP et est inutilisable ici.
+
+```toml
+[providers.copilot]
+enabled = true
+# command absent ou "auto" : détection automatique de copilot
+# ordre : command explicite > PATH (copilot) > ~/.local/bin/copilot (Unix)
+# command = "copilot"
+# args omis = ["--acp", "--stdio"] ; un args explicite remplace tout le défaut
+# args = ["--acp", "--stdio", "--effort=high"]
+```
+
+- **Installation** : `npm install -g @github/copilot` (Node 22+),
+  `winget install GitHub.Copilot` (Windows), `brew install --cask copilot-cli`,
+  ou le script Unix `curl -fsSL https://gh.io/copilot-install | bash`
+  (binaire sous `$HOME/.local/bin/copilot`). Options serveur possibles via
+  `args` : `--effort=low|medium|high|xhigh|max`, `--available-tools`,
+  `--excluded-tools`, `--sandbox`/`--no-sandbox`.
+- **Authentification** (ordre documenté par GitHub) : variable d'env
+  `COPILOT_GITHUB_TOKEN` (recommandé), `GH_TOKEN` ou `GITHUB_TOKEN` non vide
+  — seuls les PAT fine-grained (`github_pat_`) et les jetons `gho_`/`ghu_`
+  sont supportés, les PAT classiques `ghp_` sont **refusés** par GitHub —,
+  sinon login sauvegardé (`copilot login`, OAuth device/browser ; stocké
+  dans le keychain OS ou en clair dans `~/.copilot/config.json`,
+  `$COPILOT_HOME/config.json` si `COPILOT_HOME` est défini), sinon
+  `gh auth token` en repli. Côté ACP, une session non authentifiée échoue
+  (« Authentication required », souvent `-32000`) et Rucher affiche un
+  message actionnable (`copilot login` / `--device-code`, variables,
+  `gh auth login`) ; aucun `authenticate` n'est appelé automatiquement. La
+  sonde `rucher doctor`/`setup` teste la présence (env non vide — nom de la
+  variable seulement — ou login dans `config.json` : `loggedInUsers` non
+  vide ou `copilot_tokens` non vide, parsé sans jamais journaliser de secret).
+- **Modèles & variants** : `copilot-default` côté Rucher conserve le modèle
+  par défaut de Copilot. Le catalogue `provider.models` est dynamique
+  (`configOptions` de `session/new`/`load` : `model`, `reasoning_effort`
+  catégorie `thought_level`, `mode`, `allow_all`, `agent`) ; la sélection
+  passe par `session/set_config_option`.
+- **Modes (`RuntimeMode` → mode ACP + `allow_all`)** : les identifiants de
+  modes Copilot sont des URLs ACP —
+  `https://agentclientprotocol.com/protocol/session-modes#agent|#plan|#autopilot`
+  (formes courtes `agent`/`plan`/`autopilot`/`interactive` aussi acceptées
+  en matching). Il n'y a **pas** de mode édition spécifique : `AutoAcceptEdits`
+  n'est pas exposé.
+
+  | Rucher | Copilot | Comportement |
+  |---|---|---|
+  | `ReadOnly` | mode `#plan` + `allow_all = off` | `plan` **exigé** (erreur explicite si surface absente ou `plan` absent) ; `allow_all` éteint avant/avec le mode (si déjà `off`, aucun envoi). |
+  | `Auto` | mode `#agent` (repli `#interactive`) + `allow_all = off` | Si pas de surface de modes, le défaut Copilot est laissé ; `allow_all` éteint s'il est `on`. |
+  | `FullAccess` | mode `#agent` (repli `#interactive`) + `allow_all = on` | `allow_all` **requis** : erreur explicite s'il est absent (ne jamais prétendre FullAccess) ; le mode agent est appliqué avant d'allumer `allow_all`. |
+
+  `autopilot` n'est **pas** utilisé : il contrôle la continuation autonome,
+  pas les permissions. Le mode passe par l'option `mode` des `configOptions`
+  (`session/set_config_option`, configId `mode`) si elle existe, sinon
+  `session/set_mode` ; `allow_all` passe toujours par
+  `session/set_config_option { configId: "allow_all", value: "on"|"off" }`.
+- **Reprise** : `resume = true`, `dynamic_models = true`,
+  `subagents = false`, `conversation_rollback = false` (load/resume/close
+  selon les capacités annoncées par la version installée).
+- **Limites** : ACP Copilot est en **public preview** (les surfaces
+  `configOptions`/`modes` peuvent varier selon les versions) ;
+  `thread.rollback`/`thread.rewind` passent par reconstruction de contexte
+  (handoff), comme pour les autres providers ACP sans rollback natif.
+
 ## Agents spécialisés
 
 Rucher embarque un catalogue d'agents spécialisés sélectionnables pour chaque thread
@@ -310,8 +726,9 @@ L'agent racine peut déléguer via des blocs exacts, **hors fence de code** :
 - **Limite rollback** : le rollback conversationnel natif est désactivé pour les threads
   pilotés par un agent délégant (un run = plusieurs tours provider) ; rollback et rewind
   passent alors par reconstruction de contexte (handoff), toujours acceptés.
-- La configuration `[agents.*]` est relue **au démarrage du serveur** (pas de
-  rechargement à chaud) ; un run interrompu par l'arrêt du serveur n'est pas repris
+- La configuration `[agents.*]` est relue **au démarrage du serveur** et à chaud via
+  `/setup` dans la TUI (`config.update` réécrit le fichier et recharge le catalogue
+  sans redémarrage) ; un run interrompu par l'arrêt du serveur n'est pas repris
   automatiquement (il est marqué interrompu au redémarrage).
 
 ## Serveur

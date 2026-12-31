@@ -206,6 +206,146 @@ impl ProviderRegistry {
             }
             registry.register(Arc::new(provider));
         }
+        if let Some(deepseek_config) = config.providers.get("deepseek")
+            && deepseek_config.enabled.unwrap_or(true)
+        {
+            let configured = deepseek_config
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
+            let resolved = crate::binary::resolve_deepseek_command(configured);
+            let program = match &resolved {
+                Ok(resolved) => resolved.program.clone(),
+                Err(_) => configured.unwrap_or("dsh").to_owned(),
+            };
+            let args = if deepseek_config.args.is_empty() {
+                vec!["--profile".to_owned(), "acp".to_owned()]
+            } else {
+                deepseek_config.args.clone()
+            };
+            let mut provider = AcpProvider::deepseek(program, args);
+            if let Ok(resolved) = resolved {
+                provider = provider.with_source(resolved.source);
+            }
+            registry.register(Arc::new(provider));
+        }
+        if let Some(grok_config) = config.providers.get("grok")
+            && grok_config.enabled.unwrap_or(true)
+        {
+            let configured = grok_config
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
+            let resolved = crate::binary::resolve_grok_command(configured);
+            let program = match &resolved {
+                Ok(resolved) => resolved.program.clone(),
+                Err(_) => configured.unwrap_or("grok").to_owned(),
+            };
+            let args = if grok_config.args.is_empty() {
+                vec!["agent".to_owned(), "stdio".to_owned()]
+            } else {
+                grok_config.args.clone()
+            };
+            let auth_method = std::env::var("RUCHER_GROK_AUTH_METHOD").ok();
+            let mut provider = AcpProvider::grok(program, args).with_auth_method(auth_method);
+            if let Ok(resolved) = resolved {
+                provider = provider.with_source(resolved.source);
+            }
+            registry.register(Arc::new(provider));
+        }
+        if let Some(kimi_config) = config.providers.get("kimi")
+            && kimi_config.enabled.unwrap_or(true)
+        {
+            let configured = kimi_config
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
+            let resolved = crate::binary::resolve_kimi_command(configured);
+            let program = match &resolved {
+                Ok(resolved) => resolved.program.clone(),
+                Err(_) => configured.unwrap_or("kimi").to_owned(),
+            };
+            let args = if kimi_config.args.is_empty() {
+                vec!["acp".to_owned()]
+            } else {
+                kimi_config.args.clone()
+            };
+            let mut provider = AcpProvider::kimi(program, args);
+            if let Ok(resolved) = resolved {
+                provider = provider.with_source(resolved.source);
+            }
+            registry.register(Arc::new(provider));
+        }
+        if let Some(muse_config) = config.providers.get("muse")
+            && muse_config.enabled.unwrap_or(true)
+        {
+            let configured = muse_config
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
+            let resolved = crate::binary::resolve_muse_command(configured);
+            let program = match &resolved {
+                Ok(resolved) => resolved.program.clone(),
+                Err(_) => configured.unwrap_or("muse").to_owned(),
+            };
+            let args = if muse_config.args.is_empty() {
+                vec!["acp".to_owned()]
+            } else {
+                muse_config.args.clone()
+            };
+            let mut provider = AcpProvider::muse(program, args);
+            if let Ok(resolved) = resolved {
+                provider = provider.with_source(resolved.source);
+            }
+            registry.register(Arc::new(provider));
+        }
+        if let Some(copilot_config) = config.providers.get("copilot")
+            && copilot_config.enabled.unwrap_or(true)
+        {
+            let configured = copilot_config
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
+            let resolved = crate::binary::resolve_copilot_command(configured);
+            let program = match &resolved {
+                Ok(resolved) => resolved.program.clone(),
+                Err(_) => configured.unwrap_or("copilot").to_owned(),
+            };
+            let args = if copilot_config.args.is_empty() {
+                vec!["--acp".to_owned(), "--stdio".to_owned()]
+            } else {
+                copilot_config.args.clone()
+            };
+            let mut provider = AcpProvider::copilot(program, args);
+            if let Ok(resolved) = resolved {
+                provider = provider.with_source(resolved.source);
+            }
+            registry.register(Arc::new(provider));
+        }
+        if let Some(claude_config) = config.providers.get("claude")
+            && claude_config.enabled.unwrap_or(true)
+        {
+            let configured = claude_config
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
+            let resolved = crate::binary::resolve_claude_command(configured);
+            let program = match &resolved {
+                Ok(resolved) => resolved.program.clone(),
+                Err(_) => configured.unwrap_or("claude-agent-acp").to_owned(),
+            };
+            let mut provider = AcpProvider::claude(program, claude_config.args.clone());
+            if let Ok(resolved) = resolved {
+                provider = provider.with_source(resolved.source);
+            }
+            registry.register(Arc::new(provider));
+        }
         Ok(registry)
     }
 }

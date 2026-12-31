@@ -11,7 +11,7 @@ use super::AcpFlavor;
 use super::catalog::probe_catalog_session;
 use super::provider::AcpProvider;
 use super::session::AcpSession;
-use super::support::is_auth_required;
+use super::support::{is_auth_required, select_grok_auth_method};
 use crate::jsonrpc_stdio::{JsonRpcError, RpcConnection, spawn_jsonrpc};
 use crate::traits::{Provider, ProviderEvent, ProviderSession, StartSessionParams, TurnPrompt};
 
@@ -1245,6 +1245,1703 @@ fn antigravity_provider_capabilities_follow_safe_mode_mapping() {
             RuntimeMode::FullAccess
         ]
     );
+}
+
+#[test]
+fn claude_provider_capabilities_follow_safe_mode_mapping() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let exe = dir.path().join(if cfg!(windows) {
+        "claude-agent-acp.exe"
+    } else {
+        "claude-agent-acp"
+    });
+    std::fs::write(&exe, b"stub").unwrap();
+    let program = exe.to_string_lossy().into_owned();
+
+    let provider = AcpProvider::claude(program.clone(), Vec::new());
+    let info = provider.info();
+    assert_eq!(info.id, "claude");
+    assert_eq!(info.name, "Claude CLI");
+    assert!(info.available);
+    assert!(info.capabilities.resume);
+    assert!(!info.capabilities.conversation_rollback);
+    assert!(info.capabilities.subagents);
+    assert_eq!(info.capabilities.models[0].id, "claude-default");
+    assert_eq!(
+        info.capabilities.permission_modes,
+        vec![
+            RuntimeMode::ReadOnly,
+            RuntimeMode::AutoAcceptEdits,
+            RuntimeMode::Auto
+        ]
+    );
+    assert!(provider.args.is_empty(), "aucun argument par défaut");
+
+    let bypass = AcpProvider::claude(program, vec!["--dangerously-skip-permissions".to_owned()]);
+    assert_eq!(
+        bypass.info().capabilities.permission_modes,
+        vec![
+            RuntimeMode::ReadOnly,
+            RuntimeMode::AutoAcceptEdits,
+            RuntimeMode::Auto,
+            RuntimeMode::FullAccess
+        ]
+    );
+}
+
+#[test]
+fn deepseek_provider_capabilities_and_default_args() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let exe = dir
+        .path()
+        .join(if cfg!(windows) { "dsh.exe" } else { "dsh" });
+    std::fs::write(&exe, b"stub").unwrap();
+    let program = exe.to_string_lossy().into_owned();
+
+    let provider = AcpProvider::deepseek(program.clone(), Vec::new());
+    let info = provider.info();
+    assert_eq!(info.id, "deepseek");
+    assert_eq!(info.name, "DeepSeek Harness");
+    assert!(info.available);
+    assert!(info.capabilities.resume);
+    assert!(!info.capabilities.conversation_rollback);
+    assert!(!info.capabilities.subagents);
+    assert_eq!(info.capabilities.models[0].id, "deepseek-default");
+    assert_eq!(
+        info.capabilities.permission_modes,
+        vec![RuntimeMode::Auto],
+        "pas de modes ACP chez DSH : seul Auto est exposé"
+    );
+    assert_eq!(
+        provider.args,
+        vec!["--profile".to_owned(), "acp".to_owned()]
+    );
+
+    // Un args explicite remplace le défaut et est utilisé tel quel.
+    let explicit = AcpProvider::deepseek(
+        program,
+        vec![
+            "--profile".to_owned(),
+            "acp".to_owned(),
+            "--extra".to_owned(),
+        ],
+    );
+    assert_eq!(
+        explicit.args,
+        vec![
+            "--profile".to_owned(),
+            "acp".to_owned(),
+            "--extra".to_owned()
+        ]
+    );
+    assert_eq!(
+        explicit.info().capabilities.permission_modes,
+        vec![RuntimeMode::Auto]
+    );
+}
+
+#[test]
+fn grok_provider_capabilities_and_default_args() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let exe = dir
+        .path()
+        .join(if cfg!(windows) { "grok.exe" } else { "grok" });
+    std::fs::write(&exe, b"stub").unwrap();
+    let program = exe.to_string_lossy().into_owned();
+
+    let provider = AcpProvider::grok(program.clone(), Vec::new());
+    let info = provider.info();
+    assert_eq!(info.id, "grok");
+    assert_eq!(info.name, "Grok Build");
+    assert!(info.available);
+    assert!(info.capabilities.resume);
+    assert!(!info.capabilities.conversation_rollback);
+    assert!(!info.capabilities.subagents);
+    assert_eq!(info.capabilities.models[0].id, "grok-default");
+    assert_eq!(
+        info.capabilities.permission_modes,
+        vec![
+            RuntimeMode::ReadOnly,
+            RuntimeMode::AutoAcceptEdits,
+            RuntimeMode::Auto
+        ]
+    );
+    assert_eq!(provider.args, vec!["agent".to_owned(), "stdio".to_owned()]);
+
+    // Opt-in FullAccess explicites.
+    for args in [
+        vec![
+            "agent".to_owned(),
+            "--always-approve".to_owned(),
+            "stdio".to_owned(),
+        ],
+        vec!["agent".to_owned(), "--yolo".to_owned(), "stdio".to_owned()],
+        vec![
+            "agent".to_owned(),
+            "--permission-mode=bypassPermissions".to_owned(),
+            "stdio".to_owned(),
+        ],
+        vec![
+            "agent".to_owned(),
+            "--permission-mode".to_owned(),
+            "bypassPermissions".to_owned(),
+            "stdio".to_owned(),
+        ],
+    ] {
+        let bypass = AcpProvider::grok(program.clone(), args);
+        assert_eq!(
+            bypass.info().capabilities.permission_modes,
+            vec![
+                RuntimeMode::ReadOnly,
+                RuntimeMode::AutoAcceptEdits,
+                RuntimeMode::Auto,
+                RuntimeMode::FullAccess
+            ]
+        );
+    }
+
+    // Un args explicite remplace tout le défaut.
+    let explicit = AcpProvider::grok(
+        program,
+        vec![
+            "agent".to_owned(),
+            "--model".to_owned(),
+            "x".to_owned(),
+            "stdio".to_owned(),
+        ],
+    );
+    assert_eq!(
+        explicit.args,
+        vec![
+            "agent".to_owned(),
+            "--model".to_owned(),
+            "x".to_owned(),
+            "stdio".to_owned()
+        ]
+    );
+    assert!(
+        !explicit
+            .info()
+            .capabilities
+            .permission_modes
+            .contains(&RuntimeMode::FullAccess)
+    );
+}
+
+#[test]
+fn kimi_provider_capabilities_and_default_args() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let exe = dir
+        .path()
+        .join(if cfg!(windows) { "kimi.exe" } else { "kimi" });
+    std::fs::write(&exe, b"stub").unwrap();
+    let program = exe.to_string_lossy().into_owned();
+
+    let provider = AcpProvider::kimi(program.clone(), Vec::new());
+    let info = provider.info();
+    assert_eq!(info.id, "kimi");
+    assert_eq!(info.name, "Kimi Code");
+    assert!(info.available);
+    assert!(info.capabilities.resume);
+    assert!(!info.capabilities.conversation_rollback);
+    assert!(!info.capabilities.subagents);
+    assert_eq!(info.capabilities.models[0].id, "kimi-default");
+    assert_eq!(
+        info.capabilities.permission_modes,
+        vec![
+            RuntimeMode::ReadOnly,
+            RuntimeMode::AutoAcceptEdits,
+            RuntimeMode::Auto,
+            RuntimeMode::FullAccess
+        ]
+    );
+    assert_eq!(provider.args, vec!["acp".to_owned()]);
+
+    let explicit = AcpProvider::kimi(program, vec!["--profile".to_owned(), "acp".to_owned()]);
+    assert_eq!(
+        explicit.args,
+        vec!["--profile".to_owned(), "acp".to_owned()]
+    );
+}
+
+#[test]
+fn grok_auth_method_selection_prefers_xai_key_then_cached_token() {
+    let init = json!({
+        "authMethods": [
+            {"id": "xai.api_key", "name": "XAI API key"},
+            {"id": "cached_token", "name": "Cached token"},
+            {"id": "grok.com", "name": "Login", "type": "terminal"}
+        ]
+    });
+    // Clé API présente + annoncée : xai.api_key.
+    assert_eq!(select_grok_auth_method(&init, true), Some("xai.api_key"));
+    // Sans clé : cached_token.
+    assert_eq!(select_grok_auth_method(&init, false), Some("cached_token"));
+
+    let cached_only = json!({"authMethods": [{"id": "cached_token"}]});
+    assert_eq!(
+        select_grok_auth_method(&cached_only, true),
+        Some("cached_token")
+    );
+
+    let api_key_only = json!({"authMethods": [{"id": "xai.api_key"}]});
+    assert_eq!(select_grok_auth_method(&api_key_only, false), None);
+
+    // Aucune méthode agent annoncée (seule la terminale interactive).
+    let terminal_only = json!({"authMethods": [{"id": "grok.com", "type": "terminal"}]});
+    assert_eq!(select_grok_auth_method(&terminal_only, true), None);
+    assert_eq!(select_grok_auth_method(&json!({}), true), None);
+}
+
+#[test]
+fn muse_provider_capabilities_and_default_args() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let exe = dir
+        .path()
+        .join(if cfg!(windows) { "muse.exe" } else { "muse" });
+    std::fs::write(&exe, b"stub").unwrap();
+    let program = exe.to_string_lossy().into_owned();
+
+    let provider = AcpProvider::muse(program.clone(), Vec::new());
+    let info = provider.info();
+    assert_eq!(info.id, "muse");
+    assert_eq!(info.name, "Muse Code");
+    assert!(info.available);
+    assert!(info.capabilities.resume);
+    assert!(!info.capabilities.conversation_rollback);
+    assert!(!info.capabilities.subagents);
+    assert_eq!(info.capabilities.models[0].id, "muse-default");
+    assert_eq!(
+        info.capabilities.permission_modes,
+        vec![RuntimeMode::Auto, RuntimeMode::FullAccess]
+    );
+    assert_eq!(provider.args, vec!["acp".to_owned()]);
+
+    let explicit = AcpProvider::muse(
+        program,
+        vec![
+            "acp".to_owned(),
+            "--trust-workspace".to_owned(),
+            "--no-session-log".to_owned(),
+        ],
+    );
+    assert_eq!(
+        explicit.args,
+        vec![
+            "acp".to_owned(),
+            "--trust-workspace".to_owned(),
+            "--no-session-log".to_owned()
+        ]
+    );
+}
+
+#[test]
+fn copilot_provider_capabilities_and_default_args() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let exe = dir.path().join(if cfg!(windows) {
+        "copilot.exe"
+    } else {
+        "copilot"
+    });
+    std::fs::write(&exe, b"stub").unwrap();
+    let program = exe.to_string_lossy().into_owned();
+
+    let provider = AcpProvider::copilot(program.clone(), Vec::new());
+    let info = provider.info();
+    assert_eq!(info.id, "copilot");
+    assert_eq!(info.name, "GitHub Copilot");
+    assert!(info.available);
+    assert!(info.capabilities.resume);
+    assert!(!info.capabilities.conversation_rollback);
+    assert!(!info.capabilities.subagents);
+    assert_eq!(info.capabilities.models[0].id, "copilot-default");
+    assert_eq!(
+        info.capabilities.permission_modes,
+        vec![
+            RuntimeMode::ReadOnly,
+            RuntimeMode::Auto,
+            RuntimeMode::FullAccess
+        ]
+    );
+    assert_eq!(
+        provider.args,
+        vec!["--acp".to_owned(), "--stdio".to_owned()]
+    );
+
+    let explicit = AcpProvider::copilot(program, vec!["--acp".to_owned()]);
+    assert_eq!(explicit.args, vec!["--acp".to_owned()]);
+}
+
+fn muse_initialize_result() -> Value {
+    json!({
+        "protocolVersion": 1,
+        "agentCapabilities": {
+            "loadSession": true,
+            "sessionCapabilities": {"list": {}, "resume": {}}
+        },
+        "authMethods": [
+            {"id": "muse-login", "name": "Log in to Muse", "type": "terminal"}
+        ]
+    })
+}
+
+fn muse_params(resume_id: Option<&str>) -> StartSessionParams {
+    let mut params = params(resume_id);
+    params.model_id = "muse-default".to_owned();
+    params
+}
+
+#[tokio::test]
+async fn fixture_muse_applies_model_effort_and_on_request_mode() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        assert_eq!(init["method"], "initialize");
+        assert!(
+            init["params"]["clientCapabilities"]
+                .get("subagents")
+                .is_none(),
+            "l'extension subagents ne doit pas être annoncée à Muse Code"
+        );
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result": muse_initialize_result()}),
+        )
+        .await;
+        // Aucun authenticate automatique : le message suivant est session/new.
+        let new = read_json(&mut agent_lines).await;
+        assert_eq!(new["method"], "session/new");
+        write_json(
+            &mut agent_out,
+            &json!({
+                "jsonrpc":"2.0","id":new["id"],"result":{
+                    "sessionId":"sess-muse",
+                    "configOptions":[
+                        {"id":"model","name":"Model","category":"model","type":"select","currentValue":"muse-a","options":[
+                            {"value":"muse-a"},{"value":"muse-b"}
+                        ]},
+                        {"id":"effort","name":"Effort","category":"thought_level","type":"select","currentValue":"low","options":[
+                            {"value":"low"},{"value":"high"}
+                        ]},
+                        {"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"promptUnmatched","options":[
+                            {"value":"promptUnmatched"},{"value":"onRequest"},{"value":"allowAll"},{"value":"denyUnmatched"}
+                        ]}
+                    ]
+                }}
+            ),
+        )
+        .await;
+        let set_model = read_json(&mut agent_lines).await;
+        assert_eq!(set_model["method"], "session/set_config_option");
+        assert_eq!(set_model["params"]["configId"], "model");
+        assert_eq!(set_model["params"]["value"], "muse-b");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_model["id"],"result":{"configOptions":[
+                {"id":"model","category":"model","type":"select","currentValue":"muse-b","options":[{"value":"muse-a"},{"value":"muse-b"}]},
+                {"id":"effort","category":"thought_level","type":"select","currentValue":"low","options":[{"value":"low"},{"value":"high"}]},
+                {"id":"mode","category":"mode","type":"select","currentValue":"promptUnmatched","options":[{"value":"promptUnmatched"},{"value":"onRequest"},{"value":"allowAll"}]}
+            ]}}),
+        )
+        .await;
+        let set_effort = read_json(&mut agent_lines).await;
+        assert_eq!(set_effort["method"], "session/set_config_option");
+        assert_eq!(set_effort["params"]["configId"], "effort");
+        assert_eq!(set_effort["params"]["value"], "high");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_effort["id"],"result":{"configOptions":[
+                {"id":"mode","category":"mode","type":"select","currentValue":"promptUnmatched","options":[{"value":"promptUnmatched"},{"value":"onRequest"},{"value":"allowAll"}]}
+            ]}}),
+        )
+        .await;
+        let set_mode = read_json(&mut agent_lines).await;
+        assert_eq!(set_mode["method"], "session/set_config_option");
+        assert_eq!(set_mode["params"]["configId"], "mode");
+        assert_eq!(set_mode["params"]["value"], "onRequest");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_mode["id"],"result":{"configOptions":[]}}),
+        )
+        .await;
+        let prompt = read_json(&mut agent_lines).await;
+        assert_eq!(prompt["method"], "session/prompt");
+        assert_eq!(prompt["params"]["prompt"][0]["text"], "Salut Muse");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-muse","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Bonjour de Muse"}}}}),
+        )
+        .await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"end_turn"}}),
+        )
+        .await;
+        // Pas de session/close (non annoncé par Muse) : seul cancel au shutdown.
+        let cancel = read_json(&mut agent_lines).await;
+        assert_eq!(cancel["method"], "session/cancel");
+        assert_eq!(cancel["params"]["sessionId"], "sess-muse");
+    });
+
+    let mut session_params = muse_params(None);
+    session_params.model_id = "muse-b".to_owned();
+    session_params.model_variant = Some("high".to_owned());
+    session_params.runtime_mode = RuntimeMode::Auto;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &session_params,
+        "muse-default",
+        AcpFlavor::Muse,
+        None,
+        false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.resume_id().as_deref(), Some("sess-muse"));
+    session
+        .send_turn(TurnPrompt::text("Salut Muse"))
+        .await
+        .unwrap();
+    let mut events = Vec::new();
+    loop {
+        let event = next_event(&mut rx).await;
+        let done = matches!(event, ProviderEvent::TurnCompleted { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(
+        events,
+        vec![
+            ProviderEvent::TextDelta("Bonjour de Muse".to_owned()),
+            ProviderEvent::TurnCompleted { usage: None },
+        ]
+    );
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_muse_not_logged_in_error_is_actionable() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result": muse_initialize_result()}),
+        )
+        .await;
+        let new = read_json(&mut agent_lines).await;
+        assert_eq!(new["method"], "session/new");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":new["id"],"error":{"code":-32002,"message":"Please log in to Muse before opening a session"}}),
+        )
+        .await;
+    });
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let error = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &muse_params(None),
+        "muse-default",
+        AcpFlavor::Muse,
+        None,
+        false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
+    )
+    .await
+    .err()
+    .expect("erreur d'auth Muse actionnable");
+    let message = error.to_string();
+    assert!(message.contains("muse login"), "{message}");
+    assert!(message.contains("META_API_KEY"), "{message}");
+    agent.await.unwrap();
+}
+
+const COPILOT_AGENT_URL: &str = "https://agentclientprotocol.com/protocol/session-modes#agent";
+const COPILOT_PLAN_URL: &str = "https://agentclientprotocol.com/protocol/session-modes#plan";
+
+fn copilot_initialize_result() -> Value {
+    json!({
+        "protocolVersion": 1,
+        "agentCapabilities": {
+            "loadSession": true,
+            "sessionCapabilities": {"resume": {}, "close": {}}
+        },
+        "authMethods": []
+    })
+}
+
+fn copilot_params(resume_id: Option<&str>) -> StartSessionParams {
+    let mut params = params(resume_id);
+    params.model_id = "copilot-default".to_owned();
+    params
+}
+
+#[tokio::test]
+async fn fixture_copilot_auto_turns_allow_all_off_then_agent_mode() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        assert_eq!(init["method"], "initialize");
+        assert!(
+            init["params"]["clientCapabilities"]
+                .get("subagents")
+                .is_none(),
+            "l'extension subagents ne doit pas être annoncée à GitHub Copilot"
+        );
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result": copilot_initialize_result()}),
+        )
+        .await;
+        let new = read_json(&mut agent_lines).await;
+        assert_eq!(new["method"], "session/new");
+        write_json(
+            &mut agent_out,
+            &json!({
+                "jsonrpc":"2.0","id":new["id"],"result":{
+                    "sessionId":"sess-copilot",
+                    "configOptions":[
+                        {"id":"model","name":"Model","category":"model","type":"select","currentValue":"copilot-a","options":[
+                            {"value":"copilot-a"},{"value":"copilot-b"}
+                        ]},
+                        {"id":"reasoning_effort","name":"Reasoning effort","category":"thought_level","type":"select","currentValue":"","options":[
+                            {"value":"","name":"Default"},{"value":"low"},{"value":"high"}
+                        ]},
+                        {"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":COPILOT_PLAN_URL,"options":[
+                            {"value":COPILOT_AGENT_URL},{"value":COPILOT_PLAN_URL}
+                        ]},
+                        {"id":"allow_all","name":"Allow all","category":"permissions","type":"select","currentValue":"on","options":[
+                            {"value":"on"},{"value":"off"}
+                        ]}
+                    ]
+                }}
+            ),
+        )
+        .await;
+        let set_model = read_json(&mut agent_lines).await;
+        assert_eq!(set_model["method"], "session/set_config_option");
+        assert_eq!(set_model["params"]["configId"], "model");
+        assert_eq!(set_model["params"]["value"], "copilot-b");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_model["id"],"result":{"configOptions":[
+                {"id":"model","category":"model","type":"select","currentValue":"copilot-b","options":[{"value":"copilot-a"},{"value":"copilot-b"}]},
+                {"id":"reasoning_effort","category":"thought_level","type":"select","currentValue":"","options":[{"value":"low"},{"value":"high"}]},
+                {"id":"mode","category":"mode","type":"select","currentValue":COPILOT_PLAN_URL,"options":[{"value":COPILOT_AGENT_URL},{"value":COPILOT_PLAN_URL}]},
+                {"id":"allow_all","category":"permissions","type":"select","currentValue":"on","options":[{"value":"on"},{"value":"off"}]}
+            ]}}),
+        )
+        .await;
+        let set_effort = read_json(&mut agent_lines).await;
+        assert_eq!(set_effort["method"], "session/set_config_option");
+        assert_eq!(set_effort["params"]["configId"], "reasoning_effort");
+        assert_eq!(set_effort["params"]["value"], "high");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_effort["id"],"result":{"configOptions":[
+                {"id":"mode","category":"mode","type":"select","currentValue":COPILOT_PLAN_URL,"options":[{"value":COPILOT_AGENT_URL},{"value":COPILOT_PLAN_URL}]},
+                {"id":"allow_all","category":"permissions","type":"select","currentValue":"on","options":[{"value":"on"},{"value":"off"}]}
+            ]}}),
+        )
+        .await;
+        // Ordre sûr Auto : allow_all off d'abord…
+        let set_allow = read_json(&mut agent_lines).await;
+        assert_eq!(set_allow["method"], "session/set_config_option");
+        assert_eq!(set_allow["params"]["configId"], "allow_all");
+        assert_eq!(set_allow["params"]["value"], "off");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_allow["id"],"result":{"configOptions":[
+                {"id":"mode","category":"mode","type":"select","currentValue":COPILOT_PLAN_URL,"options":[{"value":COPILOT_AGENT_URL},{"value":COPILOT_PLAN_URL}]},
+                {"id":"allow_all","category":"permissions","type":"select","currentValue":"off","options":[{"value":"on"},{"value":"off"}]}
+            ]}}),
+        )
+        .await;
+        // …puis le mode agent (URL).
+        let set_mode = read_json(&mut agent_lines).await;
+        assert_eq!(set_mode["method"], "session/set_config_option");
+        assert_eq!(set_mode["params"]["configId"], "mode");
+        assert_eq!(set_mode["params"]["value"], COPILOT_AGENT_URL);
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_mode["id"],"result":{"configOptions":[]}}),
+        )
+        .await;
+        let prompt = read_json(&mut agent_lines).await;
+        assert_eq!(prompt["method"], "session/prompt");
+        assert_eq!(prompt["params"]["prompt"][0]["text"], "Salut Copilot");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-copilot","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Bonjour de Copilot"}}}}),
+        )
+        .await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"end_turn"}}),
+        )
+        .await;
+        let cancel = read_json(&mut agent_lines).await;
+        assert_eq!(cancel["method"], "session/cancel");
+        let close = read_json(&mut agent_lines).await;
+        assert_eq!(close["method"], "session/close");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":close["id"],"result":{}}),
+        )
+        .await;
+    });
+
+    let mut session_params = copilot_params(None);
+    session_params.model_id = "copilot-b".to_owned();
+    session_params.model_variant = Some("high".to_owned());
+    session_params.runtime_mode = RuntimeMode::Auto;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &session_params,
+        "copilot-default",
+        AcpFlavor::Copilot,
+        None,
+        false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.resume_id().as_deref(), Some("sess-copilot"));
+    session
+        .send_turn(TurnPrompt::text("Salut Copilot"))
+        .await
+        .unwrap();
+    let mut events = Vec::new();
+    loop {
+        let event = next_event(&mut rx).await;
+        let done = matches!(event, ProviderEvent::TurnCompleted { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(
+        events,
+        vec![
+            ProviderEvent::TextDelta("Bonjour de Copilot".to_owned()),
+            ProviderEvent::TurnCompleted { usage: None },
+        ]
+    );
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_copilot_full_access_turns_allow_all_on() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result": copilot_initialize_result()}),
+        )
+        .await;
+        let new = read_json(&mut agent_lines).await;
+        assert_eq!(new["method"], "session/new");
+        write_json(
+            &mut agent_out,
+            &json!({
+                "jsonrpc":"2.0","id":new["id"],"result":{
+                    "sessionId":"sess-copilot-full",
+                    "configOptions":[
+                        {"id":"mode","category":"mode","type":"select","currentValue":COPILOT_AGENT_URL,"options":[
+                            {"value":COPILOT_AGENT_URL},{"value":COPILOT_PLAN_URL}
+                        ]},
+                        {"id":"allow_all","category":"permissions","type":"select","currentValue":"off","options":[
+                            {"value":"on"},{"value":"off"}
+                        ]}
+                    ]
+                }}
+            ),
+        )
+        .await;
+        // Mode agent déjà courant : seul allow_all = on est envoyé.
+        let set_allow = read_json(&mut agent_lines).await;
+        assert_eq!(set_allow["method"], "session/set_config_option");
+        assert_eq!(set_allow["params"]["configId"], "allow_all");
+        assert_eq!(set_allow["params"]["value"], "on");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_allow["id"],"result":{"configOptions":[]}}),
+        )
+        .await;
+        let cancel = read_json(&mut agent_lines).await;
+        assert_eq!(cancel["method"], "session/cancel");
+        let close = read_json(&mut agent_lines).await;
+        assert_eq!(close["method"], "session/close");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":close["id"],"result":{}}),
+        )
+        .await;
+    });
+
+    let mut session_params = copilot_params(None);
+    session_params.runtime_mode = RuntimeMode::FullAccess;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &session_params,
+        "copilot-default",
+        AcpFlavor::Copilot,
+        None,
+        false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.resume_id().as_deref(), Some("sess-copilot-full"));
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_claude_applies_accept_edits_mode() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        assert_eq!(init["method"], "initialize");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}),
+        )
+        .await;
+        let new = read_json(&mut agent_lines).await;
+        assert_eq!(new["method"], "session/new");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":new["id"],"result":{
+                "sessionId":"sess-claude",
+                "configOptions":[
+                    {"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"default","options":[
+                        {"value":"default","name":"Default"},
+                        {"value":"acceptEdits","name":"Accept edits"},
+                        {"value":"bypassPermissions","name":"Bypass permissions"},
+                        {"value":"plan","name":"Plan"}
+                    ]}
+                ]
+            }}),
+        )
+        .await;
+        let set_mode = read_json(&mut agent_lines).await;
+        assert_eq!(set_mode["method"], "session/set_config_option");
+        assert_eq!(set_mode["params"]["configId"], "mode");
+        assert_eq!(set_mode["params"]["value"], "acceptEdits");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_mode["id"],"result":{"configOptions":[]}}),
+        )
+        .await;
+        let cancel = read_json(&mut agent_lines).await;
+        assert_eq!(cancel["method"], "session/cancel");
+    });
+    let mut session_params = params(None);
+    session_params.model_id = "claude-default".to_owned();
+    session_params.runtime_mode = RuntimeMode::AutoAcceptEdits;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &session_params,
+        "claude-default",
+        AcpFlavor::Claude,
+        None,
+        false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.resume_id().as_deref(), Some("sess-claude"));
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+}
+
+fn deepseek_initialize_result() -> Value {
+    json!({
+        "protocolVersion": 1,
+        "agentCapabilities": {
+            "sessionCapabilities": {"close": {}, "list": {}, "resume": {}}
+        },
+        "authMethods": []
+    })
+}
+
+fn deepseek_params(resume_id: Option<&str>) -> StartSessionParams {
+    let mut params = params(resume_id);
+    params.model_id = "deepseek-default".to_owned();
+    params
+}
+
+#[tokio::test]
+async fn fixture_deepseek_configures_grouped_model_and_reasoning_effort() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        assert_eq!(init["method"], "initialize");
+        assert_eq!(init["params"]["protocolVersion"], 1);
+        assert!(
+            init["params"]["clientCapabilities"]
+                .get("subagents")
+                .is_none(),
+            "l'extension subagents ne doit pas être annoncée à DeepSeek Harness"
+        );
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result": deepseek_initialize_result()}),
+        )
+        .await;
+
+        let new = read_json(&mut agent_lines).await;
+        assert_eq!(new["method"], "session/new");
+        write_json(
+            &mut agent_out,
+            &json!({
+                "jsonrpc":"2.0","id":new["id"],"result":{
+                    "sessionId":"sess-dsh",
+                    "configOptions":[
+                        {"id":"model","name":"Model","category":"model","type":"select","currentValue":"[\"deepseek-official\",\"deepseek-v4-pro\"]","options":[
+                            {"group":"deepseek-official","name":"DeepSeek Official","options":[
+                                {"value":"[\"deepseek-official\",\"deepseek-v4-pro\"]","name":"DeepSeek V4 Pro"},
+                                {"value":"[\"deepseek-official\",\"deepseek-v4-flash\"]","name":"DeepSeek V4 Flash"}
+                            ]}
+                        ]},
+                        {"id":"reasoning_effort","name":"Reasoning effort","category":"thought_level","type":"select","currentValue":"","options":[
+                            {"value":"","name":"Provider default"},
+                            {"value":"low","name":"Low"},
+                            {"value":"high","name":"High"}
+                        ]}
+                    ]
+                }}
+            ),
+        )
+        .await;
+
+        let set_model = read_json(&mut agent_lines).await;
+        assert_eq!(set_model["method"], "session/set_config_option");
+        assert_eq!(set_model["params"]["sessionId"], "sess-dsh");
+        assert_eq!(set_model["params"]["configId"], "model");
+        assert_eq!(
+            set_model["params"]["value"], "[\"deepseek-official\",\"deepseek-v4-flash\"]",
+            "la valeur opaque JSON du modèle est transmise telle quelle"
+        );
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_model["id"],"result":{"configOptions":[
+                {"id":"model","category":"model","type":"select","currentValue":"[\"deepseek-official\",\"deepseek-v4-flash\"]","options":[
+                    {"value":"[\"deepseek-official\",\"deepseek-v4-pro\"]","name":"DeepSeek V4 Pro"},
+                    {"value":"[\"deepseek-official\",\"deepseek-v4-flash\"]","name":"DeepSeek V4 Flash"}
+                ]},
+                {"id":"reasoning_effort","category":"thought_level","type":"select","currentValue":"","options":[
+                    {"value":"","name":"Provider default"},
+                    {"value":"low","name":"Low"},
+                    {"value":"high","name":"High"}
+                ]}
+            ]}}),
+        )
+        .await;
+
+        let set_effort = read_json(&mut agent_lines).await;
+        assert_eq!(set_effort["method"], "session/set_config_option");
+        assert_eq!(set_effort["params"]["configId"], "reasoning_effort");
+        assert_eq!(set_effort["params"]["value"], "high");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_effort["id"],"result":{"configOptions":[
+                {"id":"model","category":"model","type":"select","currentValue":"[\"deepseek-official\",\"deepseek-v4-flash\"]","options":[
+                    {"value":"[\"deepseek-official\",\"deepseek-v4-pro\"]","name":"DeepSeek V4 Pro"},
+                    {"value":"[\"deepseek-official\",\"deepseek-v4-flash\"]","name":"DeepSeek V4 Flash"}
+                ]},
+                {"id":"reasoning_effort","category":"thought_level","type":"select","currentValue":"high","options":[
+                    {"value":"","name":"Provider default"},
+                    {"value":"low","name":"Low"},
+                    {"value":"high","name":"High"}
+                ]}
+            ]}}),
+        )
+        .await;
+
+        // Pas de mode ACP chez DSH : aucun set_config_option "mode" ne suit ;
+        // le prompt arrive directement.
+        let prompt = read_json(&mut agent_lines).await;
+        assert_eq!(prompt["method"], "session/prompt");
+        assert_eq!(prompt["params"]["sessionId"], "sess-dsh");
+        assert_eq!(prompt["params"]["prompt"][0]["text"], "Salut DSH");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-dsh","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Bonjour de DSH"}}}}),
+        )
+        .await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"end_turn"}}),
+        )
+        .await;
+
+        let cancel = read_json(&mut agent_lines).await;
+        assert_eq!(cancel["method"], "session/cancel");
+        assert_eq!(cancel["params"]["sessionId"], "sess-dsh");
+        let close = read_json(&mut agent_lines).await;
+        assert_eq!(close["method"], "session/close");
+        assert_eq!(close["params"]["sessionId"], "sess-dsh");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":close["id"],"result":{}}),
+        )
+        .await;
+    });
+
+    let mut session_params = deepseek_params(None);
+    session_params.model_id = "[\"deepseek-official\",\"deepseek-v4-flash\"]".to_owned();
+    session_params.model_variant = Some("high".to_owned());
+    session_params.runtime_mode = RuntimeMode::Auto;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &session_params,
+        "deepseek-default",
+        AcpFlavor::DeepSeek,
+        None,
+        false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.resume_id().as_deref(), Some("sess-dsh"));
+    session
+        .send_turn(TurnPrompt::text("Salut DSH"))
+        .await
+        .unwrap();
+    let mut events = Vec::new();
+    loop {
+        let event = next_event(&mut rx).await;
+        let done = matches!(event, ProviderEvent::TurnCompleted { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(
+        events,
+        vec![
+            ProviderEvent::TextDelta("Bonjour de DSH".to_owned()),
+            ProviderEvent::TurnCompleted { usage: None },
+        ]
+    );
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+}
+
+fn grok_initialize_result() -> Value {
+    json!({
+        "protocolVersion": 1,
+        "agentCapabilities": {
+            "loadSession": true,
+            "promptCapabilities": {"image": true},
+            "sessionCapabilities": {"close": {}, "resume": {}}
+        },
+        "authMethods": [
+            {"id": "cached_token", "name": "Cached token"}
+        ]
+    })
+}
+
+fn grok_params(resume_id: Option<&str>) -> StartSessionParams {
+    let mut params = params(resume_id);
+    params.model_id = "grok-default".to_owned();
+    params
+}
+
+#[tokio::test]
+async fn fixture_grok_authenticates_cached_token_headless_and_applies_config() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        assert_eq!(init["method"], "initialize");
+        assert_eq!(init["params"]["protocolVersion"], 1);
+        assert!(
+            init["params"]["clientCapabilities"]
+                .get("subagents")
+                .is_none(),
+            "l'extension subagents ne doit pas être annoncée à Grok Build"
+        );
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result": grok_initialize_result()}),
+        )
+        .await;
+
+        // Auth automatique : seule `cached_token` est annoncée.
+        let auth = read_json(&mut agent_lines).await;
+        assert_eq!(auth["method"], "authenticate");
+        assert_eq!(auth["params"]["methodId"], "cached_token");
+        assert_eq!(auth["params"]["_meta"]["headless"], true);
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":auth["id"],"result":{}}),
+        )
+        .await;
+
+        let new = read_json(&mut agent_lines).await;
+        assert_eq!(new["method"], "session/new");
+        write_json(
+            &mut agent_out,
+            &json!({
+                "jsonrpc":"2.0","id":new["id"],"result":{
+                    "sessionId":"sess-grok",
+                    "configOptions":[
+                        {"id":"model","name":"Model","category":"model","type":"select","currentValue":"grok-a","options":[
+                            {"value":"grok-a","name":"Grok A"},
+                            {"value":"grok-b","name":"Grok B"}
+                        ]},
+                        {"id":"reasoning_effort","name":"Reasoning effort","category":"thought_level","type":"select","currentValue":"","options":[
+                            {"value":"","name":"Provider default"},
+                            {"value":"low","name":"Low"},
+                            {"value":"high","name":"High"}
+                        ]},
+                        {"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"default","options":[
+                            {"value":"default","name":"Default"},
+                            {"value":"acceptEdits","name":"Accept edits"},
+                            {"value":"plan","name":"Plan"},
+                            {"value":"bypassPermissions","name":"Bypass"}
+                        ]}
+                    ]
+                }}
+            ),
+        )
+        .await;
+
+        let set_model = read_json(&mut agent_lines).await;
+        assert_eq!(set_model["method"], "session/set_config_option");
+        assert_eq!(set_model["params"]["configId"], "model");
+        assert_eq!(set_model["params"]["value"], "grok-b");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_model["id"],"result":{"configOptions":[
+                {"id":"model","category":"model","type":"select","currentValue":"grok-b","options":[
+                    {"value":"grok-a"},{"value":"grok-b"}
+                ]},
+                {"id":"reasoning_effort","category":"thought_level","type":"select","currentValue":"","options":[
+                    {"value":"low"},{"value":"high"},{"value":"xhigh"}
+                ]},
+                {"id":"mode","category":"mode","type":"select","currentValue":"default","options":[
+                    {"value":"default"},{"value":"acceptEdits"},{"value":"plan"}
+                ]}
+            ]}}),
+        )
+        .await;
+
+        let set_effort = read_json(&mut agent_lines).await;
+        assert_eq!(set_effort["method"], "session/set_config_option");
+        assert_eq!(set_effort["params"]["configId"], "reasoning_effort");
+        assert_eq!(set_effort["params"]["value"], "high");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_effort["id"],"result":{"configOptions":[
+                {"id":"mode","category":"mode","type":"select","currentValue":"default","options":[
+                    {"value":"default"},{"value":"acceptEdits"},{"value":"plan"}
+                ]}
+            ]}}),
+        )
+        .await;
+
+        let set_mode = read_json(&mut agent_lines).await;
+        assert_eq!(set_mode["method"], "session/set_config_option");
+        assert_eq!(set_mode["params"]["configId"], "mode");
+        assert_eq!(set_mode["params"]["value"], "acceptEdits");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_mode["id"],"result":{"configOptions":[]}}),
+        )
+        .await;
+
+        let prompt = read_json(&mut agent_lines).await;
+        assert_eq!(prompt["method"], "session/prompt");
+        assert_eq!(prompt["params"]["prompt"][0]["text"], "Salut Grok");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-grok","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Bonjour de Grok"}}}}),
+        )
+        .await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"end_turn"}}),
+        )
+        .await;
+
+        let cancel = read_json(&mut agent_lines).await;
+        assert_eq!(cancel["method"], "session/cancel");
+        let close = read_json(&mut agent_lines).await;
+        assert_eq!(close["method"], "session/close");
+        assert_eq!(close["params"]["sessionId"], "sess-grok");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":close["id"],"result":{}}),
+        )
+        .await;
+    });
+
+    let mut session_params = grok_params(None);
+    session_params.model_id = "grok-b".to_owned();
+    session_params.model_variant = Some("high".to_owned());
+    session_params.runtime_mode = RuntimeMode::AutoAcceptEdits;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &session_params,
+        "grok-default",
+        AcpFlavor::Grok,
+        None,
+        false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.resume_id().as_deref(), Some("sess-grok"));
+    session
+        .send_turn(TurnPrompt::text("Salut Grok"))
+        .await
+        .unwrap();
+    let mut events = Vec::new();
+    loop {
+        let event = next_event(&mut rx).await;
+        let done = matches!(event, ProviderEvent::TurnCompleted { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(
+        events,
+        vec![
+            ProviderEvent::TextDelta("Bonjour de Grok".to_owned()),
+            ProviderEvent::TurnCompleted { usage: None },
+        ]
+    );
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+}
+
+fn kimi_initialize_result() -> Value {
+    json!({
+        "protocolVersion": 1,
+        "agentCapabilities": {
+            "loadSession": true,
+            "promptCapabilities": {"image": true},
+            "sessionCapabilities": {"list": {}, "resume": {}, "close": {}, "delete": {}, "fork": {}, "additionalDirectories": {}}
+        },
+        "authMethods": [
+            {"id": "login", "name": "Login", "type": "terminal"}
+        ]
+    })
+}
+
+fn kimi_params(resume_id: Option<&str>) -> StartSessionParams {
+    let mut params = params(resume_id);
+    params.model_id = "kimi-default".to_owned();
+    params
+}
+
+#[tokio::test]
+async fn fixture_kimi_skips_terminal_auth_and_applies_config_mode() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        assert_eq!(init["method"], "initialize");
+        assert_eq!(init["params"]["protocolVersion"], 1);
+        assert!(
+            init["params"]["clientCapabilities"]
+                .get("subagents")
+                .is_none(),
+            "l'extension subagents ne doit pas être annoncée à Kimi Code"
+        );
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result": kimi_initialize_result()}),
+        )
+        .await;
+
+        // La méthode terminale `login` n'est jamais appelée via authenticate :
+        // le message suivant doit être session/new.
+        let new = read_json(&mut agent_lines).await;
+        assert_eq!(new["method"], "session/new");
+        write_json(
+            &mut agent_out,
+            &json!({
+                "jsonrpc":"2.0","id":new["id"],"result":{
+                    "sessionId":"sess-kimi",
+                    "configOptions":[
+                        {"id":"model","name":"Model","category":"model","type":"select","currentValue":"kimi-a","options":[
+                            {"value":"kimi-a","name":"Kimi A"},
+                            {"value":"kimi-b","name":"Kimi B"}
+                        ]},
+                        {"id":"thinking","name":"Thinking","category":"thought_level","type":"select","currentValue":"on","options":[
+                            {"value":"off","name":"Off"},
+                            {"value":"on","name":"On"},
+                            {"value":"high","name":"High"}
+                        ]},
+                        {"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"default","options":[
+                            {"value":"default","name":"Default"},
+                            {"value":"plan","name":"Plan"},
+                            {"value":"yolo","name":"YOLO"},
+                            {"value":"auto","name":"Auto"}
+                        ]}
+                    ]
+                }}
+            ),
+        )
+        .await;
+
+        let set_model = read_json(&mut agent_lines).await;
+        assert_eq!(set_model["method"], "session/set_config_option");
+        assert_eq!(set_model["params"]["configId"], "model");
+        assert_eq!(set_model["params"]["value"], "kimi-b");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_model["id"],"result":{"configOptions":[
+                {"id":"model","category":"model","type":"select","currentValue":"kimi-b","options":[
+                    {"value":"kimi-a"},{"value":"kimi-b"}
+                ]},
+                {"id":"thinking","category":"thought_level","type":"select","currentValue":"on","options":[
+                    {"value":"off"},{"value":"on"},{"value":"high"}
+                ]},
+                {"id":"mode","category":"mode","type":"select","currentValue":"default","options":[
+                    {"value":"default"},{"value":"plan"},{"value":"yolo"},{"value":"auto"}
+                ]}
+            ]}}),
+        )
+        .await;
+
+        let set_thinking = read_json(&mut agent_lines).await;
+        assert_eq!(set_thinking["method"], "session/set_config_option");
+        assert_eq!(set_thinking["params"]["configId"], "thinking");
+        assert_eq!(set_thinking["params"]["value"], "high");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_thinking["id"],"result":{"configOptions":[
+                {"id":"mode","category":"mode","type":"select","currentValue":"default","options":[
+                    {"value":"default"},{"value":"plan"},{"value":"yolo"},{"value":"auto"}
+                ]}
+            ]}}),
+        )
+        .await;
+
+        let set_mode = read_json(&mut agent_lines).await;
+        assert_eq!(set_mode["method"], "session/set_config_option");
+        assert_eq!(set_mode["params"]["configId"], "mode");
+        assert_eq!(set_mode["params"]["value"], "yolo");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_mode["id"],"result":{"configOptions":[]}}),
+        )
+        .await;
+
+        let prompt = read_json(&mut agent_lines).await;
+        assert_eq!(prompt["method"], "session/prompt");
+        assert_eq!(prompt["params"]["prompt"][0]["text"], "Salut Kimi");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-kimi","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Bonjour de Kimi"}}}}),
+        )
+        .await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"end_turn"}}),
+        )
+        .await;
+
+        let cancel = read_json(&mut agent_lines).await;
+        assert_eq!(cancel["method"], "session/cancel");
+        let close = read_json(&mut agent_lines).await;
+        assert_eq!(close["method"], "session/close");
+        assert_eq!(close["params"]["sessionId"], "sess-kimi");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":close["id"],"result":{}}),
+        )
+        .await;
+    });
+
+    let mut session_params = kimi_params(None);
+    session_params.model_id = "kimi-b".to_owned();
+    session_params.model_variant = Some("high".to_owned());
+    session_params.runtime_mode = RuntimeMode::AutoAcceptEdits;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &session_params,
+        "kimi-default",
+        AcpFlavor::Kimi,
+        None,
+        false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.resume_id().as_deref(), Some("sess-kimi"));
+    session
+        .send_turn(TurnPrompt::text("Salut Kimi"))
+        .await
+        .unwrap();
+    let mut events = Vec::new();
+    loop {
+        let event = next_event(&mut rx).await;
+        let done = matches!(event, ProviderEvent::TurnCompleted { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(
+        events,
+        vec![
+            ProviderEvent::TextDelta("Bonjour de Kimi".to_owned()),
+            ProviderEvent::TurnCompleted { usage: None },
+        ]
+    );
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_kimi_resume_applies_top_level_mode_via_set_mode() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        assert_eq!(init["method"], "initialize");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result": kimi_initialize_result()}),
+        )
+        .await;
+        let resume = read_json(&mut agent_lines).await;
+        assert_eq!(resume["method"], "session/resume");
+        assert_eq!(resume["params"]["sessionId"], "sess-kimi-resume");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":resume["id"],"result":{
+                "sessionId":"sess-kimi-resume",
+                "configOptions":[
+                    {"id":"model","category":"model","type":"select","currentValue":"kimi-a","options":[
+                        {"value":"kimi-a"}
+                    ]}
+                ],
+                "modes":{
+                    "currentModeId":"plan",
+                    "availableModes":[
+                        {"id":"default","name":"Default"},
+                        {"id":"plan","name":"Plan"},
+                        {"id":"yolo","name":"YOLO"}
+                    ]
+                }
+            }}),
+        )
+        .await;
+        let set_mode = read_json(&mut agent_lines).await;
+        assert_eq!(set_mode["method"], "session/set_mode");
+        assert_eq!(set_mode["params"]["sessionId"], "sess-kimi-resume");
+        assert_eq!(set_mode["params"]["modeId"], "default");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_mode["id"],"result":{}}),
+        )
+        .await;
+        let cancel = read_json(&mut agent_lines).await;
+        assert_eq!(cancel["method"], "session/cancel");
+        assert_eq!(cancel["params"]["sessionId"], "sess-kimi-resume");
+        let close = read_json(&mut agent_lines).await;
+        assert_eq!(close["method"], "session/close");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":close["id"],"result":{}}),
+        )
+        .await;
+    });
+
+    let mut session_params = kimi_params(Some("sess-kimi-resume"));
+    session_params.runtime_mode = RuntimeMode::Auto;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &session_params,
+        "kimi-default",
+        AcpFlavor::Kimi,
+        None,
+        false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.resume_id().as_deref(), Some("sess-kimi-resume"));
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+}
+
+fn claude_program() -> String {
+    match std::env::var("RUCHER_TEST_CLAUDE_COMMAND") {
+        Ok(command) if !command.trim().is_empty() && !command.eq_ignore_ascii_case("auto") => {
+            command
+        }
+        _ => {
+            crate::binary::resolve_claude_command(None)
+                .expect("claude-agent-acp introuvable")
+                .program
+        }
+    }
+}
+
+fn claude_params(resume_id: Option<&str>) -> StartSessionParams {
+    let mut params = params(resume_id);
+    params.model_id = "claude-default".to_owned();
+    params
+}
+
+#[tokio::test]
+#[ignore = "sonde réelle Claude CLI via claude-agent-acp (installé/authentifié requis)"]
+async fn probe_claude_handshake() {
+    let program = claude_program();
+    let args = match std::env::var("RUCHER_TEST_CLAUDE_ARGS") {
+        Ok(args) if !args.trim().is_empty() => args.split_whitespace().map(str::to_owned).collect(),
+        _ => Vec::new(),
+    };
+    let provider = AcpProvider::claude(program, args);
+    assert!(
+        provider.info().available,
+        "claude-agent-acp introuvable: {:?}",
+        provider.info().detail
+    );
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut session_params = claude_params(None);
+    session_params.cwd = dir.path().to_path_buf();
+    session_params.runtime_mode = RuntimeMode::AutoAcceptEdits;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = provider
+        .start_session(session_params, tx)
+        .await
+        .expect("handshake + session/new Claude");
+    assert!(session.resume_id().is_some());
+    session.shutdown().await.unwrap();
+}
+
+fn deepseek_program() -> String {
+    match std::env::var("RUCHER_TEST_DEEPSEEK_COMMAND") {
+        Ok(command) if !command.trim().is_empty() && !command.eq_ignore_ascii_case("auto") => {
+            command
+        }
+        _ => {
+            crate::binary::resolve_deepseek_command(None)
+                .expect("dsh introuvable")
+                .program
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "sonde réelle DeepSeek Harness via dsh --profile acp (installé/authentifié requis)"]
+async fn probe_deepseek_handshake() {
+    let provider = AcpProvider::deepseek(deepseek_program(), Vec::new());
+    assert!(
+        provider.info().available,
+        "dsh introuvable: {:?}",
+        provider.info().detail
+    );
+    assert_eq!(
+        provider.args,
+        vec!["--profile".to_owned(), "acp".to_owned()]
+    );
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut session_params = deepseek_params(None);
+    session_params.cwd = dir.path().to_path_buf();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = provider
+        .start_session(session_params, tx)
+        .await
+        .expect("handshake + session/new DeepSeek Harness");
+    assert!(session.resume_id().is_some());
+    session.shutdown().await.unwrap();
+}
+
+fn grok_program() -> String {
+    match std::env::var("RUCHER_TEST_GROK_COMMAND") {
+        Ok(command) if !command.trim().is_empty() && !command.eq_ignore_ascii_case("auto") => {
+            command
+        }
+        _ => {
+            crate::binary::resolve_grok_command(None)
+                .expect("grok introuvable")
+                .program
+        }
+    }
+}
+
+fn grok_args() -> Vec<String> {
+    match std::env::var("RUCHER_TEST_GROK_ARGS") {
+        Ok(args) if !args.trim().is_empty() => args.split_whitespace().map(str::to_owned).collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[tokio::test]
+#[ignore = "sonde réelle Grok Build via `grok agent stdio` (installé/authentifié requis)"]
+async fn probe_grok_handshake() {
+    let provider = AcpProvider::grok(grok_program(), grok_args());
+    assert!(
+        provider.info().available,
+        "grok introuvable: {:?}",
+        provider.info().detail
+    );
+    if grok_args().is_empty() {
+        assert_eq!(provider.args, vec!["agent".to_owned(), "stdio".to_owned()]);
+    }
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut session_params = grok_params(None);
+    session_params.cwd = dir.path().to_path_buf();
+    session_params.runtime_mode = RuntimeMode::AutoAcceptEdits;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = provider
+        .start_session(session_params, tx)
+        .await
+        .expect("handshake + session/new Grok Build");
+    assert!(session.resume_id().is_some());
+    session.shutdown().await.unwrap();
+}
+
+fn kimi_program() -> String {
+    match std::env::var("RUCHER_TEST_KIMI_COMMAND") {
+        Ok(command) if !command.trim().is_empty() && !command.eq_ignore_ascii_case("auto") => {
+            command
+        }
+        _ => {
+            crate::binary::resolve_kimi_command(None)
+                .expect("kimi introuvable")
+                .program
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "sonde réelle Kimi Code via `kimi acp` (installé/authentifié requis)"]
+async fn probe_kimi_handshake() {
+    let provider = AcpProvider::kimi(kimi_program(), Vec::new());
+    assert!(
+        provider.info().available,
+        "kimi introuvable: {:?}",
+        provider.info().detail
+    );
+    assert_eq!(provider.args, vec!["acp".to_owned()]);
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut session_params = kimi_params(None);
+    session_params.cwd = dir.path().to_path_buf();
+    session_params.runtime_mode = RuntimeMode::AutoAcceptEdits;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = provider
+        .start_session(session_params, tx)
+        .await
+        .expect("handshake + session/new Kimi Code");
+    assert!(session.resume_id().is_some());
+    session.shutdown().await.unwrap();
+}
+
+fn muse_program() -> String {
+    match std::env::var("RUCHER_TEST_MUSE_COMMAND") {
+        Ok(command) if !command.trim().is_empty() && !command.eq_ignore_ascii_case("auto") => {
+            command
+        }
+        _ => {
+            crate::binary::resolve_muse_command(None)
+                .expect("muse introuvable")
+                .program
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "sonde réelle Muse Code via `muse acp` (installé/authentifié requis)"]
+async fn probe_muse_handshake() {
+    let provider = AcpProvider::muse(muse_program(), Vec::new());
+    assert!(
+        provider.info().available,
+        "muse introuvable: {:?}",
+        provider.info().detail
+    );
+    assert_eq!(provider.args, vec!["acp".to_owned()]);
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut session_params = muse_params(None);
+    session_params.cwd = dir.path().to_path_buf();
+    session_params.runtime_mode = RuntimeMode::Auto;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = provider
+        .start_session(session_params, tx)
+        .await
+        .expect("handshake + session/new Muse Code");
+    assert!(session.resume_id().is_some());
+    session.shutdown().await.unwrap();
+}
+
+fn copilot_program() -> String {
+    match std::env::var("RUCHER_TEST_COPILOT_COMMAND") {
+        Ok(command) if !command.trim().is_empty() && !command.eq_ignore_ascii_case("auto") => {
+            command
+        }
+        _ => {
+            crate::binary::resolve_copilot_command(None)
+                .expect("copilot introuvable")
+                .program
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "sonde réelle GitHub Copilot via `copilot --acp --stdio` (installé/authentifié requis)"]
+async fn probe_copilot_handshake() {
+    let provider = AcpProvider::copilot(copilot_program(), Vec::new());
+    assert!(
+        provider.info().available,
+        "copilot introuvable: {:?}",
+        provider.info().detail
+    );
+    assert_eq!(
+        provider.args,
+        vec!["--acp".to_owned(), "--stdio".to_owned()]
+    );
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut session_params = copilot_params(None);
+    session_params.cwd = dir.path().to_path_buf();
+    session_params.runtime_mode = RuntimeMode::Auto;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = provider
+        .start_session(session_params, tx)
+        .await
+        .expect("handshake + session/new GitHub Copilot");
+    assert!(session.resume_id().is_some());
+    session.shutdown().await.unwrap();
 }
 
 #[test]

@@ -45,5 +45,6 @@ pub(super) async fn handle_overlay_key(app: &mut App, key: KeyEvent, client: &Cl
         Overlay::DiffFind => handle_diff_find_key(app, key, client).await,
         Overlay::TranscriptSearch => handle_transcript_search_key(app, key, client).await,
         Overlay::FilePrompt => handle_file_prompt_key(app, key, client).await,
+        Overlay::Setup => handle_setup_key(app, key, client).await,
     }
 }

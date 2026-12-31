@@ -10,12 +10,47 @@ use crate::traits::{ProviderEvent, StartSessionParams};
 use super::support::rpc_error;
 use super::{AcpFlavor, wire};
 
+/// Applique un [`wire::ModeChange`] : `session/set_config_option` pour une
+/// option `mode` des `configOptions`, `session/set_mode` pour les modes
+/// top-level. Les erreurs sont propagées ; l'avertissement éventuel part en
+/// `ProviderEvent::Stderr`.
+pub(super) async fn apply_mode_change(
+    client: &RpcClient,
+    session_id: &str,
+    change: &wire::ModeChange,
+    events: &mpsc::UnboundedSender<ProviderEvent>,
+) -> Result<Option<Value>, ProviderError> {
+    let mut response = None;
+    if let Some(value) = &change.value {
+        response = Some(match &change.channel {
+            wire::ModeChannel::ConfigOption { config_id } => client
+                .request(
+                    wire::SESSION_SET_CONFIG_OPTION,
+                    wire::session_set_config_option_params(session_id, config_id, value),
+                )
+                .await
+                .map_err(|err| rpc_error("session/set_config_option(mode)", err))?,
+            wire::ModeChannel::SessionMode => client
+                .request(
+                    wire::SESSION_SET_MODE,
+                    wire::session_set_mode_params(session_id, value),
+                )
+                .await
+                .map_err(|err| rpc_error("session/set_mode", err))?,
+        });
+    }
+    if let Some(warning) = &change.warning {
+        let _ = events.send(ProviderEvent::Stderr(warning.clone()));
+    }
+    Ok(response)
+}
+
 /// Applique modèle, variant puis mode au moyen de `session/set_config_option`.
 ///
 /// `allow_missing_options` : sur une reprise réussie (`session/resume` ou
 /// `session/load`) dont la réponse ne contient pas `configOptions`, la
 /// configuration persistée côté agent est conservée au lieu d'échouer.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, unused_assignments)]
 pub(super) async fn apply_acp_config(
     client: &RpcClient,
     session_id: &str,
@@ -132,6 +167,61 @@ pub(super) async fn apply_acp_config(
             }
             if let Some(warning) = selection.warning {
                 let _ = events.send(ProviderEvent::Stderr(warning));
+            }
+        }
+        AcpFlavor::Claude => {
+            let selection = wire::select_claude_mode(&options, params.runtime_mode)
+                .map_err(ProviderError::Protocol)?;
+            if let Some(value) = selection.value {
+                client
+                    .request(
+                        wire::SESSION_SET_CONFIG_OPTION,
+                        wire::session_set_config_option_params(
+                            session_id,
+                            &selection.config_id,
+                            &value,
+                        ),
+                    )
+                    .await
+                    .map_err(|err| rpc_error("session/set_config_option(mode)", err))?;
+            }
+            if let Some(warning) = selection.warning {
+                let _ = events.send(ProviderEvent::Stderr(warning));
+            }
+        }
+        AcpFlavor::Grok => {
+            let selection = wire::select_grok_mode(&options, params.runtime_mode)
+                .map_err(ProviderError::Protocol)?;
+            if let Some(change) = selection {
+                apply_mode_change(client, session_id, &change, events).await?;
+            }
+        }
+        AcpFlavor::Kimi => {
+            let selection = wire::select_kimi_mode(&options, params.runtime_mode)
+                .map_err(ProviderError::Protocol)?;
+            if let Some(change) = selection {
+                let _ = apply_mode_change(client, session_id, &change, events).await?;
+            }
+        }
+        AcpFlavor::Muse => {
+            let selection = wire::select_muse_mode(&options, params.runtime_mode)
+                .map_err(ProviderError::Protocol)?;
+            if let Some(change) = selection {
+                let _ = apply_mode_change(client, session_id, &change, events).await?;
+            }
+        }
+        AcpFlavor::Copilot => {
+            // Série ordonnée mode + allow_all ; l'état local `options` est
+            // mis à jour avec les réponses configOptions entre les étapes.
+            let changes = wire::select_copilot_changes(&options, params.runtime_mode)
+                .map_err(ProviderError::Protocol)?;
+            for change in &changes {
+                if let Some(response) =
+                    apply_mode_change(client, session_id, change, events).await?
+                    && response.get("configOptions").is_some()
+                {
+                    options = response;
+                }
             }
         }
         _ => {

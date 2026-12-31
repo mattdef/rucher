@@ -31,10 +31,51 @@ pub(super) fn env_gemini_api_key_present() -> bool {
     std::env::var("GEMINI_API_KEY").is_ok_and(|value| !value.trim().is_empty())
 }
 
+pub(super) fn env_xai_api_key_present() -> bool {
+    std::env::var("XAI_API_KEY").is_ok_and(|value| !value.trim().is_empty())
+}
+
+/// Choix (pur, testé) de la méthode `authenticate` Grok Build automatique :
+/// `xai.api_key` si `XAI_API_KEY` est présente dans l'environnement et que la
+/// méthode est annoncée, sinon `cached_token` si annoncée, sinon rien (le
+/// `session/new` suivant renverra alors l'erreur d'auth actionnable).
+pub(super) fn select_grok_auth_method(
+    init: &Value,
+    xai_api_key_present: bool,
+) -> Option<&'static str> {
+    let methods = wire::auth_method_ids(init, true);
+    let announced = |id: &str| methods.iter().any(|method| method == id);
+    if xai_api_key_present && announced("xai.api_key") {
+        Some("xai.api_key")
+    } else if announced("cached_token") {
+        Some("cached_token")
+    } else {
+        None
+    }
+}
+
 pub(super) fn auth_required_message(flavor: AcpFlavor) -> String {
     match flavor {
         AcpFlavor::Antigravity => {
             "Authentification Antigravity requise : exécutez `agy login` (ou `agy acp --login`, ou `agy login --no-browser` en SSH) dans un terminal puis relancez le tour, ou définissez GEMINI_API_KEY pour utiliser une clé API.".to_owned()
+        }
+        AcpFlavor::Claude => {
+            "Authentification Claude requise : exécutez `claude auth login` (ou lancez `claude` puis `/login`) dans un terminal puis relancez le tour, ou définissez ANTHROPIC_API_KEY dans l'environnement du serveur Rucher.".to_owned()
+        }
+        AcpFlavor::DeepSeek => {
+            "Authentification DeepSeek Harness requise : définissez `DEEPSEEK_API_KEY` dans l'environnement du serveur (ou `~/.dsh/.env`), ou configurez un fournisseur dans `dsh web` (Settings → Models ; clés dans `$DSH_HOME/.credentials.yaml`).".to_owned()
+        }
+        AcpFlavor::Grok => {
+            "Authentification Grok Build requise : exécutez `grok login` (ou `grok login --device-auth` en SSH/headless) dans un terminal puis relancez le tour, ou définissez XAI_API_KEY dans l'environnement du serveur Rucher.".to_owned()
+        }
+        AcpFlavor::Kimi => {
+            "Authentification Kimi Code requise : exécutez `kimi login` dans un terminal, ou configurez un provider (`api_key`/`api_key_env`) dans `$KIMI_CODE_HOME/config.toml`, ou définissez `KIMI_MODEL_NAME` et `KIMI_MODEL_API_KEY` (non vides) dans l'environnement du serveur Rucher.".to_owned()
+        }
+        AcpFlavor::Muse => {
+            "Authentification Muse Code requise : exécutez `muse login` dans un terminal (code appareil), ou `muse auth set` (clé API Meta), ou définissez META_API_KEY dans l'environnement du serveur Rucher, puis relancez le tour.".to_owned()
+        }
+        AcpFlavor::Copilot => {
+            "Authentification GitHub Copilot requise : exécutez `copilot login` (ou `copilot login --device-code`) dans un terminal, ou définissez COPILOT_GITHUB_TOKEN (recommandé) / GH_TOKEN / GITHUB_TOKEN dans l'environnement du serveur Rucher, ou lancez `gh auth login`, puis relancez le tour.".to_owned()
         }
         _ => "Authentification requise par l'agent ACP (voir l'authentification du provider).".to_owned(),
     }
@@ -57,6 +98,27 @@ pub(super) async fn request_authenticate(
     client: &RpcClient,
     init: &Value,
     method: &str,
+    flavor: AcpFlavor,
+) -> Result<(), ProviderError> {
+    request_authenticate_impl(client, init, method, flavor, false).await
+}
+
+/// Variante avec `_meta: { "headless": true }` (exigé par Grok Build).
+pub(super) async fn request_authenticate_headless(
+    client: &RpcClient,
+    init: &Value,
+    method: &str,
+    flavor: AcpFlavor,
+) -> Result<(), ProviderError> {
+    request_authenticate_impl(client, init, method, flavor, true).await
+}
+
+async fn request_authenticate_impl(
+    client: &RpcClient,
+    init: &Value,
+    method: &str,
+    flavor: AcpFlavor,
+    headless: bool,
 ) -> Result<(), ProviderError> {
     let agent_methods = wire::auth_method_ids(init, true);
     if !agent_methods.iter().any(|candidate| candidate == method) {
@@ -75,7 +137,11 @@ pub(super) async fn request_authenticate(
             "ACP authenticate: méthode `{method}` indisponible{terminal_hint} (disponibles: {available})"
         )));
     }
-    let params = wire::authenticate_params(method);
+    let params = if headless {
+        wire::authenticate_params_with_meta(method, true)
+    } else {
+        wire::authenticate_params(method)
+    };
     let result = if method == "oauth-personal" {
         client
             .request_timeout(wire::AUTHENTICATE, params, AUTH_BROWSER_TIMEOUT)
@@ -85,7 +151,7 @@ pub(super) async fn request_authenticate(
     };
     result.map(|_| ()).map_err(|err| {
         if is_auth_required(&err) {
-            auth_required_error("authenticate", &err, AcpFlavor::Antigravity)
+            auth_required_error("authenticate", &err, flavor)
         } else {
             rpc_error("authenticate", err)
         }
@@ -108,12 +174,58 @@ pub(super) async fn authenticate_from_env_if_available(
     if !methods.is_empty() && !methods.iter().any(|method| method == "gemini-api-key") {
         return Ok(false);
     }
-    request_authenticate(client, init, "gemini-api-key").await?;
+    request_authenticate(client, init, "gemini-api-key", AcpFlavor::Antigravity).await?;
     Ok(true)
 }
 
+/// Authentification post-`initialize` centralisée, appelée par
+/// `AcpSession::connect` et par la sonde du catalogue :
+/// - méthode explicite (`with_auth_method`) : `authenticate` (avec
+///   `_meta.headless` pour Grok) ;
+/// - sinon, pour Grok uniquement : méthode automatique choisie par
+///   [`select_grok_auth_method`] (`xai.api_key`/`cached_token`), toujours
+///   avec `_meta.headless`, ou rien si aucune n'est annoncée ;
+/// - sinon : rien (l'agent utilise ses credentials en cache ; sa méthode
+///   `terminal` éventuelle n'est jamais appelée).
+pub(super) async fn authenticate_if_needed(
+    client: &RpcClient,
+    init: &Value,
+    flavor: AcpFlavor,
+    auth_method: Option<&str>,
+) -> Result<(), ProviderError> {
+    if let Some(method) = auth_method
+        .map(str::trim)
+        .filter(|method| !method.is_empty())
+    {
+        if flavor == AcpFlavor::Grok {
+            return request_authenticate_headless(client, init, method, flavor).await;
+        }
+        return request_authenticate(client, init, method, flavor).await;
+    }
+    if flavor == AcpFlavor::Grok
+        && let Some(method) = select_grok_auth_method(init, env_xai_api_key_present())
+    {
+        return request_authenticate_headless(client, init, method, flavor).await;
+    }
+    Ok(())
+}
+
+/// Erreur d'authentification identifiable au texte seul pour Muse/Copilot
+/// (leurs refus ne portent pas toujours `-32000`) : Muse répond
+/// « log in to Muse before opening a session », Copilot « Authentication
+/// required ». Insensible à la casse.
+fn is_flavor_auth_text_error(err: &JsonRpcError, flavor: AcpFlavor) -> bool {
+    let needle = match flavor {
+        AcpFlavor::Muse => "log in to muse",
+        AcpFlavor::Copilot => "authentication required",
+        _ => return false,
+    };
+    err.message.to_lowercase().contains(needle)
+}
+
 /// Envoie `session/new` ; sur `-32000` Antigravity, tente l'auth par clé API
-/// d'environnement puis rejoue la requête une seule fois.
+/// d'environnement puis rejoue la requête une seule fois. Tout refus d'auth
+/// (`-32000` ou texte propre à Muse/Copilot) devient une erreur actionnable.
 pub(super) async fn request_session_new(
     client: &RpcClient,
     init: &Value,
@@ -141,6 +253,9 @@ pub(super) async fn request_session_new(
             } else {
                 Err(auth_required_error("session/new", &err, flavor))
             }
+        }
+        Err(err) if is_auth_required(&err) || is_flavor_auth_text_error(&err, flavor) => {
+            Err(auth_required_error("session/new", &err, flavor))
         }
         Err(err) => Err(rpc_error("session/new", err)),
     }

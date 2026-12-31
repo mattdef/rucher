@@ -30,6 +30,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("subagents", "Ouvrir le panneau Sous-agents"),
     ("checkpoints", "Ouvrir le panneau Checkpoints"),
     ("settings", "Ouvrir les Paramètres"),
+    ("setup", "Configurer providers, CLI et agents"),
     ("restart-session", "Redémarrer la session agent du thread"),
     ("commit", "Committer les modifications"),
     ("push", "Push de la branche"),
@@ -155,6 +156,13 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         None,
         "Ouvrir les Paramètres",
         SlashAction::Command("settings"),
+    ),
+    slash(
+        "setup",
+        &["config"],
+        None,
+        "Configurer providers, CLI et agents",
+        SlashAction::Command("setup"),
     ),
     slash(
         "model",

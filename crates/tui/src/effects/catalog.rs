@@ -4,7 +4,7 @@ pub(super) fn request_catalog(app: &mut App, client: &Client, target: CatalogTar
     let Some(tx) = app.catalog_tx.as_ref().cloned() else {
         return;
     };
-    let (provider_index, project_id) = match target {
+    let (provider_index, project_id) = match &target {
         CatalogTarget::NewThread => {
             if app.providers.get(app.new_thread.provider).is_none() {
                 return;
@@ -23,12 +23,32 @@ pub(super) fn request_catalog(app: &mut App, client: &Client, target: CatalogTar
             };
             (app.thread_settings.provider, detail.summary.project_id)
         }
+        CatalogTarget::Setup { provider_id } => {
+            let Some(provider_index) = app
+                .providers
+                .iter()
+                .position(|provider| &provider.id == provider_id)
+            else {
+                return;
+            };
+            if !app.providers[provider_index].available {
+                return;
+            }
+            let project_id = app
+                .current_project_id
+                .filter(|id| app.projects.iter().any(|project| project.id == *id))
+                .or_else(|| app.projects.first().map(|project| project.id));
+            let Some(project_id) = project_id else {
+                return;
+            };
+            (provider_index, project_id)
+        }
     };
     let Some(provider) = app.providers.get(provider_index) else {
         return;
     };
     let provider_id = provider.id.clone();
-    match target {
+    match &target {
         CatalogTarget::NewThread => {
             app.catalog_request_id = app.catalog_request_id.wrapping_add(1);
             app.new_thread.request_id = app.catalog_request_id;
@@ -40,6 +60,12 @@ pub(super) fn request_catalog(app: &mut App, client: &Client, target: CatalogTar
             app.thread_settings.request_id = app.catalog_request_id;
             app.thread_settings.catalog_error = None;
             app.thread_settings.loading = true;
+        }
+        CatalogTarget::Setup { provider_id } => {
+            app.catalog_request_id = app.catalog_request_id.wrapping_add(1);
+            app.setup.catalog_request_id = app.catalog_request_id;
+            app.setup.catalog_error = None;
+            app.setup.catalog_loading_provider = Some(provider_id.clone());
         }
     }
     let request_id = app.catalog_request_id;
@@ -61,6 +87,31 @@ pub(super) fn request_catalog(app: &mut App, client: &Client, target: CatalogTar
 }
 
 pub(super) fn apply_catalog(app: &mut App, fetch: CatalogFetch) {
+    // Cible `/setup` : résultat stocké dans l'état de l'overlay, sans toast
+    // (la saisie libre reste possible en cas d'échec).
+    if let CatalogTarget::Setup { provider_id } = &fetch.target {
+        let provider_id = provider_id.clone();
+        if fetch.request_id != app.setup.catalog_request_id {
+            return;
+        }
+        app.setup.catalog_loading_provider = None;
+        match fetch.result {
+            Ok(models) if !models.is_empty() => {
+                app.setup.catalog_error = None;
+                app.setup.models.insert(provider_id, models);
+            }
+            Ok(_) => {
+                app.setup.catalog_error =
+                    Some("Catalogue de modèles vide : modèles statiques utilisés".to_owned());
+            }
+            Err(err) => {
+                let detail = err.strip_prefix("RPC error: ").unwrap_or(&err);
+                app.setup.catalog_error =
+                    Some(format!("Catalogue modèles indisponible : {detail}"));
+            }
+        }
+        return;
+    }
     match fetch.target {
         CatalogTarget::NewThread => {
             if fetch.request_id != app.new_thread.request_id {
@@ -162,5 +213,6 @@ pub(super) fn apply_catalog(app: &mut App, fetch: CatalogFetch) {
                 }
             }
         }
+        CatalogTarget::Setup { .. } => {}
     }
 }

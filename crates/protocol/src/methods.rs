@@ -49,6 +49,8 @@ pub mod method_names {
     pub const TERMINAL_CLOSE: &str = "terminal.close";
     pub const SETTINGS_GET: &str = "settings.get";
     pub const SETTINGS_UPDATE: &str = "settings.update";
+    pub const CONFIG_GET: &str = "config.get";
+    pub const CONFIG_UPDATE: &str = "config.update";
     pub const AGENT_RESTART_SESSION: &str = "agent.restartSession";
     pub const AGENT_LIST: &str = "agent.list";
     pub const ACTIVITY_LIST: &str = "activity.list";
@@ -101,6 +103,8 @@ pub mod method_names {
         TERMINAL_CLOSE,
         SETTINGS_GET,
         SETTINGS_UPDATE,
+        CONFIG_GET,
+        CONFIG_UPDATE,
         AGENT_RESTART_SESSION,
         AGENT_LIST,
         ACTIVITY_LIST,
@@ -192,6 +196,8 @@ pub enum Method {
     TerminalClose,
     SettingsGet,
     SettingsUpdate,
+    ConfigGet,
+    ConfigUpdate,
     AgentRestartSession,
     AgentList,
     ActivityList,
@@ -248,6 +254,8 @@ impl Method {
             method_names::TERMINAL_CLOSE => Self::TerminalClose,
             method_names::SETTINGS_GET => Self::SettingsGet,
             method_names::SETTINGS_UPDATE => Self::SettingsUpdate,
+            method_names::CONFIG_GET => Self::ConfigGet,
+            method_names::CONFIG_UPDATE => Self::ConfigUpdate,
             method_names::AGENT_RESTART_SESSION => Self::AgentRestartSession,
             method_names::AGENT_LIST => Self::AgentList,
             method_names::ACTIVITY_LIST => Self::ActivityList,
@@ -304,6 +312,8 @@ impl Method {
             Self::TerminalClose => method_names::TERMINAL_CLOSE,
             Self::SettingsGet => method_names::SETTINGS_GET,
             Self::SettingsUpdate => method_names::SETTINGS_UPDATE,
+            Self::ConfigGet => method_names::CONFIG_GET,
+            Self::ConfigUpdate => method_names::CONFIG_UPDATE,
             Self::AgentRestartSession => method_names::AGENT_RESTART_SESSION,
             Self::AgentList => method_names::AGENT_LIST,
             Self::ActivityList => method_names::ACTIVITY_LIST,

@@ -246,6 +246,429 @@ pub fn resolve_opencode_command(configured: Option<&str>) -> Result<ResolvedComm
     ))
 }
 
+/// Résout le binaire de l'adaptateur ACP officiel pour Claude Code
+/// (`claude-agent-acp`, package `@agentclientprotocol/claude-agent-acp`).
+///
+/// `configured` : chemin/nom explicite, ou `None`/`"auto"`/vide pour
+/// l'auto-détection. En mode auto : `claude-agent-acp` dans le `PATH`, puis
+/// l'ancien nom `claude-code-acp` dans le `PATH` (toléré en fallback).
+/// Claude Code CLI n'a pas de mode ACP natif : c'est cet adaptateur qui
+/// parle ACP à Rucher.
+pub fn resolve_claude_command(configured: Option<&str>) -> Result<ResolvedCommand, String> {
+    if let Some(command) = configured
+        .map(str::trim)
+        .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"))
+    {
+        let path = Path::new(command);
+        if command.contains('/') || command.contains('\\') || path.is_absolute() {
+            if path.is_file() {
+                return Ok(ResolvedCommand {
+                    program: command.to_owned(),
+                    source: "config",
+                });
+            }
+            return Err(format!(
+                "binaire Claude CLI (claude-agent-acp) introuvable: {command}"
+            ));
+        }
+        if let Some(found) = find_in_path(command) {
+            return Ok(ResolvedCommand {
+                program: found.to_string_lossy().into_owned(),
+                source: "config",
+            });
+        }
+        return Err(format!(
+            "binaire Claude CLI (claude-agent-acp) introuvable: {command}"
+        ));
+    }
+
+    let mut attempts: Vec<&str> = Vec::new();
+    if let Some(found) = find_in_path("claude-agent-acp") {
+        return Ok(ResolvedCommand {
+            program: found.to_string_lossy().into_owned(),
+            source: "path",
+        });
+    }
+    attempts.push("PATH (claude-agent-acp)");
+    if let Some(found) = find_in_path("claude-code-acp") {
+        return Ok(ResolvedCommand {
+            program: found.to_string_lossy().into_owned(),
+            source: "path",
+        });
+    }
+    attempts.push("PATH (claude-code-acp)");
+    Err(format!(
+        "binaire Claude CLI (claude-agent-acp) introuvable (essayé : {})",
+        attempts.join(", ")
+    ))
+}
+
+/// Résout le binaire DeepSeek Harness (`dsh`, package npm `@deepseek-ai/dsh`).
+///
+/// `configured` : chemin/nom explicite, ou `None`/`"auto"`/vide pour
+/// l'auto-détection. En mode auto : `dsh` dans le `PATH`. Le profil ACP
+/// officiel se lance avec `dsh --profile acp` (arguments par défaut du
+/// provider, pas de cette résolution).
+pub fn resolve_deepseek_command(configured: Option<&str>) -> Result<ResolvedCommand, String> {
+    if let Some(command) = configured
+        .map(str::trim)
+        .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"))
+    {
+        let path = Path::new(command);
+        if command.contains('/') || command.contains('\\') || path.is_absolute() {
+            if path.is_file() {
+                return Ok(ResolvedCommand {
+                    program: command.to_owned(),
+                    source: "config",
+                });
+            }
+            return Err(format!(
+                "binaire DeepSeek Harness (dsh) introuvable: {command}"
+            ));
+        }
+        if let Some(found) = find_in_path(command) {
+            return Ok(ResolvedCommand {
+                program: found.to_string_lossy().into_owned(),
+                source: "config",
+            });
+        }
+        return Err(format!(
+            "binaire DeepSeek Harness (dsh) introuvable: {command}"
+        ));
+    }
+
+    let mut attempts: Vec<&str> = Vec::new();
+    if let Some(found) = find_in_path("dsh") {
+        return Ok(ResolvedCommand {
+            program: found.to_string_lossy().into_owned(),
+            source: "path",
+        });
+    }
+    attempts.push("PATH (dsh)");
+    Err(format!(
+        "binaire DeepSeek Harness (dsh) introuvable (essayé : {})",
+        attempts.join(", ")
+    ))
+}
+
+/// Résolution d'une commande explicite (chemin existant ou nom dans le
+/// `PATH`) ; `Some(Err(…))` si explicite mais introuvable, `None` si
+/// l'auto-détection s'applique (`None`/vide/`"auto"`).
+fn resolve_explicit_binary(
+    configured: Option<&str>,
+    display_name: &str,
+) -> Option<Result<ResolvedCommand, String>> {
+    let command = configured
+        .map(str::trim)
+        .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"))?;
+    let path = Path::new(command);
+    if command.contains('/') || command.contains('\\') || path.is_absolute() {
+        return Some(if path.is_file() {
+            Ok(ResolvedCommand {
+                program: command.to_owned(),
+                source: "config",
+            })
+        } else {
+            Err(format!("binaire {display_name} introuvable: {command}"))
+        });
+    }
+    Some(match find_in_path(command) {
+        Some(found) => Ok(ResolvedCommand {
+            program: found.to_string_lossy().into_owned(),
+            source: "config",
+        }),
+        None => Err(format!("binaire {display_name} introuvable: {command}")),
+    })
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
+fn env_non_empty_path(key: &str) -> Option<PathBuf> {
+    std::env::var(key)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn program_file_name(base: &str) -> String {
+    if cfg!(windows) {
+        format!("{base}.exe")
+    } else {
+        base.to_owned()
+    }
+}
+
+/// Candidats d'installation utilisateur de Grok Build (`grok`) hors `PATH` :
+/// `$GROK_HOME/bin/grok(.exe)` si défini, sinon (et en plus)
+/// `~/.grok/bin/grok(.exe)`.
+pub fn grok_install_candidates(grok_home: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut push = |candidate: PathBuf| {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    };
+    if let Some(grok_home) = grok_home {
+        push(grok_home.join("bin").join(program_file_name("grok")));
+    }
+    if let Some(home) = home {
+        push(
+            home.join(".grok")
+                .join("bin")
+                .join(program_file_name("grok")),
+        );
+    }
+    candidates
+}
+
+/// Résout le binaire Grok Build (`grok`, xAI ; commande ACP `grok agent stdio`).
+///
+/// `configured` : chemin/nom explicite, ou `None`/`"auto"`/vide pour
+/// l'auto-détection. En mode auto : explicite > `grok` dans le `PATH` >
+/// `$GROK_HOME/bin/grok(.exe)` / `~/.grok/bin/grok(.exe)` (`user-install`).
+pub fn resolve_grok_command(configured: Option<&str>) -> Result<ResolvedCommand, String> {
+    if let Some(resolved) = resolve_explicit_binary(configured, "Grok Build (grok)") {
+        return resolved;
+    }
+    let mut attempts: Vec<&str> = Vec::new();
+    if let Some(found) = find_in_path("grok") {
+        return Ok(ResolvedCommand {
+            program: found.to_string_lossy().into_owned(),
+            source: "path",
+        });
+    }
+    attempts.push("PATH (grok)");
+    for candidate in grok_install_candidates(
+        env_non_empty_path("GROK_HOME").as_deref(),
+        home_dir().as_deref(),
+    ) {
+        if candidate.is_file() {
+            return Ok(ResolvedCommand {
+                program: candidate.to_string_lossy().into_owned(),
+                source: "user-install",
+            });
+        }
+    }
+    attempts.push("$GROK_HOME/bin/grok, ~/.grok/bin/grok");
+    Err(format!(
+        "binaire Grok Build (grok) introuvable (essayé : {})",
+        attempts.join(", ")
+    ))
+}
+
+/// Candidats d'installation utilisateur de Kimi Code (`kimi`) hors `PATH` :
+/// `$KIMI_INSTALL_DIR/bin/kimi(.exe)` si défini, sinon
+/// `~/.kimi-code/bin/kimi(.exe)`, et `~/.local/bin/kimi` sous Unix.
+pub fn kimi_install_candidates(
+    kimi_install_dir: Option<&Path>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut push = |candidate: PathBuf| {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    };
+    if let Some(dir) = kimi_install_dir {
+        push(dir.join("bin").join(program_file_name("kimi")));
+    }
+    if let Some(home) = home {
+        push(
+            home.join(".kimi-code")
+                .join("bin")
+                .join(program_file_name("kimi")),
+        );
+        #[cfg(not(windows))]
+        push(home.join(".local").join("bin").join("kimi"));
+    }
+    candidates
+}
+
+/// Résout le binaire Kimi Code (`kimi`, Moonshot ; commande ACP `kimi acp`).
+///
+/// `configured` : chemin/nom explicite, ou `None`/`"auto"`/vide pour
+/// l'auto-détection. En mode auto : explicite > `kimi` dans le `PATH` >
+/// `$KIMI_INSTALL_DIR/bin/kimi(.exe)` (si défini), sinon
+/// `~/.kimi-code/bin/kimi(.exe)`, et `~/.local/bin/kimi` sous Unix
+/// (`user-install`).
+pub fn resolve_kimi_command(configured: Option<&str>) -> Result<ResolvedCommand, String> {
+    if let Some(resolved) = resolve_explicit_binary(configured, "Kimi Code (kimi)") {
+        return resolved;
+    }
+    let mut attempts: Vec<&str> = Vec::new();
+    if let Some(found) = find_in_path("kimi") {
+        return Ok(ResolvedCommand {
+            program: found.to_string_lossy().into_owned(),
+            source: "path",
+        });
+    }
+    attempts.push("PATH (kimi)");
+    for candidate in kimi_install_candidates(
+        env_non_empty_path("KIMI_INSTALL_DIR").as_deref(),
+        home_dir().as_deref(),
+    ) {
+        if candidate.is_file() {
+            return Ok(ResolvedCommand {
+                program: candidate.to_string_lossy().into_owned(),
+                source: "user-install",
+            });
+        }
+    }
+    attempts.push("$KIMI_INSTALL_DIR/bin/kimi, ~/.kimi-code/bin/kimi");
+    #[cfg(not(windows))]
+    attempts.push("~/.local/bin/kimi");
+    Err(format!(
+        "binaire Kimi Code (kimi) introuvable (essayé : {})",
+        attempts.join(", ")
+    ))
+}
+
+/// Candidats d'installation utilisateur de Muse Code (`muse`, Meta) hors
+/// `PATH` : `$MUSE_INSTALL_DIR/muse(.exe)` et `$MUSE_INSTALL_DIR/bin/muse(.exe)`
+/// si défini, puis `%LOCALAPPDATA%\Programs\muse\muse.exe` sous Windows
+/// (repli `~/AppData/Local/Programs/muse/muse.exe`) ou `~/.local/bin/muse`
+/// sous Unix.
+pub fn muse_install_candidates(
+    install_dir: Option<&Path>,
+    home: Option<&Path>,
+    local_app_data: Option<&Path>,
+) -> Vec<PathBuf> {
+    let exe = program_file_name("muse");
+    let mut candidates = Vec::new();
+    let mut push = |candidate: PathBuf| {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    };
+    if let Some(dir) = install_dir {
+        push(dir.join(&exe));
+        push(dir.join("bin").join(&exe));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = local_app_data {
+            push(local.join("Programs").join("muse").join(&exe));
+        }
+        if let Some(home) = home {
+            push(
+                home.join("AppData")
+                    .join("Local")
+                    .join("Programs")
+                    .join("muse")
+                    .join(&exe),
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = local_app_data;
+        if let Some(home) = home {
+            push(home.join(".local").join("bin").join(&exe));
+        }
+    }
+    candidates
+}
+
+/// Résout le binaire Muse Code (`muse`, Meta Platforms ; commande ACP
+/// `muse acp`).
+///
+/// `configured` : chemin/nom explicite, ou `None`/`"auto"`/vide pour
+/// l'auto-détection. En mode auto : explicite > `muse` dans le `PATH` >
+/// `$MUSE_INSTALL_DIR/muse(.exe)` ou `$MUSE_INSTALL_DIR/bin/muse(.exe)` >
+/// `~/.local/bin/muse` (Unix) / `%LOCALAPPDATA%\Programs\muse\muse.exe`
+/// (Windows) (`user-install`).
+pub fn resolve_muse_command(configured: Option<&str>) -> Result<ResolvedCommand, String> {
+    if let Some(resolved) = resolve_explicit_binary(configured, "Muse Code (muse)") {
+        return resolved;
+    }
+    let mut attempts: Vec<&str> = Vec::new();
+    if let Some(found) = find_in_path("muse") {
+        return Ok(ResolvedCommand {
+            program: found.to_string_lossy().into_owned(),
+            source: "path",
+        });
+    }
+    attempts.push("PATH (muse)");
+    for candidate in muse_install_candidates(
+        env_non_empty_path("MUSE_INSTALL_DIR").as_deref(),
+        home_dir().as_deref(),
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .as_deref(),
+    ) {
+        if candidate.is_file() {
+            return Ok(ResolvedCommand {
+                program: candidate.to_string_lossy().into_owned(),
+                source: "user-install",
+            });
+        }
+    }
+    attempts.push("$MUSE_INSTALL_DIR/muse, $MUSE_INSTALL_DIR/bin/muse");
+    #[cfg(windows)]
+    attempts.push("%LOCALAPPDATA%\\Programs\\muse\\muse.exe");
+    #[cfg(not(windows))]
+    attempts.push("~/.local/bin/muse");
+    Err(format!(
+        "binaire Muse Code (muse) introuvable (essayé : {})",
+        attempts.join(", ")
+    ))
+}
+
+/// Candidats d'installation utilisateur de GitHub Copilot CLI (`copilot`)
+/// hors `PATH` : `~/.local/bin/copilot` sous Unix (script d'installation
+/// `https://gh.io/copilot-install`). Aucun candidat sous Windows (npm/winget
+/// mettent le binaire dans le `PATH`).
+#[allow(unused_mut)]
+pub fn copilot_install_candidates(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(not(windows))]
+    if let Some(home) = home {
+        candidates.push(home.join(".local").join("bin").join("copilot"));
+    }
+    #[cfg(windows)]
+    let _ = home;
+    candidates
+}
+
+/// Résout le binaire GitHub Copilot CLI (`copilot` ; commande ACP
+/// `copilot --acp --stdio`).
+///
+/// `configured` : chemin/nom explicite, ou `None`/`"auto"`/vide pour
+/// l'auto-détection. En mode auto : explicite > `copilot` dans le `PATH` >
+/// `~/.local/bin/copilot` (Unix) (`user-install`).
+pub fn resolve_copilot_command(configured: Option<&str>) -> Result<ResolvedCommand, String> {
+    if let Some(resolved) = resolve_explicit_binary(configured, "GitHub Copilot (copilot)") {
+        return resolved;
+    }
+    let mut attempts: Vec<&str> = Vec::new();
+    if let Some(found) = find_in_path("copilot") {
+        return Ok(ResolvedCommand {
+            program: found.to_string_lossy().into_owned(),
+            source: "path",
+        });
+    }
+    attempts.push("PATH (copilot)");
+    for candidate in copilot_install_candidates(home_dir().as_deref()) {
+        if candidate.is_file() {
+            return Ok(ResolvedCommand {
+                program: candidate.to_string_lossy().into_owned(),
+                source: "user-install",
+            });
+        }
+    }
+    #[cfg(not(windows))]
+    attempts.push("~/.local/bin/copilot");
+    Err(format!(
+        "binaire GitHub Copilot (copilot) introuvable (essayé : {})",
+        attempts.join(", ")
+    ))
+}
+
 /// Candidats d'installation standard d'Antigravity CLI (`agy`) hors `PATH`.
 ///
 /// Windows : `%LOCALAPPDATA%\agy\bin\agy.exe` (repli
@@ -597,6 +1020,64 @@ mod tests {
     }
 
     #[test]
+    fn claude_explicit_resolution_and_missing_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let exe = dir.path().join(if cfg!(windows) {
+            "claude-agent-acp.exe"
+        } else {
+            "claude-agent-acp"
+        });
+        std::fs::write(&exe, b"stub").unwrap();
+        let resolved = resolve_claude_command(Some(&exe.to_string_lossy())).unwrap();
+        assert_eq!(resolved.source, "config");
+        assert_eq!(Path::new(&resolved.program), exe);
+        let err = resolve_claude_command(Some("claude-agent-acp-inexistant-xyz")).unwrap_err();
+        assert!(err.contains("introuvable"), "{err}");
+        assert!(err.contains("Claude"), "{err}");
+    }
+
+    #[test]
+    fn deepseek_explicit_resolution_and_missing_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let exe = dir
+            .path()
+            .join(if cfg!(windows) { "dsh.exe" } else { "dsh" });
+        std::fs::write(&exe, b"stub").unwrap();
+        let resolved = resolve_deepseek_command(Some(&exe.to_string_lossy())).unwrap();
+        assert_eq!(resolved.source, "config");
+        assert_eq!(Path::new(&resolved.program), exe);
+        let err = resolve_deepseek_command(Some("dsh-inexistant-xyz")).unwrap_err();
+        assert!(err.contains("introuvable"), "{err}");
+        assert!(err.contains("DeepSeek"), "{err}");
+        assert!(err.contains("dsh"), "{err}");
+    }
+
+    #[test]
+    fn deepseek_auto_treats_empty_and_auto_as_detection() {
+        for configured in [None, Some(""), Some("  "), Some("auto"), Some("AUTO")] {
+            if let Err(err) = resolve_deepseek_command(configured) {
+                assert!(err.contains("essayé"), "{err}");
+                assert!(err.contains("DeepSeek"), "{err}");
+                assert!(err.contains("dsh"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn claude_auto_treats_empty_and_auto_as_detection() {
+        // Sans configuration explicite, la fonction ne retourne jamais une
+        // erreur de chemin "config" : seule l'absence d'installation échoue,
+        // avec les candidats essayés.
+        for configured in [None, Some(""), Some("  "), Some("auto"), Some("AUTO")] {
+            if let Err(err) = resolve_claude_command(configured) {
+                assert!(err.contains("essayé"), "{err}");
+                assert!(err.contains("Claude"), "{err}");
+                assert!(err.contains("claude-agent-acp"), "{err}");
+            }
+        }
+    }
+
+    #[test]
     fn antigravity_install_candidates_match_platform_layout() {
         let home = Path::new("/home/test");
         let local = Path::new("/local");
@@ -631,6 +1112,153 @@ mod tests {
                 assert!(err.contains("essayé"), "{err}");
             }
         }
+    }
+
+    #[test]
+    fn grok_explicit_resolution_and_missing_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let exe = dir
+            .path()
+            .join(if cfg!(windows) { "grok.exe" } else { "grok" });
+        std::fs::write(&exe, b"stub").unwrap();
+        let resolved = resolve_grok_command(Some(&exe.to_string_lossy())).unwrap();
+        assert_eq!(resolved.source, "config");
+        assert_eq!(Path::new(&resolved.program), exe);
+        let err = resolve_grok_command(Some("grok-inexistant-xyz")).unwrap_err();
+        assert!(err.contains("introuvable"), "{err}");
+        assert!(err.contains("Grok"), "{err}");
+    }
+
+    #[test]
+    fn grok_auto_treats_empty_and_auto_as_detection() {
+        for configured in [None, Some(""), Some("  "), Some("auto"), Some("AUTO")] {
+            if let Err(err) = resolve_grok_command(configured) {
+                assert!(err.contains("essayé"), "{err}");
+                assert!(err.contains("Grok"), "{err}");
+                assert!(err.contains("grok"), "{err}");
+            }
+        }
+        let home = Path::new("/home/test");
+        let grok_home = Path::new("/opt/grok");
+        let candidates = grok_install_candidates(Some(grok_home), Some(home));
+        let name = if cfg!(windows) { "grok.exe" } else { "grok" };
+        assert_eq!(candidates[0], grok_home.join("bin").join(name));
+        assert!(candidates.contains(&home.join(".grok").join("bin").join(name)));
+        assert!(grok_install_candidates(None, None).is_empty());
+    }
+
+    #[test]
+    fn kimi_explicit_resolution_and_missing_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let exe = dir
+            .path()
+            .join(if cfg!(windows) { "kimi.exe" } else { "kimi" });
+        std::fs::write(&exe, b"stub").unwrap();
+        let resolved = resolve_kimi_command(Some(&exe.to_string_lossy())).unwrap();
+        assert_eq!(resolved.source, "config");
+        assert_eq!(Path::new(&resolved.program), exe);
+        let err = resolve_kimi_command(Some("kimi-inexistant-xyz")).unwrap_err();
+        assert!(err.contains("introuvable"), "{err}");
+        assert!(err.contains("Kimi"), "{err}");
+    }
+
+    #[test]
+    fn kimi_auto_treats_empty_and_auto_as_detection() {
+        for configured in [None, Some(""), Some("  "), Some("auto"), Some("AUTO")] {
+            if let Err(err) = resolve_kimi_command(configured) {
+                assert!(err.contains("essayé"), "{err}");
+                assert!(err.contains("Kimi"), "{err}");
+                assert!(err.contains("kimi"), "{err}");
+            }
+        }
+        let home = Path::new("/home/test");
+        let install_dir = Path::new("/opt/kimi");
+        let candidates = kimi_install_candidates(Some(install_dir), Some(home));
+        let name = if cfg!(windows) { "kimi.exe" } else { "kimi" };
+        assert_eq!(candidates[0], install_dir.join("bin").join(name));
+        assert!(candidates.contains(&home.join(".kimi-code").join("bin").join(name)));
+        if cfg!(windows) {
+            assert!(!candidates.iter().any(|c| c.ends_with(".local")));
+        } else {
+            assert!(candidates.contains(&home.join(".local").join("bin").join("kimi")));
+        }
+        assert!(kimi_install_candidates(None, None).is_empty());
+    }
+
+    #[test]
+    fn muse_explicit_resolution_and_missing_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let exe = dir
+            .path()
+            .join(if cfg!(windows) { "muse.exe" } else { "muse" });
+        std::fs::write(&exe, b"stub").unwrap();
+        let resolved = resolve_muse_command(Some(&exe.to_string_lossy())).unwrap();
+        assert_eq!(resolved.source, "config");
+        assert_eq!(Path::new(&resolved.program), exe);
+        let err = resolve_muse_command(Some("muse-inexistant-xyz")).unwrap_err();
+        assert!(err.contains("introuvable"), "{err}");
+        assert!(err.contains("Muse"), "{err}");
+    }
+
+    #[test]
+    fn muse_auto_treats_empty_and_auto_as_detection() {
+        for configured in [None, Some(""), Some("  "), Some("auto"), Some("AUTO")] {
+            if let Err(err) = resolve_muse_command(configured) {
+                assert!(err.contains("essayé"), "{err}");
+                assert!(err.contains("Muse"), "{err}");
+            }
+        }
+        let home = Path::new("/home/test");
+        let local = Path::new("/local");
+        let install = Path::new("/opt/muse");
+        let candidates = muse_install_candidates(Some(install), Some(home), Some(local));
+        let name = if cfg!(windows) { "muse.exe" } else { "muse" };
+        assert_eq!(candidates[0], install.join(name));
+        assert!(candidates.contains(&install.join("bin").join(name)));
+        if cfg!(windows) {
+            assert!(candidates.contains(&local.join("Programs").join("muse").join(name)));
+        } else {
+            assert!(candidates.contains(&home.join(".local").join("bin").join(name)));
+        }
+        assert!(muse_install_candidates(None, None, None).is_empty());
+    }
+
+    #[test]
+    fn copilot_explicit_resolution_and_missing_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let exe = dir.path().join(if cfg!(windows) {
+            "copilot.exe"
+        } else {
+            "copilot"
+        });
+        std::fs::write(&exe, b"stub").unwrap();
+        let resolved = resolve_copilot_command(Some(&exe.to_string_lossy())).unwrap();
+        assert_eq!(resolved.source, "config");
+        assert_eq!(Path::new(&resolved.program), exe);
+        let err = resolve_copilot_command(Some("copilot-inexistant-xyz")).unwrap_err();
+        assert!(err.contains("introuvable"), "{err}");
+        assert!(err.contains("Copilot"), "{err}");
+    }
+
+    #[test]
+    fn copilot_auto_treats_empty_and_auto_as_detection() {
+        for configured in [None, Some(""), Some("  "), Some("auto"), Some("AUTO")] {
+            if let Err(err) = resolve_copilot_command(configured) {
+                assert!(err.contains("essayé"), "{err}");
+                assert!(err.contains("Copilot"), "{err}");
+            }
+        }
+        let home = Path::new("/home/test");
+        let candidates = copilot_install_candidates(Some(home));
+        if cfg!(windows) {
+            assert!(candidates.is_empty(), "aucun candidat user-install Windows");
+        } else {
+            assert_eq!(
+                candidates,
+                vec![home.join(".local").join("bin").join("copilot")]
+            );
+        }
+        assert!(copilot_install_candidates(None).is_empty());
     }
 
     #[test]

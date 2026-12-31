@@ -150,7 +150,12 @@ fn cmd_completions(shell: clap_complete::Shell) -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::auth_probe::{classify_antigravity_auth, dotenv_has_non_empty_key};
+    use super::auth_probe::{
+        classify_antigravity_auth, classify_claude_auth, classify_copilot_auth,
+        classify_deepseek_auth, classify_grok_auth, classify_kimi_auth, classify_muse_auth,
+        copilot_config_has_login, dotenv_has_non_empty_key, kimi_config_has_provider_credentials,
+        muse_auth_file_has_provider,
+    };
     use super::doctor::{
         AgentReport, AuthReport, ConfigReport, DataDirReport, DetectedProviderReport, DoctorReport,
         ProviderReport, SandboxReport, ToolReport, validate_agents_config,
@@ -305,6 +310,342 @@ mod tests {
             Some(true)
         );
         assert!(!parsed.providers.contains_key("vibe"));
+    }
+
+    #[test]
+    fn setup_toml_enables_claude_with_expected_label() {
+        let toml_text = setup_config_toml(&["codex", "claude"]);
+        assert!(toml_text.contains("# Claude CLI"));
+        assert!(toml_text.contains("[providers.claude]\nenabled = true"));
+        let parsed = ProvidersConfig::from_toml_str(&toml_text).unwrap();
+        assert_eq!(
+            parsed.providers.get("claude").and_then(|cfg| cfg.enabled),
+            Some(true)
+        );
+        assert!(!parsed.providers.contains_key("vibe"));
+    }
+
+    #[test]
+    fn setup_toml_enables_deepseek_with_expected_label() {
+        let toml_text = setup_config_toml(&["codex", "deepseek"]);
+        assert!(toml_text.contains("# DeepSeek Harness (dsh --profile acp)"));
+        assert!(toml_text.contains("[providers.deepseek]\nenabled = true"));
+        let parsed = ProvidersConfig::from_toml_str(&toml_text).unwrap();
+        assert_eq!(
+            parsed.providers.get("deepseek").and_then(|cfg| cfg.enabled),
+            Some(true)
+        );
+        assert!(!parsed.providers.contains_key("vibe"));
+    }
+
+    #[test]
+    fn setup_toml_enables_grok_with_expected_label() {
+        let toml_text = setup_config_toml(&["codex", "grok"]);
+        assert!(toml_text.contains("# Grok Build (grok agent stdio)"));
+        assert!(toml_text.contains("[providers.grok]\nenabled = true"));
+        let parsed = ProvidersConfig::from_toml_str(&toml_text).unwrap();
+        assert_eq!(
+            parsed.providers.get("grok").and_then(|cfg| cfg.enabled),
+            Some(true)
+        );
+        assert!(!parsed.providers.contains_key("vibe"));
+    }
+
+    #[test]
+    fn setup_toml_enables_kimi_with_expected_label() {
+        let toml_text = setup_config_toml(&["codex", "kimi"]);
+        assert!(toml_text.contains("# Kimi Code (kimi acp)"));
+        assert!(toml_text.contains("[providers.kimi]\nenabled = true"));
+        let parsed = ProvidersConfig::from_toml_str(&toml_text).unwrap();
+        assert_eq!(
+            parsed.providers.get("kimi").and_then(|cfg| cfg.enabled),
+            Some(true)
+        );
+        assert!(!parsed.providers.contains_key("vibe"));
+    }
+
+    #[test]
+    fn grok_auth_classification_covers_signals() {
+        // Variable d'environnement : ok, même sans binaire `grok`.
+        let (report, suggestion) = classify_grok_auth(true, false, false);
+        assert_eq!(report.status, "ok");
+        assert_eq!(report.ok, Some(true));
+        assert!(report.detail.contains("XAI_API_KEY"));
+        assert!(suggestion.is_none());
+
+        // Fichier d'auth en cache non vide : ok.
+        let (report, suggestion) = classify_grok_auth(false, true, false);
+        assert_eq!(report.status, "ok");
+        assert_eq!(report.ok, Some(true));
+        assert!(report.detail.contains("auth.json"));
+        assert!(suggestion.is_none());
+
+        // `grok` introuvable et aucun signal : unchecked.
+        let (report, suggestion) = classify_grok_auth(false, false, false);
+        assert_eq!(report.status, "unchecked");
+        assert!(report.ok.is_none());
+        assert!(report.detail.contains("introuvable"));
+        assert!(suggestion.is_none());
+
+        // Aucun signal alors que `grok` est présent : missing + suggestion.
+        let (report, suggestion) = classify_grok_auth(false, false, true);
+        assert_eq!(report.status, "missing");
+        assert_eq!(report.ok, Some(false));
+        assert!(report.detail.contains("aucun identifiant Grok"));
+        let suggestion = suggestion.unwrap();
+        assert!(suggestion.contains("grok login"), "{suggestion}");
+        assert!(suggestion.contains("--device-auth"), "{suggestion}");
+        assert!(suggestion.contains("XAI_API_KEY"), "{suggestion}");
+    }
+
+    #[test]
+    fn kimi_auth_classification_covers_signals() {
+        // Paire d'env modèle : ok, même sans binaire `kimi`.
+        let (report, suggestion) = classify_kimi_auth(true, false, false, false);
+        assert_eq!(report.status, "ok");
+        assert_eq!(report.ok, Some(true));
+        assert!(report.detail.contains("KIMI_MODEL_NAME"));
+        assert!(suggestion.is_none());
+
+        // Credentials OAuth : ok.
+        let (report, suggestion) = classify_kimi_auth(false, true, false, false);
+        assert_eq!(report.status, "ok");
+        assert!(report.detail.contains("credentials"));
+        assert!(suggestion.is_none());
+
+        // Provider configuré dans config.toml : ok.
+        let (report, suggestion) = classify_kimi_auth(false, false, true, false);
+        assert_eq!(report.status, "ok");
+        assert!(report.detail.contains("config.toml"));
+        assert!(suggestion.is_none());
+
+        // `kimi` introuvable et aucun signal : unchecked.
+        let (report, suggestion) = classify_kimi_auth(false, false, false, false);
+        assert_eq!(report.status, "unchecked");
+        assert!(report.ok.is_none());
+        assert!(report.detail.contains("introuvable"));
+        assert!(suggestion.is_none());
+
+        // Aucun signal alors que `kimi` est présent : missing + suggestion.
+        // `KIMI_API_KEY` seul n'est jamais présenté comme suffisant.
+        let (report, suggestion) = classify_kimi_auth(false, false, false, true);
+        assert_eq!(report.status, "missing");
+        assert_eq!(report.ok, Some(false));
+        assert!(report.detail.contains("aucun identifiant Kimi Code"));
+        let suggestion = suggestion.unwrap();
+        assert!(suggestion.contains("kimi login"), "{suggestion}");
+        assert!(suggestion.contains("config.toml"), "{suggestion}");
+        assert!(suggestion.contains("KIMI_MODEL_NAME"), "{suggestion}");
+        assert!(suggestion.contains("KIMI_MODEL_API_KEY"), "{suggestion}");
+
+        // Détection config.toml : api_key / api_key_env non vides seulement.
+        assert!(kimi_config_has_provider_credentials(
+            "[providers.x]\napi_key = \"secret\"\n"
+        ));
+        assert!(kimi_config_has_provider_credentials(
+            "[providers.x]\napi_key_env = \"MA_CLE\"\n"
+        ));
+        assert!(!kimi_config_has_provider_credentials(
+            "[providers.x]\napi_key = \"\"\n"
+        ));
+        assert!(!kimi_config_has_provider_credentials(
+            "[model]\nname = \"x\"\n"
+        ));
+        assert!(!kimi_config_has_provider_credentials("pas du toml ["));
+    }
+
+    #[test]
+    fn setup_toml_enables_muse_with_expected_label() {
+        let toml_text = setup_config_toml(&["codex", "muse"]);
+        assert!(toml_text.contains("# Muse Code (muse acp)"));
+        assert!(toml_text.contains("[providers.muse]\nenabled = true"));
+        let parsed = ProvidersConfig::from_toml_str(&toml_text).unwrap();
+        assert_eq!(
+            parsed.providers.get("muse").and_then(|cfg| cfg.enabled),
+            Some(true)
+        );
+        assert!(!parsed.providers.contains_key("vibe"));
+    }
+
+    #[test]
+    fn setup_toml_enables_copilot_with_expected_label() {
+        let toml_text = setup_config_toml(&["codex", "copilot"]);
+        assert!(toml_text.contains("# GitHub Copilot (copilot --acp --stdio)"));
+        assert!(toml_text.contains("[providers.copilot]\nenabled = true"));
+        let parsed = ProvidersConfig::from_toml_str(&toml_text).unwrap();
+        assert_eq!(
+            parsed.providers.get("copilot").and_then(|cfg| cfg.enabled),
+            Some(true)
+        );
+        assert!(!parsed.providers.contains_key("vibe"));
+    }
+
+    #[test]
+    fn muse_auth_classification_covers_signals() {
+        let (report, suggestion) = classify_muse_auth(true, false, false);
+        assert_eq!(report.status, "ok");
+        assert_eq!(report.ok, Some(true));
+        assert!(report.detail.contains("META_API_KEY"));
+        assert!(suggestion.is_none());
+
+        let (report, suggestion) = classify_muse_auth(false, true, false);
+        assert_eq!(report.status, "ok");
+        assert!(report.detail.contains("auth.json"));
+        assert!(suggestion.is_none());
+
+        let (report, suggestion) = classify_muse_auth(false, false, false);
+        assert_eq!(report.status, "unchecked");
+        assert!(report.ok.is_none());
+        assert!(report.detail.contains("introuvable"));
+        assert!(suggestion.is_none());
+
+        let (report, suggestion) = classify_muse_auth(false, false, true);
+        assert_eq!(report.status, "missing");
+        assert_eq!(report.ok, Some(false));
+        assert!(report.detail.contains("aucun identifiant Muse Code"));
+        let suggestion = suggestion.unwrap();
+        assert!(suggestion.contains("muse login"), "{suggestion}");
+        assert!(suggestion.contains("muse auth set"), "{suggestion}");
+        assert!(suggestion.contains("META_API_KEY"), "{suggestion}");
+
+        // auth.json : providers non vide compte ; vidé après logout non.
+        assert!(muse_auth_file_has_provider(
+            r#"{"schema_version":1,"providers":{"meta":{"api_key":"x"}}}"#
+        ));
+        assert!(!muse_auth_file_has_provider(
+            r#"{"schema_version":1,"providers":{}}"#
+        ));
+        assert!(!muse_auth_file_has_provider(r#"{"schema_version":1}"#));
+        assert!(!muse_auth_file_has_provider("pas du json"));
+    }
+
+    #[test]
+    fn copilot_auth_classification_covers_signals() {
+        let (report, suggestion) = classify_copilot_auth(true, false, false);
+        assert_eq!(report.status, "ok");
+        assert_eq!(report.ok, Some(true));
+        assert!(report.detail.contains("COPILOT_GITHUB_TOKEN"));
+        assert!(suggestion.is_none());
+
+        let (report, suggestion) = classify_copilot_auth(false, true, false);
+        assert_eq!(report.status, "ok");
+        assert!(report.detail.contains("config.json"));
+        assert!(suggestion.is_none());
+
+        let (report, suggestion) = classify_copilot_auth(false, false, false);
+        assert_eq!(report.status, "unchecked");
+        assert!(report.ok.is_none());
+        assert!(report.detail.contains("introuvable"));
+        assert!(suggestion.is_none());
+
+        let (report, suggestion) = classify_copilot_auth(false, false, true);
+        assert_eq!(report.status, "missing");
+        assert_eq!(report.ok, Some(false));
+        assert!(report.detail.contains("aucun identifiant GitHub Copilot"));
+        let suggestion = suggestion.unwrap();
+        assert!(suggestion.contains("copilot login"), "{suggestion}");
+        assert!(suggestion.contains("--device-code"), "{suggestion}");
+        assert!(suggestion.contains("COPILOT_GITHUB_TOKEN"), "{suggestion}");
+        assert!(suggestion.contains("gh auth login"), "{suggestion}");
+
+        // config.json : loggedInUsers non vide ou copilot_tokens non vide.
+        assert!(copilot_config_has_login(
+            r#"{"loggedInUsers":[{"login":"moi"}]}"#
+        ));
+        assert!(copilot_config_has_login(
+            r#"{"copilot_tokens":{"github.com":"x"}}"#
+        ));
+        assert!(!copilot_config_has_login(r#"{"loggedInUsers":[]}"#));
+        assert!(!copilot_config_has_login(r#"{"copilot_tokens":{}}"#));
+        assert!(!copilot_config_has_login("{}"));
+        assert!(!copilot_config_has_login("pas du json"));
+    }
+
+    #[test]
+    fn deepseek_auth_classification_covers_signals() {
+        // Variable d'environnement : ok, même sans binaire `dsh`.
+        let (report, suggestion) = classify_deepseek_auth(true, false, false, false);
+        assert_eq!(report.status, "ok");
+        assert_eq!(report.ok, Some(true));
+        assert!(report.detail.contains("DEEPSEEK_API_KEY"));
+        assert!(suggestion.is_none());
+
+        // Clé dans $DSH_HOME/.env : ok.
+        let (report, suggestion) = classify_deepseek_auth(false, true, false, false);
+        assert_eq!(report.status, "ok");
+        assert_eq!(report.ok, Some(true));
+        assert!(report.detail.contains(".env"));
+        assert!(suggestion.is_none());
+
+        // Store de credentials non vide : ok.
+        let (report, suggestion) = classify_deepseek_auth(false, false, true, false);
+        assert_eq!(report.status, "ok");
+        assert_eq!(report.ok, Some(true));
+        assert!(report.detail.contains(".credentials.yaml"));
+        assert!(suggestion.is_none());
+
+        // `dsh` introuvable et aucun identifiant : unchecked.
+        let (report, suggestion) = classify_deepseek_auth(false, false, false, false);
+        assert_eq!(report.status, "unchecked");
+        assert!(report.ok.is_none());
+        assert!(report.detail.contains("introuvable"));
+        assert!(suggestion.is_none());
+
+        // Aucun signal alors que `dsh` est présent : missing + suggestion.
+        let (report, suggestion) = classify_deepseek_auth(false, false, false, true);
+        assert_eq!(report.status, "missing");
+        assert_eq!(report.ok, Some(false));
+        assert!(report.detail.contains("aucun identifiant DeepSeek Harness"));
+        let suggestion = suggestion.unwrap();
+        assert!(suggestion.contains("DEEPSEEK_API_KEY"), "{suggestion}");
+        assert!(suggestion.contains("dsh web"), "{suggestion}");
+    }
+
+    #[test]
+    fn claude_auth_classification_covers_signals() {
+        // Signaux d'environnement : chacun des trois jetons non vides suffit
+        // (ok, même sans binaire `claude`).
+        for (api_key, auth_token, oauth_token) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let (report, suggestion) =
+                classify_claude_auth(api_key, auth_token, oauth_token, false, None);
+            assert_eq!(report.status, "ok");
+            assert_eq!(report.ok, Some(true));
+            assert!(suggestion.is_none());
+        }
+
+        // `claude` introuvable et aucune variable : unchecked.
+        let (report, _) = classify_claude_auth(false, false, false, false, None);
+        assert_eq!(report.status, "unchecked");
+        assert!(report.detail.contains("introuvable"));
+
+        // `claude auth status` exit 0 : authentifié.
+        let (report, _) = classify_claude_auth(false, false, false, true, Some(0));
+        assert_eq!(report.status, "ok");
+        assert_eq!(report.ok, Some(true));
+
+        // Exit 1 : non authentifié, avec suggestion actionnable.
+        let (report, suggestion) = classify_claude_auth(false, false, false, true, Some(1));
+        assert_eq!(report.status, "missing");
+        assert_eq!(report.ok, Some(false));
+        let suggestion = suggestion.unwrap();
+        assert!(suggestion.contains("claude auth login"), "{suggestion}");
+        assert!(suggestion.contains("ANTHROPIC_API_KEY"), "{suggestion}");
+
+        // Autre code : jamais « missing ».
+        let (report, suggestion) = classify_claude_auth(false, false, false, true, Some(2));
+        assert_eq!(report.status, "unchecked");
+        assert!(report.ok.is_none());
+        assert!(report.detail.contains("code 2"));
+        assert!(suggestion.is_some());
+
+        // Timeout / erreur de lancement (None) : unchecked.
+        let (report, _) = classify_claude_auth(false, false, false, true, None);
+        assert_eq!(report.status, "unchecked");
+        assert!(report.ok.is_none());
     }
 
     #[test]

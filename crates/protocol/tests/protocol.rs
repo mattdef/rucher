@@ -1,19 +1,20 @@
 use std::fmt::Debug;
 
 use rucher_protocol::{
-    ActivityEntry, ActivityKind, ActivityListParams, ActivityListResult, Checkpoint, CheckpointId,
-    DeltaKind, DiffScope, DiffSummary, ErrorCode, FileDiff, FileStatus, InitializeParams,
-    InitializeResult, Message, MessageId, MessageRole, Method, ModelInfo, ModelVariant,
-    Notification, NotificationMethod, PermissionDecision, PermissionId, PermissionRequest,
-    PermissionResolved, PermissionRespondParams, PermissionRespondResult, Project,
-    ProjectAddParams, ProjectId, ProjectListResult, ProviderCapabilities, ProviderInfo,
-    ProviderListResult, ProviderModelsParams, ProviderModelsResult, Request, RequestId, Response,
-    Run, RunCompleted, RunDelta, RunId, RunStarted, RunStatus, RuntimeMode, SendMode,
-    ServerStopping, ThreadCommitParams, ThreadCommitResult, ThreadCreateParams, ThreadDetail,
-    ThreadDiffParams, ThreadGetParams, ThreadId, ThreadListParams, ThreadListResult,
-    ThreadPrParams, ThreadPrResult, ThreadPushParams, ThreadPushResult, ThreadRollbackParams,
-    ThreadSendParams, ThreadSendResult, ThreadStatus, ThreadStopParams, ThreadSummary, Usage,
-    WorktreeInfo,
+    ActivityEntry, ActivityKind, ActivityListParams, ActivityListResult, AgentConfigSnapshot,
+    AgentConfigUpdate, Checkpoint, CheckpointId, ConfigGetParams, ConfigSnapshot,
+    ConfigUpdateParams, DeltaKind, DiffScope, DiffSummary, ErrorCode, FileDiff, FileStatus,
+    InitializeParams, InitializeResult, Message, MessageId, MessageRole, Method, ModelInfo,
+    ModelVariant, Notification, NotificationMethod, PermissionDecision, PermissionId,
+    PermissionRequest, PermissionResolved, PermissionRespondParams, PermissionRespondResult,
+    Project, ProjectAddParams, ProjectId, ProjectListResult, ProviderCapabilities,
+    ProviderConfigSnapshot, ProviderConfigUpdate, ProviderInfo, ProviderListResult,
+    ProviderModelsParams, ProviderModelsResult, Request, RequestId, Response, Run, RunCompleted,
+    RunDelta, RunId, RunStarted, RunStatus, RuntimeMode, SendMode, ServerStopping,
+    ThreadCommitParams, ThreadCommitResult, ThreadCreateParams, ThreadDetail, ThreadDiffParams,
+    ThreadGetParams, ThreadId, ThreadListParams, ThreadListResult, ThreadPrParams, ThreadPrResult,
+    ThreadPushParams, ThreadPushResult, ThreadRollbackParams, ThreadSendParams, ThreadSendResult,
+    ThreadStatus, ThreadStopParams, ThreadSummary, Usage, WorktreeInfo,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -617,6 +618,85 @@ fn models_and_variants_round_trip() {
         Method::from_name("provider.models").as_str(),
         "provider.models"
     );
+}
+
+#[test]
+fn config_methods_and_dtos_round_trip() {
+    assert_eq!(Method::ConfigGet.as_str(), "config.get");
+    assert_eq!(Method::ConfigUpdate.as_str(), "config.update");
+    assert_eq!(Method::from_name("config.get"), Method::ConfigGet);
+    assert_eq!(Method::from_name("config.update"), Method::ConfigUpdate);
+    assert!(
+        rucher_protocol::method_names::ALL.contains(&rucher_protocol::method_names::CONFIG_GET)
+    );
+    assert!(
+        rucher_protocol::method_names::ALL.contains(&rucher_protocol::method_names::CONFIG_UPDATE)
+    );
+
+    assert_round_trip(&ConfigGetParams {});
+    assert_round_trip(&ConfigSnapshot {
+        path: "/home/dev/.config/rucher/config.toml".to_owned(),
+        exists: true,
+        parse_error: None,
+        providers: vec![ProviderConfigSnapshot {
+            id: "codex".to_owned(),
+            label: "Codex CLI".to_owned(),
+            description: "Codex app-server".to_owned(),
+            enabled: true,
+            command: Some("/usr/local/bin/codex".to_owned()),
+            args: vec!["app-server".to_owned()],
+            default_args: vec!["app-server".to_owned()],
+            detected_program: Some("/usr/local/bin/codex".to_owned()),
+            detected_source: Some("config".to_owned()),
+            available: true,
+            models: vec![ModelInfo::new("codex-1", "Codex 1")],
+        }],
+        agents: vec![AgentConfigSnapshot {
+            id: "coder".to_owned(),
+            name: "Coder".to_owned(),
+            built_in: true,
+            enabled: true,
+            provider_id: Some("fake".to_owned()),
+            model_id: Some("fake-fast".to_owned()),
+            model_variant: Some("high".to_owned()),
+            runtime_mode: Some(RuntimeMode::Auto),
+        }],
+    });
+    // Variantes vides/absentes tolerées à la désérialisation.
+    let minimal: ConfigSnapshot = serde_json::from_value(json!({
+        "path": "config.toml",
+        "exists": false,
+        "providers": [{ "id": "vibe", "label": "Mistral Vibe", "description": "", "enabled": false, "available": false }]
+    }))
+    .unwrap();
+    assert_eq!(minimal.parse_error, None);
+    assert!(minimal.providers[0].command.is_none());
+    assert!(minimal.providers[0].args.is_empty());
+    assert!(minimal.providers[0].models.is_empty());
+    assert!(minimal.agents.is_empty());
+
+    assert_round_trip(&ConfigUpdateParams {
+        providers: vec![ProviderConfigUpdate {
+            id: "codex".to_owned(),
+            enabled: false,
+            command: None,
+            args: Vec::new(),
+        }],
+        agents: vec![AgentConfigUpdate {
+            id: "coder".to_owned(),
+            provider_id: Some("fake".to_owned()),
+            model_id: Some("fake-fast".to_owned()),
+            model_variant: None,
+        }],
+    });
+    let update: ConfigUpdateParams = serde_json::from_value(json!({
+        "providers": [{ "id": "opencode", "enabled": true }],
+        "agents": [{ "id": "explorer" }]
+    }))
+    .unwrap();
+    assert!(update.providers[0].command.is_none());
+    assert!(update.providers[0].args.is_empty());
+    assert!(update.agents[0].provider_id.is_none());
 }
 
 #[test]

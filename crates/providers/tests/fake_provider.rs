@@ -555,6 +555,395 @@ fn registry_from_config_registers_antigravity_with_explicit_binary() {
 }
 
 #[test]
+fn registry_from_config_registers_claude_with_explicit_binary() {
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let exe = dir.path().join(if cfg!(windows) {
+        "claude-agent-acp.exe"
+    } else {
+        "claude-agent-acp"
+    });
+    std::fs::write(&exe, b"stub").unwrap();
+    let config = ProvidersConfig {
+        providers: BTreeMap::from([(
+            "claude".to_owned(),
+            ProviderConfig {
+                enabled: Some(true),
+                command: Some(exe.to_string_lossy().into_owned()),
+                args: Vec::new(),
+                scenario: None,
+            },
+        )]),
+    };
+    let registry = ProviderRegistry::from_config(&config).unwrap();
+    let infos = registry.list();
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].id, "claude");
+    assert_eq!(infos[0].name, "Claude CLI");
+    assert!(infos[0].available);
+    assert_eq!(infos[0].detail.as_deref(), Some("source: config"));
+    assert!(infos[0].capabilities.resume);
+    assert!(infos[0].capabilities.subagents);
+    assert!(!infos[0].capabilities.conversation_rollback);
+    assert_eq!(
+        infos[0].capabilities.permission_modes,
+        vec![
+            RuntimeMode::ReadOnly,
+            RuntimeMode::AutoAcceptEdits,
+            RuntimeMode::Auto
+        ]
+    );
+    assert_eq!(infos[0].capabilities.models[0].id, "claude-default");
+    let provider = registry.get("claude").unwrap();
+    assert_eq!(provider.info().id, "claude");
+
+    // `--dangerously-skip-permissions` explicite expose FullAccess.
+    let bypass = ProvidersConfig {
+        providers: BTreeMap::from([(
+            "claude".to_owned(),
+            ProviderConfig {
+                enabled: Some(true),
+                command: Some(exe.to_string_lossy().into_owned()),
+                args: vec!["--dangerously-skip-permissions".to_owned()],
+                scenario: None,
+            },
+        )]),
+    };
+    let bypass_registry = ProviderRegistry::from_config(&bypass).unwrap();
+    assert_eq!(
+        bypass_registry.list()[0].capabilities.permission_modes,
+        vec![
+            RuntimeMode::ReadOnly,
+            RuntimeMode::AutoAcceptEdits,
+            RuntimeMode::Auto,
+            RuntimeMode::FullAccess
+        ]
+    );
+
+    // Désactivé explicitement : absent du registre.
+    let disabled = ProvidersConfig {
+        providers: BTreeMap::from([(
+            "claude".to_owned(),
+            ProviderConfig {
+                enabled: Some(false),
+                ..ProviderConfig::default()
+            },
+        )]),
+    };
+    assert!(ProviderRegistry::from_config(&disabled).unwrap().is_empty());
+}
+
+#[test]
+fn registry_from_config_registers_deepseek_with_explicit_binary() {
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let exe = dir
+        .path()
+        .join(if cfg!(windows) { "dsh.exe" } else { "dsh" });
+    std::fs::write(&exe, b"stub").unwrap();
+    let config = ProvidersConfig {
+        providers: BTreeMap::from([(
+            "deepseek".to_owned(),
+            ProviderConfig {
+                enabled: Some(true),
+                command: Some(exe.to_string_lossy().into_owned()),
+                args: Vec::new(),
+                scenario: None,
+            },
+        )]),
+    };
+    let registry = ProviderRegistry::from_config(&config).unwrap();
+    let infos = registry.list();
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].id, "deepseek");
+    assert_eq!(infos[0].name, "DeepSeek Harness");
+    assert!(infos[0].available);
+    assert_eq!(infos[0].detail.as_deref(), Some("source: config"));
+    assert!(infos[0].capabilities.resume);
+    assert!(!infos[0].capabilities.subagents);
+    assert!(!infos[0].capabilities.conversation_rollback);
+    assert_eq!(
+        infos[0].capabilities.permission_modes,
+        vec![RuntimeMode::Auto],
+        "pas de modes ACP chez DSH : seul Auto est exposé"
+    );
+    assert_eq!(infos[0].capabilities.models[0].id, "deepseek-default");
+    let provider = registry.get("deepseek").unwrap();
+    assert_eq!(provider.info().id, "deepseek");
+
+    // Désactivé explicitement : absent du registre.
+    let disabled = ProvidersConfig {
+        providers: BTreeMap::from([(
+            "deepseek".to_owned(),
+            ProviderConfig {
+                enabled: Some(false),
+                ..ProviderConfig::default()
+            },
+        )]),
+    };
+    assert!(ProviderRegistry::from_config(&disabled).unwrap().is_empty());
+}
+
+#[test]
+fn registry_from_config_registers_grok_with_explicit_binary() {
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let exe = dir
+        .path()
+        .join(if cfg!(windows) { "grok.exe" } else { "grok" });
+    std::fs::write(&exe, b"stub").unwrap();
+    let config = ProvidersConfig {
+        providers: BTreeMap::from([(
+            "grok".to_owned(),
+            ProviderConfig {
+                enabled: Some(true),
+                command: Some(exe.to_string_lossy().into_owned()),
+                args: Vec::new(),
+                scenario: None,
+            },
+        )]),
+    };
+    let registry = ProviderRegistry::from_config(&config).unwrap();
+    let infos = registry.list();
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].id, "grok");
+    assert_eq!(infos[0].name, "Grok Build");
+    assert!(infos[0].available);
+    assert_eq!(infos[0].detail.as_deref(), Some("source: config"));
+    assert!(infos[0].capabilities.resume);
+    assert!(!infos[0].capabilities.subagents);
+    assert!(!infos[0].capabilities.conversation_rollback);
+    assert_eq!(
+        infos[0].capabilities.permission_modes,
+        vec![
+            RuntimeMode::ReadOnly,
+            RuntimeMode::AutoAcceptEdits,
+            RuntimeMode::Auto
+        ]
+    );
+    assert_eq!(infos[0].capabilities.models[0].id, "grok-default");
+
+    // Opt-in FullAccess explicite via les args.
+    for args in [
+        vec![
+            "agent".to_owned(),
+            "--always-approve".to_owned(),
+            "stdio".to_owned(),
+        ],
+        vec!["agent".to_owned(), "--yolo".to_owned(), "stdio".to_owned()],
+        vec![
+            "agent".to_owned(),
+            "--permission-mode=bypassPermissions".to_owned(),
+            "stdio".to_owned(),
+        ],
+        vec![
+            "agent".to_owned(),
+            "--permission-mode".to_owned(),
+            "bypassPermissions".to_owned(),
+            "stdio".to_owned(),
+        ],
+    ] {
+        let bypass = ProvidersConfig {
+            providers: BTreeMap::from([(
+                "grok".to_owned(),
+                ProviderConfig {
+                    enabled: Some(true),
+                    command: Some(exe.to_string_lossy().into_owned()),
+                    args,
+                    scenario: None,
+                },
+            )]),
+        };
+        let bypass_registry = ProviderRegistry::from_config(&bypass).unwrap();
+        assert_eq!(
+            bypass_registry.list()[0].capabilities.permission_modes,
+            vec![
+                RuntimeMode::ReadOnly,
+                RuntimeMode::AutoAcceptEdits,
+                RuntimeMode::Auto,
+                RuntimeMode::FullAccess
+            ]
+        );
+    }
+
+    // Désactivé explicitement : absent du registre.
+    let disabled = ProvidersConfig {
+        providers: BTreeMap::from([(
+            "grok".to_owned(),
+            ProviderConfig {
+                enabled: Some(false),
+                ..ProviderConfig::default()
+            },
+        )]),
+    };
+    assert!(ProviderRegistry::from_config(&disabled).unwrap().is_empty());
+}
+
+#[test]
+fn registry_from_config_registers_kimi_with_explicit_binary() {
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let exe = dir
+        .path()
+        .join(if cfg!(windows) { "kimi.exe" } else { "kimi" });
+    std::fs::write(&exe, b"stub").unwrap();
+    let config = ProvidersConfig {
+        providers: BTreeMap::from([(
+            "kimi".to_owned(),
+            ProviderConfig {
+                enabled: Some(true),
+                command: Some(exe.to_string_lossy().into_owned()),
+                args: Vec::new(),
+                scenario: None,
+            },
+        )]),
+    };
+    let registry = ProviderRegistry::from_config(&config).unwrap();
+    let infos = registry.list();
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].id, "kimi");
+    assert_eq!(infos[0].name, "Kimi Code");
+    assert!(infos[0].available);
+    assert_eq!(infos[0].detail.as_deref(), Some("source: config"));
+    assert!(infos[0].capabilities.resume);
+    assert!(!infos[0].capabilities.subagents);
+    assert!(!infos[0].capabilities.conversation_rollback);
+    assert_eq!(
+        infos[0].capabilities.permission_modes,
+        vec![
+            RuntimeMode::ReadOnly,
+            RuntimeMode::AutoAcceptEdits,
+            RuntimeMode::Auto,
+            RuntimeMode::FullAccess
+        ]
+    );
+    assert_eq!(infos[0].capabilities.models[0].id, "kimi-default");
+    assert_eq!(registry.get("kimi").unwrap().info().id, "kimi");
+
+    // Désactivé explicitement : absent du registre.
+    let disabled = ProvidersConfig {
+        providers: BTreeMap::from([(
+            "kimi".to_owned(),
+            ProviderConfig {
+                enabled: Some(false),
+                ..ProviderConfig::default()
+            },
+        )]),
+    };
+    assert!(ProviderRegistry::from_config(&disabled).unwrap().is_empty());
+}
+
+#[test]
+fn registry_from_config_registers_muse_with_explicit_binary() {
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let exe = dir
+        .path()
+        .join(if cfg!(windows) { "muse.exe" } else { "muse" });
+    std::fs::write(&exe, b"stub").unwrap();
+    let config = ProvidersConfig {
+        providers: BTreeMap::from([(
+            "muse".to_owned(),
+            ProviderConfig {
+                enabled: Some(true),
+                command: Some(exe.to_string_lossy().into_owned()),
+                args: Vec::new(),
+                scenario: None,
+            },
+        )]),
+    };
+    let registry = ProviderRegistry::from_config(&config).unwrap();
+    let infos = registry.list();
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].id, "muse");
+    assert_eq!(infos[0].name, "Muse Code");
+    assert!(infos[0].available);
+    assert_eq!(infos[0].detail.as_deref(), Some("source: config"));
+    assert!(infos[0].capabilities.resume);
+    assert!(!infos[0].capabilities.subagents);
+    assert!(!infos[0].capabilities.conversation_rollback);
+    assert_eq!(
+        infos[0].capabilities.permission_modes,
+        vec![RuntimeMode::Auto, RuntimeMode::FullAccess],
+        "Muse n'expose ni ReadOnly ni AutoAcceptEdits"
+    );
+    assert_eq!(infos[0].capabilities.models[0].id, "muse-default");
+    assert_eq!(registry.get("muse").unwrap().info().id, "muse");
+
+    let disabled = ProvidersConfig {
+        providers: BTreeMap::from([(
+            "muse".to_owned(),
+            ProviderConfig {
+                enabled: Some(false),
+                ..ProviderConfig::default()
+            },
+        )]),
+    };
+    assert!(ProviderRegistry::from_config(&disabled).unwrap().is_empty());
+}
+
+#[test]
+fn registry_from_config_registers_copilot_with_explicit_binary() {
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let exe = dir.path().join(if cfg!(windows) {
+        "copilot.exe"
+    } else {
+        "copilot"
+    });
+    std::fs::write(&exe, b"stub").unwrap();
+    let config = ProvidersConfig {
+        providers: BTreeMap::from([(
+            "copilot".to_owned(),
+            ProviderConfig {
+                enabled: Some(true),
+                command: Some(exe.to_string_lossy().into_owned()),
+                args: Vec::new(),
+                scenario: None,
+            },
+        )]),
+    };
+    let registry = ProviderRegistry::from_config(&config).unwrap();
+    let infos = registry.list();
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].id, "copilot");
+    assert_eq!(infos[0].name, "GitHub Copilot");
+    assert!(infos[0].available);
+    assert_eq!(infos[0].detail.as_deref(), Some("source: config"));
+    assert!(infos[0].capabilities.resume);
+    assert!(!infos[0].capabilities.subagents);
+    assert!(!infos[0].capabilities.conversation_rollback);
+    assert_eq!(
+        infos[0].capabilities.permission_modes,
+        vec![
+            RuntimeMode::ReadOnly,
+            RuntimeMode::Auto,
+            RuntimeMode::FullAccess
+        ],
+        "Copilot n'expose pas AutoAcceptEdits"
+    );
+    assert_eq!(infos[0].capabilities.models[0].id, "copilot-default");
+    assert_eq!(registry.get("copilot").unwrap().info().id, "copilot");
+
+    let disabled = ProvidersConfig {
+        providers: BTreeMap::from([(
+            "copilot".to_owned(),
+            ProviderConfig {
+                enabled: Some(false),
+                ..ProviderConfig::default()
+            },
+        )]),
+    };
+    assert!(ProviderRegistry::from_config(&disabled).unwrap().is_empty());
+}
+
+#[test]
 fn registry_from_config_registers_acp_and_codex() {
     use std::collections::BTreeMap;
 

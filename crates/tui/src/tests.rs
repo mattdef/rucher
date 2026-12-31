@@ -2,13 +2,15 @@ use super::*;
 use crate::keymap::{Action, Keymap};
 use crate::state::{
     FileNav, FilePromptAction, FilePromptState, FileState, Focus, Overlay, PaletteMode, Panel,
+    SetupEditor, SetupTab,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use rucher_protocol::{
-    AgentInfo, ModelInfo, ModelVariant, Project, ProjectId, ProviderCapabilities, ProviderInfo,
-    RuntimeMode, ThreadDetail, ThreadId, ThreadStatus, ThreadSummary,
+    AgentConfigSnapshot, AgentInfo, ConfigSnapshot, ModelInfo, ModelVariant, Project, ProjectId,
+    ProviderCapabilities, ProviderConfigSnapshot, ProviderInfo, RuntimeMode, ThreadDetail,
+    ThreadId, ThreadStatus, ThreadSummary,
 };
 
 fn rendered_text(terminal: &Terminal<TestBackend>) -> String {
@@ -19,6 +21,67 @@ fn rendered_text(terminal: &Terminal<TestBackend>) -> String {
         .iter()
         .map(|cell| cell.symbol())
         .collect()
+}
+
+fn setup_sample_snapshot() -> ConfigSnapshot {
+    ConfigSnapshot {
+        path: "/home/dev/.config/rucher/config.toml".to_owned(),
+        exists: true,
+        parse_error: None,
+        providers: vec![
+            ProviderConfigSnapshot {
+                id: "codex".to_owned(),
+                label: "Codex CLI".to_owned(),
+                description: "Codex app-server".to_owned(),
+                enabled: true,
+                command: None,
+                args: Vec::new(),
+                default_args: vec!["app-server".to_owned()],
+                detected_program: Some("/usr/bin/codex".to_owned()),
+                detected_source: Some("path".to_owned()),
+                available: true,
+                models: vec![ModelInfo::new("codex-1", "Codex 1").with_variants(vec![
+                    ModelVariant::new("low", "Low"),
+                    ModelVariant::new("high", "High"),
+                ])],
+            },
+            ProviderConfigSnapshot {
+                id: "opencode".to_owned(),
+                label: "OpenCode".to_owned(),
+                description: "OpenCode ACP (opencode acp)".to_owned(),
+                enabled: false,
+                command: None,
+                args: Vec::new(),
+                default_args: vec!["acp".to_owned()],
+                detected_program: None,
+                detected_source: None,
+                available: false,
+                models: Vec::new(),
+            },
+        ],
+        agents: vec![
+            AgentConfigSnapshot {
+                id: "coder".to_owned(),
+                name: "Coder".to_owned(),
+                built_in: true,
+                enabled: true,
+                provider_id: Some("fake".to_owned()),
+                model_id: Some("fake-fast".to_owned()),
+                model_variant: Some("high".to_owned()),
+                runtime_mode: Some(RuntimeMode::Auto),
+            },
+            AgentConfigSnapshot {
+                id: "explorer".to_owned(),
+                name: "Explorer".to_owned(),
+                built_in: true,
+                enabled: true,
+                provider_id: None,
+                model_id: None,
+                model_variant: None,
+                runtime_mode: Some(RuntimeMode::ReadOnly),
+            },
+        ],
+    }
 }
 
 fn sample_app() -> App {
@@ -125,6 +188,7 @@ fn renders_main_layout_and_panels_without_panic() {
         action: FilePromptAction::NewFolder,
         input: "nouveau-dossier".to_owned(),
     });
+    app.setup.snapshot = Some(setup_sample_snapshot());
     for overlay in [
         Overlay::Help,
         Overlay::NewThread,
@@ -142,6 +206,7 @@ fn renders_main_layout_and_panels_without_panic() {
         Overlay::DiffFind,
         Overlay::TranscriptSearch,
         Overlay::FilePrompt,
+        Overlay::Setup,
     ] {
         app.overlay = overlay;
         terminal
@@ -794,6 +859,96 @@ fn thread_settings_surfaces_catalog_error() {
     let snapshot = render_snapshot(&mut app);
     assert!(snapshot.contains("Catalogue"), "snapshot:\n{snapshot}");
     assert!(snapshot.contains("test"), "snapshot:\n{snapshot}");
+}
+
+#[test]
+fn setup_overlay_renders_providers_agents_editors_and_inline_messages() {
+    let mut app = sample_app();
+    app.overlay = Overlay::Setup;
+    app.setup.snapshot = Some(setup_sample_snapshot());
+
+    // Onglet Providers : labels, CLI et état de détection.
+    let snapshot = render_snapshot(&mut app);
+    assert!(snapshot.contains("Configuration"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("[Providers]"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("Codex CLI"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("détecté:"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("non détecté"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("OpenCode"), "snapshot:\n{snapshot}");
+
+    // Onglet Agents : id et résumé provider/modèle/variant.
+    app.setup.tab = SetupTab::Agents;
+    let snapshot = render_snapshot(&mut app);
+    assert!(snapshot.contains("[Agents]"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("coder"), "snapshot:\n{snapshot}");
+    assert!(
+        snapshot.contains("fake / fake-fast / high"),
+        "snapshot:\n{snapshot}"
+    );
+    assert!(
+        snapshot.contains("défaut du thread"),
+        "snapshot:\n{snapshot}"
+    );
+
+    // Sous-éditeur CLI en saisie.
+    app.setup.tab = SetupTab::Providers;
+    app.setup.editor = Some(SetupEditor::ProviderCli {
+        provider: 0,
+        field: 1,
+        input: Some("app-server --x".to_owned()),
+    });
+    let snapshot = render_snapshot(&mut app);
+    assert!(snapshot.contains("Command"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("Args"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("app-server --x"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("valider"), "snapshot:\n{snapshot}");
+
+    // Sous-éditeur agent avec chargement du catalogue et erreur inline.
+    app.setup.editor = Some(SetupEditor::Agent {
+        agent: 0,
+        field: 1,
+        input: None,
+    });
+    app.setup.catalog_loading_provider = Some("fake".to_owned());
+    app.setup.catalog_error = Some("Catalogue modèles indisponible : test catalogue".to_owned());
+    let snapshot = render_snapshot(&mut app);
+    assert!(snapshot.contains("Provider"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("Modèle"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("Variant"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("Valider"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("chargement"), "snapshot:\n{snapshot}");
+    assert!(
+        snapshot.contains("Catalogue modèles indisponible"),
+        "snapshot:\n{snapshot}"
+    );
+
+    // Messages inline de succès et d'erreur dans la liste.
+    app.setup.editor = None;
+    app.setup.catalog_error = None;
+    app.setup.dirty = true;
+    app.setup.message = Some("Configuration enregistrée".to_owned());
+    app.setup.error = Some("Erreur inline de test".to_owned());
+    let snapshot = render_snapshot(&mut app);
+    assert!(
+        snapshot.contains("Configuration enregistrée"),
+        "snapshot:\n{snapshot}"
+    );
+    assert!(
+        snapshot.contains("Erreur inline de test"),
+        "snapshot:\n{snapshot}"
+    );
+    assert!(
+        snapshot.contains("non enregistré"),
+        "suffixe brouillon dans le titre:\n{snapshot}"
+    );
+
+    // Snapshot absent : affichage dégradé sans panic.
+    app.setup.snapshot = None;
+    app.setup.message = None;
+    app.setup.error = None;
+    app.setup.tab = SetupTab::Providers;
+    let snapshot = render_snapshot(&mut app);
+    assert!(snapshot.contains("Chargement"), "snapshot:\n{snapshot}");
 }
 
 #[test]

@@ -13,22 +13,23 @@ use futures_util::{SinkExt, StreamExt};
 use rucher_core::DomainError;
 use rucher_protocol::{
     ActivityListParams, ActivityListResult, AgentRestartSessionParams, AgentRestartSessionResult,
-    AttachmentUploadParams, DiffScope, ErrorCode, FsDeleteParams, FsDeleteResult, FsListParams,
-    FsListResult, FsMkdirParams, FsMkdirResult, FsMoveParams, FsMoveResult, FsReadParams,
-    FsRenameParams, FsRenameResult, FsSearchParams, FsWriteParams, FsWriteResult, InitializeParams,
-    InitializeResult, MessageRole, Method, NotificationMethod, PROTOCOL_VERSION,
-    PermissionRespondParams, PermissionRespondResult, Project, ProjectAddParams, ProjectId,
-    ProjectListResult, ProviderListResult, ProviderModelsParams, ProviderModelsResult, Request,
-    Response, RpcError, ServerStopping, SettingsDefaults, SettingsGetParams, SettingsResult,
-    SettingsUpdateParams, TerminalCloseParams, TerminalCreateParams, TerminalInputParams,
-    TerminalListParams, TerminalListResult, TerminalOkResult, TerminalResizeParams,
-    ThreadCheckpointDiffParams, ThreadCommitParams, ThreadCommitResult, ThreadCommitsParams,
-    ThreadCommitsResult, ThreadCreateParams, ThreadDetail, ThreadDiffParams, ThreadExportParams,
-    ThreadForkParams, ThreadGetParams, ThreadId, ThreadListParams, ThreadListResult,
-    ThreadOrganizeParams, ThreadPrParams, ThreadPushParams, ThreadQueueEditParams,
-    ThreadQueueParams, ThreadQueueResult, ThreadQueueRunParams, ThreadRewindParams,
-    ThreadRollbackParams, ThreadSearchParams, ThreadSearchResult, ThreadSendParams,
-    ThreadSendResult, ThreadStopParams, ThreadSummary, ThreadUnarchiveParams, ThreadUpdateParams,
+    AttachmentUploadParams, ConfigGetParams, ConfigUpdateParams, DiffScope, ErrorCode,
+    FsDeleteParams, FsDeleteResult, FsListParams, FsListResult, FsMkdirParams, FsMkdirResult,
+    FsMoveParams, FsMoveResult, FsReadParams, FsRenameParams, FsRenameResult, FsSearchParams,
+    FsWriteParams, FsWriteResult, InitializeParams, InitializeResult, MessageRole, Method,
+    NotificationMethod, PROTOCOL_VERSION, PermissionRespondParams, PermissionRespondResult,
+    Project, ProjectAddParams, ProjectId, ProjectListResult, ProviderListResult,
+    ProviderModelsParams, ProviderModelsResult, Request, Response, RpcError, ServerStopping,
+    SettingsDefaults, SettingsGetParams, SettingsResult, SettingsUpdateParams, TerminalCloseParams,
+    TerminalCreateParams, TerminalInputParams, TerminalListParams, TerminalListResult,
+    TerminalOkResult, TerminalResizeParams, ThreadCheckpointDiffParams, ThreadCommitParams,
+    ThreadCommitResult, ThreadCommitsParams, ThreadCommitsResult, ThreadCreateParams, ThreadDetail,
+    ThreadDiffParams, ThreadExportParams, ThreadForkParams, ThreadGetParams, ThreadId,
+    ThreadListParams, ThreadListResult, ThreadOrganizeParams, ThreadPrParams, ThreadPushParams,
+    ThreadQueueEditParams, ThreadQueueParams, ThreadQueueResult, ThreadQueueRunParams,
+    ThreadRewindParams, ThreadRollbackParams, ThreadSearchParams, ThreadSearchResult,
+    ThreadSendParams, ThreadSendResult, ThreadStopParams, ThreadSummary, ThreadUnarchiveParams,
+    ThreadUpdateParams,
 };
 use rucher_store::StoreError;
 use rucher_vcs::VcsError;
@@ -41,10 +42,12 @@ use tokio::task::JoinSet;
 use crate::auth::{AuthError, AuthState, PAIRING_TTL_MS, Scopes};
 use crate::fs_ops;
 use crate::now_ms;
+use crate::registry::SharedRegistry;
 use crate::terminal::TerminalManager;
 use crate::{Orchestrator, OrchestratorError, ServerError};
 
 mod rpc_review;
+mod rpc_setup;
 mod rpc_threads;
 
 /// État partagé du serveur HTTP/WS.
@@ -52,9 +55,12 @@ pub struct AppState {
     pub orchestrator: Orchestrator,
     pub store: rucher_store::Store,
     pub vcs: Arc<rucher_vcs::Vcs>,
-    pub registry: Arc<rucher_providers::ProviderRegistry>,
+    pub registry: SharedRegistry,
     pub auth: Arc<AuthState>,
     pub terminals: TerminalManager,
+    /// Chemin explicite de `config.toml` (défini par le binaire local et les
+    /// tests) ; `None` retombe sur `rucher_store::resolve_config_path()`.
+    pub config_path: Option<PathBuf>,
 }
 
 impl AppState {
@@ -62,17 +68,24 @@ impl AppState {
         orchestrator: Orchestrator,
         store: rucher_store::Store,
         vcs: Arc<rucher_vcs::Vcs>,
-        registry: Arc<rucher_providers::ProviderRegistry>,
+        registry: impl Into<SharedRegistry>,
         auth: Arc<AuthState>,
     ) -> Self {
         Self {
             orchestrator,
             store,
             vcs,
-            registry,
+            registry: registry.into(),
             auth,
             terminals: TerminalManager::new(),
+            config_path: None,
         }
+    }
+
+    /// Fixe le chemin de `config.toml` lu/écrit par `config.get`/`config.update`.
+    pub fn with_config_path(mut self, path: PathBuf) -> Self {
+        self.config_path = Some(path);
+        self
     }
 }
 
@@ -519,8 +532,13 @@ fn validated_agent_id(
 /// le rollback conversationnel natif y est inapplicable (un run = plusieurs
 /// tours provider), voir la garde des handlers rollback/rewind.
 fn agent_delegates(state: &AppState, agent_id: Option<&str>) -> bool {
-    agent_id
-        .and_then(|id| state.registry.agents().get(id))
+    let Some(agent_id) = agent_id else {
+        return false;
+    };
+    state
+        .registry
+        .agents()
+        .get(agent_id)
         .is_some_and(|agent| agent.delegates)
 }
 
@@ -676,9 +694,12 @@ async fn settings_result(state: &AppState) -> Result<SettingsResult, RpcError> {
     let data_dir = rucher_store::resolve_data_dir()
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let config_path = rucher_store::resolve_config_path()
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let config_path = match &state.config_path {
+        Some(path) => path.to_string_lossy().into_owned(),
+        None => rucher_store::resolve_config_path()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    };
     Ok(SettingsResult {
         defaults,
         providers: state.registry.list(),
@@ -706,6 +727,9 @@ async fn dispatch(
     }
     if rpc_review::handles(method) {
         return rpc_review::dispatch(state, scopes, request).await;
+    }
+    if rpc_setup::handles(method) {
+        return rpc_setup::dispatch(state, scopes, request).await;
     }
     Err(protocol_error(
         ErrorCode::MethodNotFound,

@@ -3,12 +3,13 @@ use std::path::Path;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use rucher_client::Client;
 use rucher_protocol::{
-    ActivityEntry, ActivityListResult, AgentListResult, AvailableCommandsUpdated, DiffScope,
-    DiffSummary, ExportFormat, FileContent, FollowUpMode, FsDeleteParams, FsListParams,
-    FsListResult, FsMkdirParams, FsMoveParams, FsReadParams, FsRenameParams, FsSearchParams,
-    FsSearchResult, FsWriteParams, MessageAttachment, MessageRole, Method, Notification,
-    NotificationMethod, ORCHESTRATOR_AGENT_ID, PermissionDecision, PermissionRequest,
-    PermissionResolved, PermissionRespondParams, PlanUpdated, Project, ProjectId,
+    ActivityEntry, ActivityListResult, AgentConfigUpdate, AgentListResult,
+    AvailableCommandsUpdated, ConfigSnapshot, ConfigUpdateParams, DiffScope, DiffSummary,
+    ExportFormat, FileContent, FollowUpMode, FsDeleteParams, FsListParams, FsListResult,
+    FsMkdirParams, FsMoveParams, FsReadParams, FsRenameParams, FsSearchParams, FsSearchResult,
+    FsWriteParams, MessageAttachment, MessageRole, Method, Notification, NotificationMethod,
+    ORCHESTRATOR_AGENT_ID, PermissionDecision, PermissionRequest, PermissionResolved,
+    PermissionRespondParams, PlanUpdated, Project, ProjectId, ProviderConfigUpdate,
     ProviderListResult, ProviderModelsResult, QueueUpdated, RunCompleted, RunDelta, RunStarted,
     RuntimeMode, SendMode, SettingsResult, SettingsUpdateParams, SubagentUpdated,
     TerminalCreateParams, TerminalExited, TerminalInfo, TerminalInputParams, TerminalListParams,
@@ -42,6 +43,7 @@ mod new_thread;
 mod notifications;
 mod overlays;
 pub(super) mod panels;
+mod setup;
 mod terminal_keys;
 
 pub use images::{handle_paste, paste_image_clipboard};
@@ -53,6 +55,7 @@ pub use mouse::{
     MouseRegion, PanelMouseAction, apply_panel_target, handle_panel_scroll, mouse_region,
     scroll_diff_by, scroll_files_by, scroll_transcript_by,
 };
+pub use setup::open_setup_if_first_run;
 
 use catalog::{apply_catalog, request_catalog};
 use composer::{execute_command, handle_composer_key};
@@ -77,6 +80,7 @@ use panels::{
 };
 #[cfg(test)]
 use panels::{extract_path_from_activity, first_changed_line};
+use setup::{handle_setup_key, open_setup};
 use terminal_keys::key_to_terminal_bytes;
 
 /// Sérialise des paramètres RPC ; `None` en cas d'échec (impossible pour les DTOs

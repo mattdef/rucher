@@ -1,5 +1,107 @@
 # Changelog
 
+## 0.4.1 — 2026-12-31 — Providers Claude/DeepSeek/Grok/Kimi/Muse/Copilot et /setup
+
+- Provider `claude` (`[providers.claude]`) : pilotage de Claude CLI via
+  l'adaptateur ACP officiel `@agentclientprotocol/claude-agent-acp` (binaire
+  `claude-agent-acp` ; ancien nom `claude-code-acp` toléré en fallback) — Claude
+  Code CLI n'a pas de mode ACP natif. Résolution `config explicite > PATH
+  (claude-agent-acp) > PATH (claude-code-acp)`, aucun argument par défaut.
+  Catalogue dynamique (`configOptions` `model`/`effort`, `claude-default`) et
+  modes en repli sûr (`ReadOnly → plan` exigé, `AutoAcceptEdits → acceptEdits`
+  sinon `default`, `Auto → default` sinon `plan` averti, `FullAccess →
+  bypassPermissions` opt-in via `--dangerously-skip-permissions`). Reprise
+  `session/resume` → `session/load` → `session/new`, authentification
+  `claude auth login` / `ANTHROPIC_API_KEY` (messages actionnables, aucun secret
+  journalisé), détection dans `/setup`, `rucher setup` et `rucher doctor`
+  (sonde `claude auth status` bornée à 5 s, codes inconnus classés `unchecked`).
+  Tests unitaires/fixtures et sonde réelle `#[ignore]` fournis ; non validé sur
+  le poste d'implémentation (binaire adaptateur absent).
+- Provider `deepseek` (`[providers.deepseek]`) : pilotage de DeepSeek
+  Harness via son harnais CLI officiel `dsh` (package npm
+  `@deepseek-ai/dsh`), profil ACP `dsh --profile acp` (arguments par
+  défaut `["--profile", "acp"]`, un `args` explicite les remplace).
+  Résolution `config explicite > PATH (dsh)`. Catalogue dynamique
+  (`configOptions` `model` groupés par fournisseur — valeurs opaques
+  JSON conservées telles quelles — et variants `reasoning_effort`, valeur
+  `""` ignorée) ; pas de modes ACP (seul `Auto` exposé, approbations par
+  outil) ; reprise `session/resume` sans replay (`session/load`
+  inexistant), `session/close` au shutdown ; authentification gérée par
+  le harnais (`DEEPSEEK_API_KEY`, `$DSH_HOME/.env`,
+  `$DSH_HOME/.credentials.yaml`, aucun `authenticate` inventé), détection
+  dans `/setup`, `rucher setup` et `rucher doctor`. Tests
+  unitaires/fixtures et sonde réelle `#[ignore]` fournis ; non validé sur
+  le poste d'implémentation (`dsh` absent).
+- Provider `grok` (`[providers.grok]`) : pilotage de Grok Build (xAI) via
+  `grok agent stdio` (arguments par défaut `["agent", "stdio"]`, un `args`
+  explicite les remplace). Résolution `config explicite > PATH (grok) >
+  $GROK_HOME/bin/grok(.exe) > ~/.grok/bin/grok(.exe)`. Catalogue dynamique
+  (`configOptions` `model`/`reasoning_effort`, `grok-default`) et modes en
+  repli sûr (`ReadOnly → plan` exigé, `AutoAcceptEdits → acceptEdits` sinon
+  `default`/`agent`, `Auto → default` sinon `ask`/`agent`, `FullAccess →
+  bypassPermissions` opt-in via `--always-approve`/`--yolo`/
+  `--permission-mode…`), applicables via l'option `mode` des `configOptions`
+  ou les modes top-level (`session/set_mode`, infrastructure réutilisable
+  pour Muse/Copilot). Authentification ACP obligatoire avant
+  `session/new` : `authenticate` automatique (`xai.api_key` si `XAI_API_KEY`
+  définie et annoncée, sinon `cached_token`), toujours avec
+  `_meta.headless`, méthode forçable par `RUCHER_GROK_AUTH_METHOD` ; messages
+  d'erreur actionnables (`grok login` / `--device-auth` / `XAI_API_KEY`),
+  aucun secret journalisé. Détection dans `/setup`, `rucher setup` et
+  `rucher doctor` (sonde `XAI_API_KEY` / `$GROK_HOME/auth.json` non vide,
+  `metadata` uniquement). Tests unitaires/fixtures duplex et sonde réelle
+  `#[ignore]` fournis ; `grok` 0.2.118 installé sur le poste
+  d'implémentation mais non validé réellement.
+- Provider `kimi` (`[providers.kimi]`) : pilotage de Kimi Code (Moonshot)
+  via `kimi acp` (arguments par défaut `["acp"]`). Résolution `config
+  explicite > PATH (kimi) > $KIMI_INSTALL_DIR/bin/kimi(.exe)` (si défini)
+  sinon `~/.kimi-code/bin/kimi(.exe)`, et `~/.local/bin/kimi` sous Unix.
+  Catalogue dynamique (`configOptions` `model`/`thinking`/`mode`,
+  `kimi-default`) et modes (`ReadOnly → plan` exigé, `AutoAcceptEdits →
+  yolo` sinon `default`, `Auto → default` sinon `plan` averti, `FullAccess
+  → auto` sinon `yolo`), applicables via l'option `mode` ou les modes
+  top-level (`session/set_mode`). Authentification terminale `kimi login`
+  (jamais appelée via `authenticate`) ou provider configuré
+  (`api_key`/`api_key_env` dans `$KIMI_CODE_HOME/config.toml`) ou paire
+  `KIMI_MODEL_NAME` + `KIMI_MODEL_API_KEY` ; messages d'erreur actionnables,
+  aucun secret journalisé. Détection dans `/setup`, `rucher setup` et
+  `rucher doctor` (sonde présence env/credentials/config, valeurs jamais
+  lues ni affichées). Tests unitaires/fixtures duplex et sonde réelle
+  `#[ignore]` fournis ; non validé sur le poste d'implémentation
+  (`kimi` absent).
+- Provider `muse` (`[providers.muse]`) : pilotage de Muse Code (Meta
+  Platforms — produit Meta, pas Amazon) via `muse acp` (arguments par
+  défaut `["acp"]`). Résolution `config explicite > PATH (muse) >
+  $MUSE_INSTALL_DIR/muse(.exe)` (ou `bin/`) `> ~/.local/bin/muse` (Unix) /
+  `%LOCALAPPDATA%\Programs\muse\muse.exe` (Windows). Catalogue dynamique
+  (`configOptions` `model`/`effort`, `muse-default`) ; seuls `Auto`
+  (`onRequest`, défaut Muse) et `FullAccess` (`allowAll`, exigé — erreur
+  explicite sinon) sont exposés, sans lecture seule ni mode édition ;
+  reprise load/resume, pas de `session/close` forcé. Authentification
+  terminale `muse login` / `muse auth set` / `META_API_KEY` (credential
+  `~/.config/muse/auth.json` vérifié `providers` non vide, aucun secret
+  journalisé) ; refus « log in to Muse »/`-32000` actionnables.
+  Détection dans `/setup`, `rucher setup` et `rucher doctor`. Tests
+  unitaires/fixtures duplex et sonde réelle `#[ignore]` fournis ; non
+  validé sur le poste d'implémentation (`muse` absent).
+- Provider `copilot` (`[providers.copilot]`) : pilotage de GitHub Copilot
+  CLI via `copilot --acp --stdio` (arguments par défaut
+  `["--acp", "--stdio"]`). Résolution `config explicite > PATH (copilot) >
+  ~/.local/bin/copilot` (Unix). Catalogue dynamique (`configOptions`
+  `model`/`reasoning_effort`/`mode`/`allow_all`, `copilot-default`) ; modes
+  URLs ACP + `allow_all` (`ReadOnly → #plan` exigé + `off` d'abord,
+  `Auto → #agent` + `off`, `FullAccess → #agent` + `on` requis — erreur
+  explicite sinon ; `autopilot` jamais utilisé, pas d'`AutoAcceptEdits`),
+  via l'option `mode` ou `session/set_mode`. Authentification `copilot
+  login` / `COPILOT_GITHUB_TOKEN` (PAT fine-grained `github_pat_`/`gho_`/
+  `ghu_` ; `ghp_` refusé par GitHub) / `gh auth login`, refus « Authentication
+  required »/`-32000` actionnables, aucun secret journalisé (sonde :
+  présence env ou login `config.json` booléen). Détection dans `/setup`,
+  `rucher setup` et `rucher doctor`. Tests unitaires/fixtures duplex et
+  sonde réelle `#[ignore]` fournis ; non validé sur le poste
+  d'implémentation (CLI absent — seul un shim VS Code non fonctionnel est
+  dans le `PATH`).
+
 ## 0.4.0 — 2026-12-31 — Time travel unifié et TUI
 
 - Restauration unifiée à la frontière d'un run (`RestoreRequested/Completed/Failed` dans

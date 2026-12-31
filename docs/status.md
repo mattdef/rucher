@@ -58,12 +58,29 @@ du README pour le garder lisible.
 - Onboarding : `rucher doctor` vérifie outils (`git`/`gh`), config TOML, providers
   disponibles, authentification (clé `MISTRAL_API_KEY` dans l'env ou `~/.vibe/.env`,
   `~/.codex/auth.json`, `opencode auth list`, Antigravity : `GEMINI_API_KEY`, ADC
-  (`AGY_ADC_AUTH`/`GOOGLE_CLOUD_PROJECT`) puis `agy login --status` borné à 5 s), sonde
+  (`AGY_ADC_AUTH`/`GOOGLE_CLOUD_PROJECT`) puis `agy login --status` borné à 5 s,
+  Claude : `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`/`CLAUDE_CODE_OAUTH_TOKEN`
+  dans l'env puis `claude auth status` borné à 5 s, codes inconnus classés
+  `unchecked`, DeepSeek Harness : `DEEPSEEK_API_KEY` dans l'env ou
+  `$DSH_HOME/.env`, ou `$DSH_HOME/.credentials.yaml` non vide (contenu
+  jamais lu — `metadata` uniquement), Grok Build : `XAI_API_KEY` dans l'env
+  ou `$GROK_HOME/auth.json` non vide (`metadata` uniquement), Kimi Code :
+  paire `KIMI_MODEL_NAME` + `KIMI_MODEL_API_KEY`, credentials OAuth dans
+  `$KIMI_CODE_HOME/credentials/*.json` non vides, ou provider
+  `api_key`/`api_key_env` dans `$KIMI_CODE_HOME/config.toml` (jamais de
+  secret lu ni journalisé), Muse Code (Meta) : `META_API_KEY` dans l'env
+  ou credential sauvegardé (`~/.config/muse/auth.json`, `providers` non
+  vide), GitHub Copilot : `COPILOT_GITHUB_TOKEN`/`GH_TOKEN`/`GITHUB_TOKEN`
+  dans l'env (nom seul, jamais la valeur) ou login dans
+  `$COPILOT_HOME/config.json` / `~/.copilot/config.json`)), sonde
   `windowsSandbox/readiness` du Codex sur Windows, détecte les agents installés non configurés,
   et affiche une section « Suggestions » actionnable. `rucher doctor --json` expose le même
   rapport structuré (scripting) ; il valide aussi la section `[agents.*]` (rapport JSON
   `agents`/`config.agentsError`, warnings par agent sur provider/mode). `rucher setup [--dry-run] [--force]` détecte les agents
-  installés (Codex CLI, OpenCode, Mistral Vibe, Antigravity CLI) et écrit `config.toml` (sans
+  installés (Codex CLI, OpenCode, Mistral Vibe, Antigravity CLI, Claude CLI via
+  `claude-agent-acp`, DeepSeek Harness via `dsh`, Grok Build via
+  `grok agent stdio`, Kimi Code via `kimi acp`, Muse Code via `muse acp`,
+  GitHub Copilot via `copilot --acp --stdio`) et écrit `config.toml` (sans
   écraser sans `--force`, écriture atomique), puis affiche les étapes d'auth/sandbox restantes.
 - Agents spécialisés natifs : catalogue de 10 agents intégrés (`agent.list`, sélection
   `Ctrl+N`/`Ctrl+M`, affichés dans l'en-tête), configuration `[agents.<id>]` de
@@ -73,6 +90,11 @@ du README pour le garder lisible.
   4 tours/run, 12 au total, profondeur 1), sous-agents visibles dans le panneau Sous-agents avec
   permissions routées vers le run parent. Limite : rollback conversationnel natif
   désactivé pour les threads pilotés par un agent délégant (rewind/handoff disponible).
+- Configuration dans la TUI (`/setup`, alias `/config`) : overlay Providers/Agents
+  éditant `config.toml` (`enabled`, `command`, `args`, `provider`/`model`/`variant`
+  par agent) via `config.get`/`config.update` avec rechargement à chaud du registre
+  côté serveur ; ouverture automatique au premier lancement sans `config.toml`
+  (providers détectés pré-activés dans le brouillon, rien d'écrit avant `s`).
 - UX streaming : deltas `run.delta` bufferisés par run et appliqués au tick (120 ms) ;
   cache de rendu Markdown par run pour le message en cours.
 - UX TUI : aide contextuelle `?` selon le focus/panneau courant (touches effectives de
@@ -180,11 +202,126 @@ du README pour le garder lisible.
   variant `low` ; reprise de session multi-tours avec même `resumeId`). `rucher doctor` :
   `provider antigravity : disponible source: user-install`, `auth: authentifié (agy login --status)` ;
   `rucher setup` détecte `antigravity (user-install)` et écrit `[providers.antigravity]`.
+- **Claude CLI** : provider `claude` via l'adaptateur ACP officiel
+  `@agentclientprotocol/claude-agent-acp` (binaire `claude-agent-acp` ; l'ancien
+  `claude-code-acp` est toléré en fallback de résolution) — Claude Code CLI n'a pas
+  de mode ACP natif. Résolution : `config explicite > PATH (claude-agent-acp) >
+  PATH (claude-code-acp)` ; aucun argument par défaut. Catalogue dynamique
+  (`configOptions` `model`/`effort`, `claude-default` = défaut côté Claude) ; modes
+  en repli sûr (`ReadOnly → plan` exigé, `AutoAcceptEdits → acceptEdits` sinon
+  `default`, `Auto → default` sinon `plan` averti, `FullAccess → bypassPermissions`
+  opt-in via `--dangerously-skip-permissions`) ; reprise `session/resume` →
+  `session/load` → `session/new` (repli uniquement sur session introuvable) ;
+  erreurs d'auth `-32000` actionnables (`claude auth login` / `ANTHROPIC_API_KEY`).
+  Fixtures duplex et tests unitaires du mapping de modes fournis, sonde réelle
+  `#[ignore]` `probe_claude_handshake` fournie. **Non validé sur ce poste** :
+  ni `claude-agent-acp`/`claude-code-acp` ni `claude` n'y sont présents au moment
+  de l'implémentation, aucun résultat réel n'est donc revendiqué pour Claude ici.
+- **DeepSeek Harness** : provider `deepseek` via le harnais CLI officiel
+  `dsh` (`@deepseek-ai/dsh`), profil ACP `dsh --profile acp` (arguments
+  par défaut `["--profile", "acp"]` ; un `args` explicite remplace le
+  défaut). Résolution : `config explicite > PATH (dsh)`. Catalogue
+  dynamique (`configOptions` `model` groupés par fournisseur — valeurs
+  opaques JSON conservées telles quelles comme ids — et variants
+  `reasoning_effort`, valeur `""` = défaut fournisseur ignorée) ;
+  **pas de modes ACP** : seul `Auto` est exposé, approbations par outil
+  (`session/request_permission`, `allow_once`/`reject_once`) ; reprise
+  `session/resume` sans replay (`session/load` inexistant chez DSH),
+  `session/close` au shutdown ; authentification gérée par le harnais
+  (`DEEPSEEK_API_KEY`, `$DSH_HOME/.env`, `$DSH_HOME/.credentials.yaml`
+  écrit par `dsh web` Settings → Models ; `authMethods: []`, aucun
+  `authenticate` inventé). Fixtures duplex et tests unitaires fournis
+  (capacités, args par défaut/explicites, payload DSH réaliste, absence
+  de `clientCapabilities.subagents`, modèle + `reasoning_effort`, prompt,
+  `session/close`), sonde réelle `#[ignore]` `probe_deepseek_handshake`
+  fournie. **Non validé sur ce poste** : `dsh` est absent au moment de
+  l'implémentation, aucun résultat réel n'est donc revendiqué pour
+  DeepSeek Harness ici.
+
+- **Grok Build** : provider `grok` via `grok agent stdio` (arguments par
+  défaut `["agent", "stdio"]` ; un `args` explicite remplace tout le
+  défaut). Résolution : `config explicite > PATH (grok) > $GROK_HOME/bin/grok(.exe)
+  > ~/.grok/bin/grok(.exe)` (`user-install`). Catalogue dynamique
+  (`configOptions` `model` et `reasoning_effort` ; notre parser gère déjà
+  `reasoning_effort`) ; modes en repli sûr (`ReadOnly → plan` exigé,
+  `AutoAcceptEdits → acceptEdits` sinon `default`/`agent`, `Auto → default`
+  sinon `ask`/`agent`, `FullAccess → bypassPermissions` opt-in via
+  `--always-approve`/`--yolo`/`--permission-mode…`), via l'option `mode` des
+  `configOptions` ou les modes top-level (`session/set_mode`) ; `resume`,
+  `dynamic_models`, pas de sous-agents ni de rollback natif. Auth ACP
+  obligatoire avant `session/new` : `authenticate` automatique
+  (`xai.api_key` si `XAI_API_KEY` définie et annoncée, sinon `cached_token`),
+  toujours avec `_meta.headless`, méthode forçable par
+  `RUCHER_GROK_AUTH_METHOD` ; erreurs `-32000` actionnables
+  (`grok login` / `--device-auth` / `XAI_API_KEY`). Fixtures duplex et tests
+  unitaires fournis (dont la sélection d'auth pure, sans mutation d'env),
+  sonde réelle `#[ignore]` `probe_grok_handshake` fournie. **Non validé
+  réellement sur ce poste** : `grok` 0.2.118 y est installé
+  (`~/.grok/bin/grok.exe`) mais aucun handshake réel n'a été revendiqué au
+  moment de l'implémentation.
+- **Kimi Code** : provider `kimi` via `kimi acp` (arguments par défaut
+  `["acp"]`). Résolution : `config explicite > PATH (kimi) >
+  $KIMI_INSTALL_DIR/bin/kimi(.exe)` (si défini) sinon
+  `~/.kimi-code/bin/kimi(.exe)`, et `~/.local/bin/kimi` sous Unix
+  (`user-install`). Catalogue dynamique (`configOptions` `model`,
+  `thinking`, `mode` ; modes aussi possibles en top-level
+  `modes.availableModes` appliqués par `session/set_mode`) ; modes
+  (`ReadOnly → plan` exigé, `AutoAcceptEdits → yolo` sinon `default`,
+  `Auto → default` sinon `plan` averti, `FullAccess → auto` sinon `yolo`) ;
+  `resume`, `dynamic_models`, pas de sous-agents ni de rollback natif.
+  Authentification terminale (`kimi login`, jamais appelée via
+  `authenticate`) ou provider configuré (`api_key`/`api_key_env` dans
+  `$KIMI_CODE_HOME/config.toml`) ou paire `KIMI_MODEL_NAME` +
+  `KIMI_MODEL_API_KEY` ; erreurs `-32000` actionnables. Fixtures duplex et
+  tests unitaires fournis, sonde réelle `#[ignore]` `probe_kimi_handshake`
+  fournie. **Non validé sur ce poste** : `kimi` y est absent au moment de
+  l'implémentation, aucun résultat réel n'est donc revendiqué pour Kimi
+  Code ici.
+
+- **Muse Code** : provider `muse` via `muse acp` (produit **Meta
+  Platforms**, pas Amazon ; arguments par défaut `["acp"]`). Résolution :
+  `config explicite > PATH (muse) > $MUSE_INSTALL_DIR/muse(.exe)` (ou
+  `bin/`) `> ~/.local/bin/muse` (Unix) / `%LOCALAPPDATA%\Programs\muse\muse.exe`
+  (Windows) (`user-install`). Catalogue dynamique (`configOptions` `model`
+  et effort `effort`/`reasoning_effort`) ; **seuls `Auto`/`FullAccess`**
+  exposés (pas de lecture seule/plan ni de mode édition) : `Auto →
+  onRequest` (repli `promptUnmatched`/`askFirst`/`agent`, aucun changement
+  sans surface), `FullAccess → allowAll` (repli `yolo`, **exigé** : erreur
+  explicite sinon), via l'option `mode` ou `session/set_mode` ; reprise
+  load/resume (replay), **pas de `session/close`** forcé ; `resume`,
+  `dynamic_models`, pas de sous-agents ni de rollback natif.
+  Authentification terminale (`muse login`) : aucune méthode
+  `authenticate` automatique ; refus « log in to Muse… »/`-32000` →
+  message actionnable (`muse login` / `muse auth set` / `META_API_KEY`).
+  Fixtures duplex et tests unitaires fournis, sonde réelle `#[ignore]`
+  `probe_muse_handshake` fournie. **Non validé sur ce poste** : `muse` y
+  est absent au moment de l'implémentation, aucun résultat réel n'est
+  donc revendiqué pour Muse Code ici.
+- **GitHub Copilot** : provider `copilot` via `copilot --acp --stdio`
+  (arguments par défaut `["--acp", "--stdio"]` ; `--acp --port` TCP
+  inutilisable ici). Résolution : `config explicite > PATH (copilot) >
+  ~/.local/bin/copilot` (Unix). Catalogue dynamique (`configOptions`
+  `model`, `reasoning_effort`, `mode`, `allow_all`, `agent`) ; modes par
+  URLs ACP (`#plan`/`#agent`/`#autopilot`, formes courtes tolérées) +
+  `allow_all` (`on`/`off`) : `ReadOnly → #plan` exigé + `allow_all = off`
+  (éteint d'abord), `Auto → #agent` (repli `#interactive`) + `allow_all =
+  off`, `FullAccess → #agent` + `allow_all = on` (**requis**, erreur
+  explicite sinon) ; `autopilot` jamais utilisé ; pas d'`AutoAcceptEdits` ;
+  `resume`, `dynamic_models`, pas de sous-agents ni de rollback natif.
+  Authentification `copilot login` / `COPILOT_GITHUB_TOKEN` (PAT
+  fine-grained `github_pat_`/`gho_`/`ghu_` ; `ghp_` refusé par GitHub) /
+  `gh auth login`, aucun `authenticate` automatique ; refus
+  « Authentication required »/`-32000` → message actionnable. Fixtures
+  duplex et tests unitaires fournis, sonde réelle `#[ignore]`
+  `probe_copilot_handshake` fournie. **Non validé sur ce poste** : le CLI
+  Copilot n'y est pas installé (seul un shim VS Code `copilot.exe` figure
+  dans le `PATH` et répond « GitHub Copilot CLI was not found »), aucun
+  résultat réel n'est donc revendiqué pour GitHub Copilot ici.
 
 ## Limites connues
 
 - Le rollback conversationnel **natif** reste limité aux providers qui le supportent
-  (Codex, fake) ; pour ACP (dont Antigravity), `thread.rollback` comme `thread.rewind`
+  (Codex, fake) ; pour ACP (dont Antigravity, Claude CLI, DeepSeek Harness, Grok Build, Kimi Code, Muse Code et GitHub Copilot), `thread.rollback` comme `thread.rewind`
   restaurent fichiers et conversation par reconstruction de contexte (handoff) : le
   checkpoint n'est plus refusé. La capacité est relue sur le provider courant du registre,
   y compris après un changement de provider via `thread.update` (le booléen stocké à la

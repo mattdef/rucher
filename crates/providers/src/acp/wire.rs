@@ -22,6 +22,7 @@ pub const SESSION_CLOSE: &str = "session/close";
 pub const SESSION_PROMPT: &str = "session/prompt";
 pub const SESSION_CANCEL: &str = "session/cancel";
 pub const SESSION_SET_CONFIG_OPTION: &str = "session/set_config_option";
+pub const SESSION_SET_MODE: &str = "session/set_mode";
 pub const SESSION_UPDATE: &str = "session/update";
 pub const REQUEST_PERMISSION: &str = "session/request_permission";
 
@@ -43,7 +44,17 @@ pub fn initialize_params_with(subagents_extension: bool) -> Value {
 }
 
 pub fn authenticate_params(method_id: &str) -> Value {
-    json!({ "methodId": method_id })
+    authenticate_params_with_meta(method_id, false)
+}
+
+/// Paramètres `authenticate` avec `_meta` optionnel (ex. Grok Build exige
+/// `_meta: { "headless": true }` pour ses méthodes non interactives).
+pub fn authenticate_params_with_meta(method_id: &str, headless: bool) -> Value {
+    if headless {
+        json!({ "methodId": method_id, "_meta": { "headless": true } })
+    } else {
+        json!({ "methodId": method_id })
+    }
 }
 
 pub fn session_new_params(cwd: &str) -> Value {
@@ -166,10 +177,10 @@ pub fn model_option(result: &Value) -> Option<&Value> {
     config_option(result, "model", "model")
 }
 
-/// Option de variante / effort (`id = effort`/`thought_level`/`thinking` ou
-/// `category = thought_level`).
+/// Option de variante / effort (`id = effort`/`thought_level`/`thinking`/
+/// `reasoning_effort` ou `category = thought_level`).
 pub fn effort_option(result: &Value) -> Option<&Value> {
-    ["effort", "thought_level", "thinking"]
+    ["effort", "thought_level", "thinking", "reasoning_effort"]
         .into_iter()
         .find_map(|id| config_option(result, id, "thought_level"))
 }
@@ -297,6 +308,13 @@ fn variant_label(id: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+pub fn session_set_mode_params(session_id: &str, mode_id: &str) -> Value {
+    json!({
+        "sessionId": session_id,
+        "modeId": mode_id
+    })
 }
 
 pub fn session_set_config_option_params(session_id: &str, config_id: &str, value: &str) -> Value {
@@ -434,6 +452,445 @@ pub fn select_antigravity_mode(
         value: (chosen != current).then(|| chosen.to_owned()),
         warning,
     })
+}
+
+/// Choisit le mode ACP de Claude CLI (adaptateur `claude-agent-acp`) en
+/// repli sûr. Le mapping générique ([`select_mode_value`]) ne connaît pas
+/// les valeurs Claude (`acceptEdits`, `bypassPermissions`) :
+/// - `ReadOnly` exige `plan` (erreur explicite sinon, jamais de mode
+///   permissif silencieux) ;
+/// - `AutoAcceptEdits` → `acceptEdits` sinon `default` ;
+/// - `Auto` → `default` (repli `plan` sûr avec avertissement si `default`
+///   absent ; `None` si aucun des deux n'est proposé) ;
+/// - `FullAccess` → `bypassPermissions` (pas de repli permissif ; le flag
+///   process `--dangerously-skip-permissions` reste l'opt-in côté provider).
+pub fn select_claude_mode(
+    result: &Value,
+    runtime_mode: RuntimeMode,
+) -> Result<ModeSelection, String> {
+    let mode_option = result
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .and_then(|options| {
+            options.iter().find(|option| {
+                option.get("id").and_then(Value::as_str) == Some("mode")
+                    || option.get("category").and_then(Value::as_str) == Some("mode")
+            })
+        });
+    let Some(mode_option) = mode_option else {
+        if runtime_mode == RuntimeMode::ReadOnly {
+            return Err(
+                "Claude CLI: option `mode` absente des configOptions ; impossible de garantir le mode lecture seule (plan)."
+                    .to_owned(),
+            );
+        }
+        return Ok(ModeSelection {
+            config_id: "mode".to_owned(),
+            value: None,
+            warning: None,
+        });
+    };
+    let config_id = config_option_id(mode_option).unwrap_or("mode").to_owned();
+    let current = mode_option
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let available: Vec<&str> = select_options(mode_option)
+        .into_iter()
+        .filter_map(|entry| entry.get("value").and_then(Value::as_str))
+        .collect();
+    let (preferred, fallback, fallback_warning): (&[&str], Option<&str>, Option<&str>) =
+        match runtime_mode {
+            RuntimeMode::ReadOnly => (&["plan"], None, None),
+            RuntimeMode::AutoAcceptEdits => (&["acceptEdits"], Some("default"), None),
+            RuntimeMode::Auto => (
+                &["default"],
+                Some("plan"),
+                Some("Claude CLI: mode default indisponible ; repli sûr sur plan (lecture seule)."),
+            ),
+            RuntimeMode::FullAccess => (&["bypassPermissions"], None, None),
+        };
+    let chosen = preferred
+        .iter()
+        .find(|candidate| available.contains(candidate))
+        .copied()
+        .or_else(|| fallback.filter(|candidate| available.contains(candidate)));
+    let Some(chosen) = chosen else {
+        if runtime_mode == RuntimeMode::ReadOnly {
+            return Err(
+                "Claude CLI: mode `plan` (lecture seule) non proposé par l'agent.".to_owned(),
+            );
+        }
+        return Ok(ModeSelection {
+            config_id,
+            value: None,
+            warning: None,
+        });
+    };
+    let warning = if chosen == fallback.unwrap_or("") && chosen != preferred[0] {
+        fallback_warning.map(str::to_owned)
+    } else {
+        None
+    };
+    Ok(ModeSelection {
+        config_id,
+        value: (chosen != current).then(|| chosen.to_owned()),
+        warning,
+    })
+}
+
+/// Canal d'application d'un mode ACP : option `mode` des `configOptions`
+/// (`session/set_config_option`) ou modes top-level de la réponse
+/// (`session/set_mode`). Réutilisable pour tout agent exposant l'un ou
+/// l'autre (ex. Muse/Copilot en passe 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModeChannel {
+    /// Appliquer via `session/set_config_option` avec ce `configId`.
+    ConfigOption { config_id: String },
+    /// Appliquer via `session/set_mode`.
+    SessionMode,
+}
+
+/// Changement de mode calculé : canal, valeur à envoyer (`None` = valeur déjà
+/// courante ou aucun candidat applicable) et avertissement éventuel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeChange {
+    pub channel: ModeChannel,
+    pub value: Option<String>,
+    pub warning: Option<String>,
+}
+
+/// Surface de modes d'une réponse `session/new`/`session/load`/`session/resume` :
+/// préférence aux `configOptions` (`id`/`category == "mode"`), sinon modes
+/// top-level (`modes.currentModeId` + `modes.availableModes[].id`).
+/// Retourne `(channel, current, disponibles)`.
+fn mode_surface(result: &Value) -> Option<(ModeChannel, String, Vec<String>)> {
+    if let Some(option) = result
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .and_then(|options| {
+            options.iter().find(|option| {
+                option.get("id").and_then(Value::as_str) == Some("mode")
+                    || option.get("category").and_then(Value::as_str) == Some("mode")
+            })
+        })
+    {
+        let config_id = config_option_id(option).unwrap_or("mode").to_owned();
+        let current = option
+            .get("currentValue")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let available: Vec<String> = select_options(option)
+            .into_iter()
+            .filter_map(|entry| entry.get("value").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect();
+        return Some((ModeChannel::ConfigOption { config_id }, current, available));
+    }
+    let modes = result.get("modes")?;
+    let entries = modes.get("availableModes").and_then(Value::as_array)?;
+    let current = modes
+        .get("currentModeId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let available: Vec<String> = entries
+        .iter()
+        .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect();
+    Some((ModeChannel::SessionMode, current, available))
+}
+
+/// Choix générique de mode (configOptions ou top-level) selon des candidats
+/// ordonnés : `preferred` d'abord, puis `fallback`. Si `required` est
+/// présent, il doit figurer dans `preferred` et son absence (surface absente
+/// ou valeur non proposée) est une erreur explicite ; sinon aucun candidat
+/// applicable donne `value: None` (surface présente) ou `None` (surface
+/// absente). La valeur n'est proposée que si elle diffère de la courante.
+#[allow(clippy::too_many_arguments)]
+fn select_mode_change(
+    result: &Value,
+    preferred: &[&str],
+    fallback: &[&str],
+    fallback_warning: Option<&str>,
+    required: bool,
+    missing_surface_error: &str,
+    missing_value_error: &str,
+) -> Result<Option<ModeChange>, String> {
+    let Some((channel, current, available)) = mode_surface(result) else {
+        if required {
+            return Err(missing_surface_error.to_owned());
+        }
+        return Ok(None);
+    };
+    let chosen = preferred
+        .iter()
+        .find(|candidate| available.iter().any(|value| value == *candidate))
+        .copied()
+        .or_else(|| {
+            fallback
+                .iter()
+                .find(|candidate| available.iter().any(|value| value == *candidate))
+                .copied()
+        });
+    let Some(chosen) = chosen else {
+        if required {
+            return Err(missing_value_error.to_owned());
+        }
+        return Ok(Some(ModeChange {
+            channel,
+            value: None,
+            warning: None,
+        }));
+    };
+    let warning = if !preferred.contains(&chosen) {
+        fallback_warning.map(str::to_owned)
+    } else {
+        None
+    };
+    Ok(Some(ModeChange {
+        channel,
+        value: (chosen != current).then(|| chosen.to_owned()),
+        warning,
+    }))
+}
+
+/// Choisit le mode ACP de Grok Build en repli sûr :
+/// - `ReadOnly` exige `plan` (erreur explicite si surface de modes absente
+///   ou `plan` non proposé — jamais de mode permissif silencieux) ;
+/// - `AutoAcceptEdits` → `acceptEdits` sinon `default`/`agent` ;
+/// - `Auto` → `default` sinon `ask`/`agent` ;
+/// - `FullAccess` → `bypassPermissions` (opt-in process via les args ; pas
+///   de repli permissif silencieux si le mode n'est pas proposé).
+pub fn select_grok_mode(
+    result: &Value,
+    runtime_mode: RuntimeMode,
+) -> Result<Option<ModeChange>, String> {
+    let (preferred, fallback, warning, required): (&[&str], &[&str], Option<&str>, bool) =
+        match runtime_mode {
+            RuntimeMode::ReadOnly => (&["plan"], &[], None, true),
+            RuntimeMode::AutoAcceptEdits => (&["acceptEdits"], &["default", "agent"], None, false),
+            RuntimeMode::Auto => (&["default"], &["ask", "agent"], None, false),
+            RuntimeMode::FullAccess => (&["bypassPermissions"], &[], None, false),
+        };
+    select_mode_change(
+        result,
+        preferred,
+        fallback,
+        warning,
+        required,
+        "Grok Build: surface de modes absente (ni configOptions.mode ni modes) ; impossible de garantir le mode lecture seule (plan).",
+        "Grok Build: mode `plan` (lecture seule) non proposé par l'agent.",
+    )
+}
+
+/// Choisit le mode ACP de Kimi Code en repli sûr :
+/// - `ReadOnly` exige `plan` (erreur explicite si absent) ;
+/// - `AutoAcceptEdits` → `yolo` sinon `default` ;
+/// - `Auto` → `default` sinon `plan` (repli sûr avec avertissement) ;
+/// - `FullAccess` → `auto` sinon `yolo`.
+pub fn select_kimi_mode(
+    result: &Value,
+    runtime_mode: RuntimeMode,
+) -> Result<Option<ModeChange>, String> {
+    let (preferred, fallback, warning, required): (&[&str], &[&str], Option<&str>, bool) =
+        match runtime_mode {
+            RuntimeMode::ReadOnly => (&["plan"], &[], None, true),
+            RuntimeMode::AutoAcceptEdits => (&["yolo"], &["default"], None, false),
+            RuntimeMode::Auto => (
+                &["default"],
+                &["plan"],
+                Some("Kimi Code: mode default indisponible ; repli sûr sur plan (lecture seule)."),
+                false,
+            ),
+            RuntimeMode::FullAccess => (&["auto"], &["yolo"], None, false),
+        };
+    select_mode_change(
+        result,
+        preferred,
+        fallback,
+        warning,
+        required,
+        "Kimi Code: surface de modes absente (ni configOptions.mode ni modes) ; impossible de garantir le mode lecture seule (plan).",
+        "Kimi Code: mode `plan` (lecture seule) non proposé par l'agent.",
+    )
+}
+
+/// Choisit le mode ACP de Muse Code (Meta) :
+/// - `Auto` → `onRequest` (repli `promptUnmatched`, `askFirst`, `agent`) ;
+///   sans surface/valeur de mode, aucun changement (le défaut Muse est
+///   déjà `onRequest`/`promptUnmatched`) ;
+/// - `FullAccess` → `allowAll` (repli `yolo`) ; **exigé** : erreur explicite
+///   si aucune surface/valeur n'est trouvée (ne jamais laisser croire que
+///   FullAccess est actif) ;
+/// - `ReadOnly`/`AutoAcceptEdits` ne sont pas supportés par Muse (pas de
+///   mode lecture seule/plan ni d'édition spécifique) : erreur explicite
+///   (le provider ne les expose d'ailleurs pas dans ses capacités).
+pub fn select_muse_mode(
+    result: &Value,
+    runtime_mode: RuntimeMode,
+) -> Result<Option<ModeChange>, String> {
+    match runtime_mode {
+        RuntimeMode::Auto => select_mode_change(
+            result,
+            &["onRequest"],
+            &["promptUnmatched", "askFirst", "agent"],
+            None,
+            false,
+            "",
+            "",
+        ),
+        RuntimeMode::FullAccess => select_mode_change(
+            result,
+            &["allowAll"],
+            &["yolo"],
+            None,
+            true,
+            "Muse Code: surface de modes absente (ni configOptions.mode ni modes) ; impossible d'activer FullAccess (allowAll).",
+            "Muse Code: mode `allowAll` (FullAccess) non proposé par l'agent.",
+        ),
+        RuntimeMode::ReadOnly | RuntimeMode::AutoAcceptEdits => Err(format!(
+            "Muse Code: mode Rucher {runtime_mode:?} non supporté (Muse n'expose ni lecture seule/plan ni mode édition spécifique ; seuls Auto et FullAccess le sont)."
+        )),
+    }
+}
+
+/// Préfixe des identifiants de modes Copilot (URLs ACP officielles).
+const COPILOT_MODE_URL_PREFIX: &str = "https://agentclientprotocol.com/protocol/session-modes#";
+
+/// Choisit la valeur Copilot correspondant à un mode logique (`agent`,
+/// `plan`, `autopilot`, `interactive`) : forme URL complète d’abord, puis
+/// forme courte. Retourne la valeur wire exacte à envoyer.
+fn copilot_mode_value(available: &[String], logical_candidates: &[&str]) -> Option<String> {
+    for logical in logical_candidates {
+        let url = format!("{COPILOT_MODE_URL_PREFIX}{logical}");
+        if available.iter().any(|value| value == &url) {
+            return Some(url);
+        }
+        if available.iter().any(|value| value == logical) {
+            return Some((*logical).to_owned());
+        }
+    }
+    None
+}
+
+/// Option `allow_all` Copilot (`configOptions`, `on`/`off`) :
+/// `(configId, valeur courante)`.
+fn copilot_allow_all_option(result: &Value) -> Option<(String, String)> {
+    let option = result
+        .get("configOptions")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|option| option.get("id").and_then(Value::as_str) == Some("allow_all"))?;
+    Some((
+        config_option_id(option).unwrap_or("allow_all").to_owned(),
+        option
+            .get("currentValue")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    ))
+}
+
+/// Série ordonnée de changements Copilot (mode de session + `allow_all`) :
+/// - `ReadOnly` → mode `#plan` (exigé) + `allow_all = off` si l'option
+///   existe ; `allow_all` éteint **avant** le mode (sûr) ;
+/// - `Auto` → mode `#agent` (repli `#interactive`) si une surface existe +
+///   `allow_all = off` si l'option existe et n'est pas déjà `off` ;
+/// - `FullAccess` → mode `#agent` (repli `#interactive`) si une surface
+///   existe + `allow_all = on` (**option requise** : erreur explicite si
+///   absente) ; le mode agent est appliqué **avant** d'allumer `allow_all`.
+///   `autopilot` n'est jamais utilisé (continuation autonome, pas les
+///   permissions). `AutoAcceptEdits` n'est pas exposé par Copilot.
+///
+/// Seuls les changements effectifs (valeur différente de la courante) sont
+/// retournés.
+pub fn select_copilot_changes(
+    result: &Value,
+    runtime_mode: RuntimeMode,
+) -> Result<Vec<ModeChange>, String> {
+    if runtime_mode == RuntimeMode::AutoAcceptEdits {
+        return Err(
+            "GitHub Copilot: mode Rucher AutoAcceptEdits non supporté (Copilot n'expose pas de mode édition spécifique)."
+                .to_owned(),
+        );
+    }
+    let surface = mode_surface(result);
+    let allow_all = copilot_allow_all_option(result);
+    let desired_allow_all = match runtime_mode {
+        RuntimeMode::FullAccess => "on",
+        _ => "off",
+    };
+    if runtime_mode == RuntimeMode::FullAccess && allow_all.is_none() {
+        return Err(
+            "GitHub Copilot: option `allow_all` absente des configOptions ; impossible d'activer FullAccess (allow_all = on)."
+                .to_owned(),
+        );
+    }
+    let mode_change = {
+        let logical: &[&str] = match runtime_mode {
+            RuntimeMode::ReadOnly => &["plan"],
+            _ => &["agent", "interactive"],
+        };
+        match &surface {
+            None => {
+                if runtime_mode == RuntimeMode::ReadOnly {
+                    return Err(
+                        "GitHub Copilot: surface de modes absente (ni configOptions.mode ni modes) ; impossible de garantir le mode lecture seule (plan)."
+                            .to_owned(),
+                    );
+                }
+                None
+            }
+            Some((channel, current, available)) => match copilot_mode_value(available, logical) {
+                None => {
+                    if runtime_mode == RuntimeMode::ReadOnly {
+                        return Err(
+                            "GitHub Copilot: mode `plan` (lecture seule) non proposé par l'agent."
+                                .to_owned(),
+                        );
+                    }
+                    None
+                }
+                Some(chosen) => (chosen != *current).then(|| ModeChange {
+                    channel: channel.clone(),
+                    value: Some(chosen),
+                    warning: None,
+                }),
+            },
+        }
+    };
+    let allow_all_change = match (&allow_all, desired_allow_all) {
+        (Some((config_id, current)), desired) if current != desired => Some(ModeChange {
+            channel: ModeChannel::ConfigOption {
+                config_id: config_id.clone(),
+            },
+            value: Some(desired.to_owned()),
+            warning: None,
+        }),
+        _ => None,
+    };
+    let mut changes = Vec::new();
+    if runtime_mode == RuntimeMode::FullAccess {
+        // Mode agent d'abord, puis allumer allow_all.
+        if let Some(change) = mode_change {
+            changes.push(change);
+        }
+        if let Some(change) = allow_all_change {
+            changes.push(change);
+        }
+    } else {
+        // Éteindre allow_all avant (ou avec) le mode : ordre sûr.
+        if let Some(change) = allow_all_change {
+            changes.push(change);
+        }
+        if let Some(change) = mode_change {
+            changes.push(change);
+        }
+    }
+    Ok(changes)
 }
 
 pub fn extract_session_id(result: &Value) -> Option<String> {
@@ -1025,6 +1482,79 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_reasoning_effort_and_grouped_models_are_parsed() {
+        let result = json!({
+            "sessionId": "sess-dsh",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "[\"deepseek-official\",\"deepseek-v4-pro\"]",
+                    "options": [
+                        {"group": "deepseek-official", "name": "DeepSeek Official", "options": [
+                            {"value": "[\"deepseek-official\",\"deepseek-v4-pro\"]", "name": "DeepSeek V4 Pro"},
+                            {"value": "[\"deepseek-official\",\"deepseek-v4-flash\"]", "name": "DeepSeek V4 Flash"}
+                        ]},
+                        {"group": "other-provider", "name": "Other", "options": [
+                            {"value": "[\"other-provider\",\"model-x\"]", "name": "Model X"}
+                        ]}
+                    ]
+                },
+                {
+                    "id": "reasoning_effort",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "",
+                    "options": [
+                        {"value": "", "name": "Provider default"},
+                        {"value": "low", "name": "Low"},
+                        {"value": "high", "name": "High"}
+                    ]
+                }
+            ]
+        });
+        assert_eq!(
+            effort_option(&result).and_then(config_option_id),
+            Some("reasoning_effort")
+        );
+        let models = parse_models(&result);
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "[\"deepseek-official\",\"deepseek-v4-pro\"]",
+                "[\"deepseek-official\",\"deepseek-v4-flash\"]",
+                "[\"other-provider\",\"model-x\"]"
+            ],
+            "les valeurs opaques JSON sont conservées telles quelles"
+        );
+        assert_eq!(
+            models[0]
+                .variants
+                .iter()
+                .map(|variant| variant.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["low", "high"],
+            "la valeur vide (défaut provider) est ignorée"
+        );
+        assert!(models[1].variants.is_empty());
+        assert_eq!(
+            parse_variants(&result)
+                .iter()
+                .map(|variant| variant.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["low", "high"]
+        );
+        // Aucun mode ACP chez DSH : select_mode_value ne doit rien choisir.
+        assert_eq!(select_mode_value(&result, RuntimeMode::Auto), None);
+        assert_eq!(select_mode_value(&result, RuntimeMode::ReadOnly), None);
+        assert_eq!(select_mode_value(&result, RuntimeMode::FullAccess), None);
+    }
+
+    #[test]
     fn selects_mode_from_config_options() {
         let result = json!({
             "sessionId": "s1",
@@ -1075,6 +1605,505 @@ mod tests {
             select_mode_value(&vibe, RuntimeMode::AutoAcceptEdits),
             None,
             "accept-edits est déjà le mode courant"
+        );
+    }
+
+    fn grok_config_result(current: &str, values: &[&str]) -> Value {
+        json!({
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "currentValue": current,
+                "options": values.iter().map(|value| json!({"value": value})).collect::<Vec<_>>()
+            }]
+        })
+    }
+
+    #[test]
+    fn grok_mode_mapping_uses_config_options_with_fallbacks() {
+        let values = ["default", "acceptEdits", "plan", "bypassPermissions"];
+        let change = select_grok_mode(
+            &grok_config_result("default", &values),
+            RuntimeMode::ReadOnly,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            change.channel,
+            ModeChannel::ConfigOption {
+                config_id: "mode".to_owned()
+            }
+        );
+        assert_eq!(change.value.as_deref(), Some("plan"));
+
+        let change = select_grok_mode(
+            &grok_config_result("default", &values),
+            RuntimeMode::AutoAcceptEdits,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(change.value.as_deref(), Some("acceptEdits"));
+
+        // Repli `agent` si `default` est absent.
+        let change = select_grok_mode(
+            &grok_config_result("plan", &["plan", "agent"]),
+            RuntimeMode::Auto,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(change.value.as_deref(), Some("agent"));
+
+        let change = select_grok_mode(
+            &grok_config_result("default", &values),
+            RuntimeMode::FullAccess,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(change.value.as_deref(), Some("bypassPermissions"));
+
+        // Valeur déjà courante : aucun envoi.
+        let change = select_grok_mode(&grok_config_result("plan", &values), RuntimeMode::ReadOnly)
+            .unwrap()
+            .unwrap();
+        assert_eq!(change.value, None);
+    }
+
+    #[test]
+    fn grok_mode_readonly_requires_plan() {
+        // `plan` non proposé.
+        let err = select_grok_mode(
+            &grok_config_result("default", &["default", "acceptEdits"]),
+            RuntimeMode::ReadOnly,
+        )
+        .unwrap_err();
+        assert!(err.contains("plan"), "{err}");
+        // Surface de modes absente.
+        let err = select_grok_mode(&json!({"sessionId": "s1"}), RuntimeMode::ReadOnly).unwrap_err();
+        assert!(err.contains("plan"), "{err}");
+        // Sans surface et mode non exigeant : rien à appliquer.
+        assert_eq!(
+            select_grok_mode(&json!({"sessionId": "s1"}), RuntimeMode::Auto).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn kimi_mode_mapping_uses_config_options_with_fallbacks() {
+        let values = ["default", "plan", "yolo", "auto"];
+        let change = select_kimi_mode(
+            &grok_config_result("default", &values),
+            RuntimeMode::ReadOnly,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(change.value.as_deref(), Some("plan"));
+
+        let change = select_kimi_mode(
+            &grok_config_result("default", &values),
+            RuntimeMode::AutoAcceptEdits,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(change.value.as_deref(), Some("yolo"));
+        assert!(change.warning.is_none());
+
+        // `yolo` absent : repli `default`.
+        let change = select_kimi_mode(
+            &grok_config_result("plan", &["plan", "default"]),
+            RuntimeMode::AutoAcceptEdits,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(change.value.as_deref(), Some("default"));
+
+        // `default` absent en Auto : repli sûr `plan` avec avertissement.
+        let change = select_kimi_mode(
+            &grok_config_result("yolo", &["yolo", "plan"]),
+            RuntimeMode::Auto,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(change.value.as_deref(), Some("plan"));
+        assert!(
+            change
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("plan"))
+        );
+
+        let change = select_kimi_mode(
+            &grok_config_result("default", &values),
+            RuntimeMode::FullAccess,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(change.value.as_deref(), Some("auto"));
+    }
+
+    #[test]
+    fn kimi_and_grok_modes_support_top_level_modes() {
+        let kimi_top = json!({
+            "modes": {
+                "currentModeId": "default",
+                "availableModes": [
+                    {"id": "default", "name": "Default"},
+                    {"id": "plan", "name": "Plan"},
+                    {"id": "yolo", "name": "YOLO"},
+                    {"id": "auto", "name": "Auto"}
+                ]
+            }
+        });
+        let change = select_kimi_mode(&kimi_top, RuntimeMode::AutoAcceptEdits)
+            .unwrap()
+            .unwrap();
+        assert_eq!(change.channel, ModeChannel::SessionMode);
+        assert_eq!(change.value.as_deref(), Some("yolo"));
+        assert_eq!(
+            session_set_mode_params("sess-1", "yolo"),
+            json!({"sessionId": "sess-1", "modeId": "yolo"})
+        );
+
+        let grok_top = json!({
+            "modes": {
+                "currentModeId": "default",
+                "availableModes": [
+                    {"id": "default"},
+                    {"id": "plan"},
+                    {"id": "acceptEdits"},
+                    {"id": "bypassPermissions"}
+                ]
+            }
+        });
+        let change = select_grok_mode(&grok_top, RuntimeMode::ReadOnly)
+            .unwrap()
+            .unwrap();
+        assert_eq!(change.channel, ModeChannel::SessionMode);
+        assert_eq!(change.value.as_deref(), Some("plan"));
+
+        // Préférence configOptions quand les deux surfaces sont présentes.
+        let mut both = kimi_top.clone();
+        both["configOptions"] =
+            grok_config_result("default", &["default", "plan"])["configOptions"].clone();
+        let change = select_kimi_mode(&both, RuntimeMode::ReadOnly)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(change.channel, ModeChannel::ConfigOption { .. }));
+        assert_eq!(change.value.as_deref(), Some("plan"));
+
+        // ReadOnly sans `plan` dans la surface top-level : erreur explicite.
+        let no_plan = json!({
+            "modes": {
+                "currentModeId": "default",
+                "availableModes": [{"id": "default"}]
+            }
+        });
+        assert!(select_kimi_mode(&no_plan, RuntimeMode::ReadOnly).is_err());
+        assert!(select_grok_mode(&no_plan, RuntimeMode::ReadOnly).is_err());
+        assert!(select_kimi_mode(&json!({}), RuntimeMode::ReadOnly).is_err());
+    }
+
+    fn muse_config_result(current: &str, values: &[&str]) -> Value {
+        json!({
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "currentValue": current,
+                "options": values.iter().map(|value| json!({"value": value})).collect::<Vec<_>>()
+            }]
+        })
+    }
+
+    #[test]
+    fn muse_mode_mapping_auto_and_full_access() {
+        let values = ["promptUnmatched", "onRequest", "allowAll", "denyUnmatched"];
+        let change = select_muse_mode(
+            &muse_config_result("promptUnmatched", &values),
+            RuntimeMode::Auto,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            change.channel,
+            ModeChannel::ConfigOption {
+                config_id: "mode".to_owned()
+            }
+        );
+        assert_eq!(change.value.as_deref(), Some("onRequest"));
+
+        let change = select_muse_mode(
+            &muse_config_result("onRequest", &values),
+            RuntimeMode::FullAccess,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(change.value.as_deref(), Some("allowAll"));
+
+        // Repli Auto sur promptUnmatched (pas de onRequest proposé).
+        let change = select_muse_mode(
+            &muse_config_result("denyUnmatched", &["denyUnmatched", "promptUnmatched"]),
+            RuntimeMode::Auto,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(change.value.as_deref(), Some("promptUnmatched"));
+
+        // Repli FullAccess sur yolo (alias toléré).
+        let change = select_muse_mode(
+            &muse_config_result("onRequest", &["onRequest", "yolo"]),
+            RuntimeMode::FullAccess,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(change.value.as_deref(), Some("yolo"));
+
+        // Déjà courant : aucun envoi.
+        let change = select_muse_mode(&muse_config_result("onRequest", &values), RuntimeMode::Auto)
+            .unwrap()
+            .unwrap();
+        assert_eq!(change.value, None);
+    }
+
+    #[test]
+    fn muse_mode_full_access_requires_surface_and_allow_all() {
+        // Pas de surface : erreur explicite en FullAccess, silence en Auto.
+        assert!(select_muse_mode(&json!({}), RuntimeMode::FullAccess).is_err());
+        assert_eq!(
+            select_muse_mode(&json!({}), RuntimeMode::Auto).unwrap(),
+            None
+        );
+        // Surface sans allowAll : erreur en FullAccess.
+        let err = select_muse_mode(
+            &muse_config_result("onRequest", &["onRequest", "denyUnmatched"]),
+            RuntimeMode::FullAccess,
+        )
+        .unwrap_err();
+        assert!(err.contains("allowAll"), "{err}");
+        // ReadOnly / AutoAcceptEdits : non supportés par Muse.
+        assert!(
+            select_muse_mode(
+                &muse_config_result("onRequest", &["onRequest"]),
+                RuntimeMode::ReadOnly
+            )
+            .is_err()
+        );
+        assert!(
+            select_muse_mode(
+                &muse_config_result("onRequest", &["onRequest"]),
+                RuntimeMode::AutoAcceptEdits
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn muse_mode_supports_top_level_modes() {
+        let top = json!({
+            "modes": {
+                "currentModeId": "promptUnmatched",
+                "availableModes": [
+                    {"id": "promptUnmatched"},
+                    {"id": "onRequest"},
+                    {"id": "allowAll"},
+                    {"id": "denyUnmatched"}
+                ]
+            }
+        });
+        let change = select_muse_mode(&top, RuntimeMode::Auto).unwrap().unwrap();
+        assert_eq!(change.channel, ModeChannel::SessionMode);
+        assert_eq!(change.value.as_deref(), Some("onRequest"));
+        let change = select_muse_mode(&top, RuntimeMode::FullAccess)
+            .unwrap()
+            .unwrap();
+        assert_eq!(change.value.as_deref(), Some("allowAll"));
+    }
+
+    const COPILOT_AGENT_URL: &str = "https://agentclientprotocol.com/protocol/session-modes#agent";
+    const COPILOT_PLAN_URL: &str = "https://agentclientprotocol.com/protocol/session-modes#plan";
+    const COPILOT_AUTOPILOT_URL: &str =
+        "https://agentclientprotocol.com/protocol/session-modes#autopilot";
+
+    fn copilot_result(mode_current: &str, mode_values: &[&str], allow_all: Option<&str>) -> Value {
+        let mut options = vec![json!({
+            "id": "mode",
+            "category": "mode",
+            "currentValue": mode_current,
+            "options": mode_values.iter().map(|value| json!({"value": value})).collect::<Vec<_>>()
+        })];
+        if let Some(value) = allow_all {
+            options.push(json!({
+                "id": "allow_all",
+                "category": "permissions",
+                "currentValue": value,
+                "options": [{"value": "on"}, {"value": "off"}]
+            }));
+        }
+        json!({"configOptions": options})
+    }
+
+    fn change_values(changes: &[ModeChange]) -> Vec<(String, String)> {
+        changes
+            .iter()
+            .map(|change| {
+                let channel = match &change.channel {
+                    ModeChannel::ConfigOption { config_id } => config_id.clone(),
+                    ModeChannel::SessionMode => "session/set_mode".to_owned(),
+                };
+                (channel, change.value.clone().unwrap_or_default())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn copilot_changes_readonly_requires_plan_and_disables_allow_all_first() {
+        let result = copilot_result(
+            COPILOT_AGENT_URL,
+            &[COPILOT_AGENT_URL, COPILOT_PLAN_URL, COPILOT_AUTOPILOT_URL],
+            Some("on"),
+        );
+        let changes = select_copilot_changes(&result, RuntimeMode::ReadOnly).unwrap();
+        assert_eq!(
+            change_values(&changes),
+            vec![
+                ("allow_all".to_owned(), "off".to_owned()),
+                ("mode".to_owned(), COPILOT_PLAN_URL.to_owned()),
+            ],
+            "allow_all éteint avant le mode plan"
+        );
+
+        // allow_all déjà off : seul le mode change.
+        let result = copilot_result(
+            COPILOT_AGENT_URL,
+            &[COPILOT_AGENT_URL, COPILOT_PLAN_URL],
+            Some("off"),
+        );
+        let changes = select_copilot_changes(&result, RuntimeMode::ReadOnly).unwrap();
+        assert_eq!(
+            change_values(&changes),
+            vec![("mode".to_owned(), COPILOT_PLAN_URL.to_owned())]
+        );
+
+        // plan absent : erreur explicite.
+        let result = copilot_result(COPILOT_AGENT_URL, &[COPILOT_AGENT_URL], Some("off"));
+        assert!(select_copilot_changes(&result, RuntimeMode::ReadOnly).is_err());
+        // Surface absente : erreur explicite.
+        assert!(select_copilot_changes(&json!({}), RuntimeMode::ReadOnly).is_err());
+    }
+
+    #[test]
+    fn copilot_changes_auto_agent_with_allow_all_off() {
+        // État plan + allow_all on -> allow_all off (d'abord) + mode agent.
+        let result = copilot_result(
+            COPILOT_PLAN_URL,
+            &[COPILOT_AGENT_URL, COPILOT_PLAN_URL],
+            Some("on"),
+        );
+        let changes = select_copilot_changes(&result, RuntimeMode::Auto).unwrap();
+        assert_eq!(
+            change_values(&changes),
+            vec![
+                ("allow_all".to_owned(), "off".to_owned()),
+                ("mode".to_owned(), COPILOT_AGENT_URL.to_owned()),
+            ]
+        );
+
+        // Déjà agent + allow_all off : rien.
+        let result = copilot_result(
+            COPILOT_AGENT_URL,
+            &[COPILOT_AGENT_URL, COPILOT_PLAN_URL],
+            Some("off"),
+        );
+        assert!(
+            select_copilot_changes(&result, RuntimeMode::Auto)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Formes courtes tolérées ; pas de surface : défaut laissé (mais allow_all off appliqué).
+        let result = json!({
+            "configOptions": [{
+                "id": "allow_all",
+                "category": "permissions",
+                "currentValue": "on",
+                "options": [{"value": "on"}, {"value": "off"}]
+            }]
+        });
+        let changes = select_copilot_changes(&result, RuntimeMode::Auto).unwrap();
+        assert_eq!(
+            change_values(&changes),
+            vec![("allow_all".to_owned(), "off".to_owned())]
+        );
+        let short = copilot_result("plan", &["plan", "agent"], None);
+        let changes = select_copilot_changes(&short, RuntimeMode::Auto).unwrap();
+        assert_eq!(
+            change_values(&changes),
+            vec![("mode".to_owned(), "agent".to_owned())]
+        );
+    }
+
+    #[test]
+    fn copilot_changes_full_access_requires_allow_all() {
+        // Mode agent d'abord, puis allow_all on.
+        let result = copilot_result(
+            COPILOT_PLAN_URL,
+            &[COPILOT_AGENT_URL, COPILOT_PLAN_URL],
+            Some("off"),
+        );
+        let changes = select_copilot_changes(&result, RuntimeMode::FullAccess).unwrap();
+        assert_eq!(
+            change_values(&changes),
+            vec![
+                ("mode".to_owned(), COPILOT_AGENT_URL.to_owned()),
+                ("allow_all".to_owned(), "on".to_owned()),
+            ]
+        );
+
+        // allow_all absent : erreur explicite (jamais prétendre FullAccess).
+        let result = copilot_result(COPILOT_AGENT_URL, &[COPILOT_AGENT_URL], None);
+        let err = select_copilot_changes(&result, RuntimeMode::FullAccess).unwrap_err();
+        assert!(err.contains("allow_all"), "{err}");
+
+        // Déjà agent + allow_all on : rien.
+        let result = copilot_result(COPILOT_AGENT_URL, &[COPILOT_AGENT_URL], Some("on"));
+        assert!(
+            select_copilot_changes(&result, RuntimeMode::FullAccess)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn copilot_changes_support_top_level_modes() {
+        let result = json!({
+            "configOptions": [{
+                "id": "allow_all",
+                "category": "permissions",
+                "currentValue": "on",
+                "options": [{"value": "on"}, {"value": "off"}]
+            }],
+            "modes": {
+                "currentModeId": COPILOT_PLAN_URL,
+                "availableModes": [
+                    {"id": COPILOT_AGENT_URL},
+                    {"id": COPILOT_PLAN_URL},
+                    {"id": COPILOT_AUTOPILOT_URL}
+                ]
+            }
+        });
+        let changes = select_copilot_changes(&result, RuntimeMode::Auto).unwrap();
+        assert_eq!(
+            change_values(&changes),
+            vec![
+                ("allow_all".to_owned(), "off".to_owned()),
+                ("session/set_mode".to_owned(), COPILOT_AGENT_URL.to_owned()),
+            ]
+        );
+        assert_eq!(changes[1].channel, ModeChannel::SessionMode);
+        // autopilot n'est jamais choisi, même présent.
+        let changes = select_copilot_changes(&result, RuntimeMode::FullAccess).unwrap();
+        assert!(
+            change_values(&changes)
+                .iter()
+                .all(|(_, value)| value != COPILOT_AUTOPILOT_URL)
         );
     }
 
@@ -1387,6 +2416,132 @@ mod tests {
                 .value,
             None,
             "default est déjà courant"
+        );
+    }
+
+    #[test]
+    fn claude_mode_selection_uses_claude_values_and_safe_fallbacks() {
+        let full = json!({
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "currentValue": "default",
+                "options": [
+                    {"value": "default", "name": "Default"},
+                    {"value": "acceptEdits", "name": "Accept edits"},
+                    {"value": "bypassPermissions", "name": "Bypass permissions"},
+                    {"value": "plan", "name": "Plan"}
+                ]
+            }]
+        });
+        assert_eq!(
+            select_claude_mode(&full, RuntimeMode::ReadOnly).unwrap(),
+            ModeSelection {
+                config_id: "mode".to_owned(),
+                value: Some("plan".to_owned()),
+                warning: None,
+            }
+        );
+        assert_eq!(
+            select_claude_mode(&full, RuntimeMode::AutoAcceptEdits).unwrap(),
+            ModeSelection {
+                config_id: "mode".to_owned(),
+                value: Some("acceptEdits".to_owned()),
+                warning: None,
+            }
+        );
+        // `default` déjà courant : pas de set_config_option.
+        assert_eq!(
+            select_claude_mode(&full, RuntimeMode::Auto).unwrap(),
+            ModeSelection {
+                config_id: "mode".to_owned(),
+                value: None,
+                warning: None,
+            }
+        );
+        assert_eq!(
+            select_claude_mode(&full, RuntimeMode::FullAccess).unwrap(),
+            ModeSelection {
+                config_id: "mode".to_owned(),
+                value: Some("bypassPermissions".to_owned()),
+                warning: None,
+            }
+        );
+
+        // AutoAcceptEdits sans `acceptEdits` : repli `default`.
+        let no_accept = json!({
+            "configOptions": [{
+                "id": "agent_mode",
+                "category": "mode",
+                "currentValue": "plan",
+                "options": [
+                    {"group": "base", "options": [
+                        {"value": "default", "name": "Default"},
+                        {"value": "plan", "name": "Plan"}
+                    ]}
+                ]
+            }]
+        });
+        let selection = select_claude_mode(&no_accept, RuntimeMode::AutoAcceptEdits).unwrap();
+        assert_eq!(selection.config_id, "agent_mode");
+        assert_eq!(selection.value.as_deref(), Some("default"));
+
+        // Auto sans `default` : repli sûr `plan` avec avertissement.
+        let no_default = json!({
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "currentValue": "acceptEdits",
+                "options": [{"value": "acceptEdits"}, {"value": "plan"}]
+            }]
+        });
+        let selection = select_claude_mode(&no_default, RuntimeMode::Auto).unwrap();
+        assert_eq!(selection.value.as_deref(), Some("plan"));
+        assert!(selection.warning.is_some());
+
+        // Auto sans `default` ni `plan` : aucun mode appliqué (None), pas d'erreur.
+        let neither = json!({
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "currentValue": "acceptEdits",
+                "options": [{"value": "acceptEdits"}]
+            }]
+        });
+        assert_eq!(
+            select_claude_mode(&neither, RuntimeMode::Auto)
+                .unwrap()
+                .value,
+            None
+        );
+        // FullAccess sans `bypassPermissions` : pas de repli permissif.
+        assert_eq!(
+            select_claude_mode(&neither, RuntimeMode::FullAccess)
+                .unwrap()
+                .value,
+            None
+        );
+
+        // ReadOnly : `plan` exigé, erreur explicite si option ou `plan` absent.
+        let no_plan = json!({
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "currentValue": "default",
+                "options": [{"value": "default"}, {"value": "acceptEdits"}]
+            }]
+        });
+        let err = select_claude_mode(&no_plan, RuntimeMode::ReadOnly).unwrap_err();
+        assert!(err.contains("plan"), "{err}");
+        assert!(select_claude_mode(&json!({}), RuntimeMode::ReadOnly).is_err());
+        // Hors ReadOnly, une option `mode` absente n'est pas une erreur.
+        assert_eq!(
+            select_claude_mode(&json!({}), RuntimeMode::Auto).unwrap(),
+            ModeSelection {
+                config_id: "mode".to_owned(),
+                value: None,
+                warning: None,
+            }
         );
     }
 

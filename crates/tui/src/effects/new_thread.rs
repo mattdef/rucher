@@ -95,7 +95,7 @@ pub(super) fn open_new_thread_with_project(app: &mut App, client: &Client, proje
 
 pub(super) fn open_new_thread(app: &mut App, client: &Client) {
     if app.providers.is_empty() {
-        app.error("Aucun provider actif : configurez config.toml puis relancez rucher serve");
+        app.error("Aucun provider actif : lancez /setup pour configurer les providers");
     } else if app.projects.is_empty() {
         app.open_new_thread_after_project = true;
         app.new_project_path.clear();

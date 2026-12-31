@@ -788,6 +788,7 @@ pub(super) async fn execute_command(app: &mut App, command: &str, client: &Clien
             });
         }
         "help" => app.overlay = Overlay::Help,
+        "setup" => open_setup(app, client).await,
         "quit" => app.quit = true,
         other => app.error(format!("Commande inconnue: {other}")),
     }

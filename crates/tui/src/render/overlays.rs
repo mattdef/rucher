@@ -236,6 +236,7 @@ fn field_row(
 mod dialogs;
 mod forms;
 mod lists;
+mod setup;
 
 fn build_overlay_view(app: &mut App) -> OverlayView {
     match app.overlay {
@@ -255,6 +256,7 @@ fn build_overlay_view(app: &mut App) -> OverlayView {
         Overlay::DiffFind => dialogs::diff_find_view(app),
         Overlay::TranscriptSearch => dialogs::transcript_search_view(app),
         Overlay::FilePrompt => dialogs::file_prompt_view(app),
+        Overlay::Setup => setup::setup_view(app),
         Overlay::None => dialogs::none_view(app),
     }
 }

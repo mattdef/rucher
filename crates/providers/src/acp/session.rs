@@ -18,8 +18,8 @@ use crate::traits::{
 
 use super::config::apply_acp_config;
 use super::support::{
-    ResumeOutcome, SessionOpen, auth_required_message, is_auth_required, open_new_session,
-    request_authenticate, rpc_error, try_resume_session,
+    ResumeOutcome, SessionOpen, auth_required_message, authenticate_if_needed, is_auth_required,
+    open_new_session, rpc_error, try_resume_session,
 };
 use super::{AcpFlavor, wire};
 
@@ -79,14 +79,12 @@ impl AcpSession {
         let init = client
             .request(
                 wire::INITIALIZE,
-                wire::initialize_params_with(flavor != AcpFlavor::Antigravity),
+                wire::initialize_params_with(flavor.announces_subagents()),
             )
             .await
             .map_err(|err| rpc_error("initialize", err))?;
 
-        if let Some(method) = auth_method {
-            request_authenticate(&client, &init, method).await?;
-        }
+        authenticate_if_needed(&client, &init, flavor, auth_method).await?;
         let supports_images = wire::supports_images(&init);
         *crate::lock_mutex(&image_capability) = Some(supports_images);
         let load_supported = wire::supports_load_session(&init);

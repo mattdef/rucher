@@ -664,6 +664,109 @@ pub struct SettingsUpdateParams {
     pub defaults: SettingsDefaults,
 }
 
+// --- config ---------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigGetParams {}
+
+/// Vue complète de `config.toml` pour le menu de configuration (`/setup`) :
+/// providers connus et agents, avec l'état effectif du registre courant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigSnapshot {
+    pub path: String,
+    pub exists: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<ProviderConfigSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<AgentConfigSnapshot>,
+}
+
+/// Provider tel que décrit par `config.toml`, complété de la détection du
+/// binaire et des modèles du registre courant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderConfigSnapshot {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub enabled: bool,
+    /// Commande explicite normalisée (`None` si absente, vide ou `"auto"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Arguments explicites (`vide` = arguments par défaut du provider).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Arguments par défaut du provider.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_args: Vec<String>,
+    /// Binaire résolu, même si le provider est désactivé.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_program: Option<String>,
+    /// Provenance du binaire résolu (`config`, `path`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_source: Option<String>,
+    /// Vrai si le provider est présent dans le registre courant.
+    pub available: bool,
+    /// Modèles statiques du registre courant (`vide` si absent).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ModelInfo>,
+}
+
+/// Agent tel que décrit par `config.toml` et le catalogue courant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentConfigSnapshot {
+    pub id: String,
+    pub name: String,
+    pub built_in: bool,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_variant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_mode: Option<RuntimeMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigUpdateParams {
+    pub providers: Vec<ProviderConfigUpdate>,
+    pub agents: Vec<AgentConfigUpdate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderConfigUpdate {
+    pub id: String,
+    pub enabled: bool,
+    /// `None`, vide ou `"auto"` : retirer la commande explicite du fichier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Vide : retirer les arguments explicites du fichier.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentConfigUpdate {
+    pub id: String,
+    /// `None` ou vide : retirer la valeur du fichier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_variant: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRestartSessionParams {

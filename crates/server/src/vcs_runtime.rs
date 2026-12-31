@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use rucher_core::{Command, DomainError, Effect, RestoreStrategy};
 use rucher_protocol::{CheckpointId, RestoreId, RunId, ThreadDetail, ThreadId};
-use rucher_providers::ProviderRegistry;
 use rucher_store::Store;
 use rucher_vcs::Vcs;
 
+use crate::registry::SharedRegistry;
 use crate::{EffectError, EffectExecutor, Orchestrator, OrchestratorError};
 
 const MAX_CHECKPOINTS_PER_THREAD: usize = 10;
@@ -17,7 +17,7 @@ pub struct VcsExecutor {
     vcs: Arc<Vcs>,
     orchestrator: Orchestrator,
     store: Store,
-    registry: Option<Arc<ProviderRegistry>>,
+    registry: Option<SharedRegistry>,
 }
 
 impl VcsExecutor {
@@ -31,8 +31,8 @@ impl VcsExecutor {
     }
 
     /// Permet le rollback conversationnel provider avant la restauration Git.
-    pub fn with_registry(mut self, registry: Arc<ProviderRegistry>) -> Self {
-        self.registry = Some(registry);
+    pub fn with_registry(mut self, registry: impl Into<SharedRegistry>) -> Self {
+        self.registry = Some(registry.into());
         self
     }
 
@@ -552,12 +552,13 @@ impl VcsExecutor {
                 .count();
             // Garde de sécurité : un agent délégant ne doit jamais déclencher
             // de rollback conversationnel natif (plusieurs tours par run).
-            let agent_delegates = detail
-                .summary
-                .agent_id
-                .as_deref()
-                .and_then(|id| registry.agents().get(id))
-                .is_some_and(|agent| agent.delegates);
+            let agent_delegates = match detail.summary.agent_id.as_deref() {
+                Some(agent_id) => registry
+                    .agents()
+                    .get(agent_id)
+                    .is_some_and(|agent| agent.delegates),
+                None => false,
+            };
             if let Some(provider) = registry.get(&provider_id)
                 && provider.info().capabilities.conversation_rollback
                 && !agent_delegates

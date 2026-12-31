@@ -67,12 +67,41 @@ commande est suivie d'un argument (espace) ou avec `Échap`.
 Le menu fusionne trois sources (dédoublonnées, priorité built-in > template >
 provider) :
 
-- les commandes intégrées (`/help`, `/diff`, `/model`, `/export [md|json]`, `/exit`, …) ;
+- les commandes intégrées (`/help`, `/diff`, `/model`, `/setup` (alias `/config`),
+  `/export [md|json]`, `/exit`, …) ;
 - les **templates Markdown** de `~/.config/rucher/commands/*.md` (suffixe
   `· template`, voir [docs/config.md](config.md#tui-keybindings-thème-et-templates)) :
   l'argument est substitué dans `$ARGUMENTS` / `$1..$9` puis le prompt est envoyé ;
 - les **commandes du provider** annoncées par ACP (`available_commands_update`, suffixe
   `· provider`) : elles sont envoyées telles quelles (`/nom args`) au provider.
+
+### Configuration (`/setup`)
+
+`/setup` (alias `/config`, ou l'entrée de palette « Configurer providers, CLI et
+agents ») ouvre l'overlay de configuration de `config.toml`, lu et écrit via le
+serveur. Au tout premier démarrage de la TUI, si `config.toml` n'existe pas encore,
+l'overlay s'ouvre automatiquement avec les providers détectés pré-activés dans le
+brouillon (rien n'est écrit avant enregistrement ; `Échap` les ignore). Les
+modifications sont d'abord un brouillon en mémoire : `s` enregistre via
+`config.update` (le serveur réécrit le fichier et recharge à chaud providers et
+agents, la TUI recharge son état et affiche une confirmation inline), `r` recharge
+le snapshot depuis le serveur en abandonnant le brouillon, et `Échap` ferme
+l'overlay en abandonnant les modifications non enregistrées.
+
+- **Onglet Providers** (`Tab` bascule) : `↑`/`↓` choisissent un provider,
+  `Espace`/`←`/`→` activent/désactivent, `Entrée` ouvre le sous-éditeur CLI
+  (`Command`, `Args` ; `↑`/`↓`/`Tab` changent de champ, `Entrée` édite puis valide
+  la saisie — les `args` sont découpés aux blancs avec guillemets doubles supportés,
+  `d` remet le champ à sa valeur par défaut (`auto` / aucun argument)).
+- **Onglet Agents** : `Entrée` ouvre le sous-éditeur d'un agent (`Provider`,
+  `Modèle`, `Variant`, `Valider`) ; `←`/`→` y cyclent entre « défaut » et les valeurs
+  du catalogue (chargé à la demande via `provider.models`, saisie libre toujours
+  possible pour modèle/variant), changer de provider réinitialise modèle et variant.
+- `Échap` dans une saisie annule la saisie, dans un sous-éditeur sans saisie revient
+  à la liste en conservant les modifications en mémoire, et dans une liste ferme
+  l'overlay. Les erreurs et confirmations s'affichent inline dans l'overlay (les
+  toasts sont masqués tant qu'un overlay est ouvert). Voir
+  [docs/config.md](config.md#menu-de-configuration-dans-la-tui-setup).
 
 ### Plan de l'agent
 
@@ -215,7 +244,7 @@ La TUI couvre le cœur du pilotage d'agents :
   checkpoint depuis le panneau Checkpoints.
 - **Composer** : rappel du prompt (`↑` vide), stash (`Ctrl+S`), slash commands avec menu
   overlay filtrant en direct au-dessus du composer (`/help`, `/new`, `/projet`, `/diff`,
-  `/files`, `/activity`, `/terminal`, `/settings`, `/model`, `/mode`, `/stop`, `/queue`,
+  `/files`, `/activity`, `/terminal`, `/settings`, `/setup` (alias `/config`), `/model`, `/mode`, `/stop`, `/queue`,
   `/fork`, `/rewind`, `/rollback`, `/search <q>`, `/export [md|json]`, `/exit` (alias
   `/quit`), etc.), templates
   Markdown personnalisés (`~/.config/rucher/commands/`) et commandes du provider ACP,
@@ -276,7 +305,22 @@ La TUI couvre le cœur du pilotage d'agents :
 - Les modes de permission sont limités aux modes réellement exposés par le provider
   (`AutoAcceptEdits` est refusé si le provider ne le distingue pas ; pour Antigravity,
   `FullAccess` n'apparaît que si `args` contient `--dangerously-skip-permissions` et `Auto`
-  retombe sur `default` averti quand le sandbox OS rend `auto` indisponible).
+  retombe sur `default` averti quand le sandbox OS rend `auto` indisponible ;
+  pour Claude CLI, `FullAccess` n'apparaît que si `args` contient
+  `--dangerously-skip-permissions`, `AutoAcceptEdits` → `acceptEdits` et
+  `ReadOnly` exige le mode `plan` de l'adaptateur ; pour Grok Build,
+  `FullAccess` n'apparaît que si les args contiennent `--always-approve`,
+  `--yolo` ou `--permission-mode=bypassPermissions`, `AutoAcceptEdits` →
+  `acceptEdits` et `ReadOnly` exige le mode `plan` ; pour Kimi Code, les
+  quatre modes sont exposés (`ReadOnly` → `plan` exigé, `AutoAcceptEdits` →
+  `yolo`, `Auto` → `default`, `FullAccess` → `auto`) ; pour Muse Code
+  (Meta), seuls `Auto` (`onRequest`, défaut Muse) et `FullAccess`
+  (`allowAll`, exigé) existent — ni lecture seule ni édition spécifique ;
+  pour GitHub Copilot, `ReadOnly` → mode `#plan` exigé + `allow_all = off`,
+  `Auto` → `#agent` + `allow_all = off`, `FullAccess` → `#agent` +
+  `allow_all = on` (requis), pas d'`AutoAcceptEdits` ; pour DeepSeek Harness,
+  aucun mode ACP n'existe : seul `Auto` est exposé et les approbations sont
+  demandées par outil).
 - Les sous-agents sont câblés pour `fake` (tests), ACP (`subagent_update` et sessions
   enfants OpenCode via `_meta["opencode/child-session"]`) et Codex (`collabAgentToolCall`
   et `subAgentActivity`) ; les sous-agents encore `running` passent en `completed` à la
@@ -292,7 +336,7 @@ La TUI couvre le cœur du pilotage d'agents :
   restauration côté serveur et la TUI n'affiche le succès qu'après la réponse RPC (qui
   rapporte le détail déjà restauré) ; en cas d'échec, l'erreur du serveur est affichée et
   rien n'est tronqué. Pour les providers sans rollback natif (ACP : OpenCode, Vibe,
-  Antigravity) et les agents délégants, la restauration invalide la session provider
+  Antigravity, Claude CLI, DeepSeek Harness, Grok Build, Kimi Code, Muse Code, GitHub Copilot) et les agents délégants, la restauration invalide la session provider
   (handoff) ; le tour suivant reçoit un contexte borné des messages restants. La capacité
   est relue sur le provider courant du registre après un changement de provider.
 - Panneau Fichiers : `o` ouvre le fichier sélectionné avec l'application système par

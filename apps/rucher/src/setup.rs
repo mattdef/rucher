@@ -7,7 +7,9 @@ use rucher_store::resolve_config_path;
 
 use super::SetupArgs;
 use super::auth_probe::{
-    antigravity_auth_status, codex_auth_path, opencode_auth_status, vibe_api_key_available,
+    antigravity_auth_status, claude_auth_status, codex_auth_path, copilot_auth_status,
+    deepseek_auth_status, grok_auth_status, kimi_auth_status, muse_auth_status,
+    opencode_auth_status, vibe_api_key_available,
 };
 use super::fail;
 
@@ -55,6 +57,48 @@ fn detect_setup_providers() -> Vec<SetupProvider> {
             source: resolved.source,
         });
     }
+    if let Ok(resolved) = rucher_providers::resolve_claude_command(None) {
+        detected.push(SetupProvider {
+            id: "claude",
+            program: resolved.program,
+            source: resolved.source,
+        });
+    }
+    if let Ok(resolved) = rucher_providers::resolve_deepseek_command(None) {
+        detected.push(SetupProvider {
+            id: "deepseek",
+            program: resolved.program,
+            source: resolved.source,
+        });
+    }
+    if let Ok(resolved) = rucher_providers::resolve_grok_command(None) {
+        detected.push(SetupProvider {
+            id: "grok",
+            program: resolved.program,
+            source: resolved.source,
+        });
+    }
+    if let Ok(resolved) = rucher_providers::resolve_kimi_command(None) {
+        detected.push(SetupProvider {
+            id: "kimi",
+            program: resolved.program,
+            source: resolved.source,
+        });
+    }
+    if let Ok(resolved) = rucher_providers::resolve_muse_command(None) {
+        detected.push(SetupProvider {
+            id: "muse",
+            program: resolved.program,
+            source: resolved.source,
+        });
+    }
+    if let Ok(resolved) = rucher_providers::resolve_copilot_command(None) {
+        detected.push(SetupProvider {
+            id: "copilot",
+            program: resolved.program,
+            source: resolved.source,
+        });
+    }
     detected
 }
 
@@ -71,6 +115,12 @@ pub(super) fn setup_config_toml(ids: &[&str]) -> String {
             "opencode" => ("opencode", "OpenCode"),
             "vibe" => ("vibe", "Mistral Vibe (vibe-acp)"),
             "antigravity" => ("antigravity", "Google Antigravity (agy acp)"),
+            "claude" => ("claude", "Claude CLI"),
+            "deepseek" => ("deepseek", "DeepSeek Harness (dsh --profile acp)"),
+            "grok" => ("grok", "Grok Build (grok agent stdio)"),
+            "kimi" => ("kimi", "Kimi Code (kimi acp)"),
+            "muse" => ("muse", "Muse Code (muse acp)"),
+            "copilot" => ("copilot", "GitHub Copilot (copilot --acp --stdio)"),
             other => (other, other),
         };
         output.push_str(&format!(
@@ -140,7 +190,9 @@ fn write_config_atomic(path: &Path, content: &str) -> Result<(), Box<dyn Error>>
 pub(super) fn cmd_setup(args: SetupArgs) -> Result<(), Box<dyn Error>> {
     let detected = detect_setup_providers();
     if detected.is_empty() {
-        println!("Aucun agent détecté (Codex CLI, OpenCode, Mistral Vibe, Google Antigravity).");
+        println!(
+            "Aucun agent détecté (Codex CLI, OpenCode, Mistral Vibe, Google Antigravity, Claude CLI, DeepSeek Harness, Grok Build, Kimi Code, Muse Code, GitHub Copilot)."
+        );
         println!("Rien n'a été écrit.");
         println!("\nInstallez au moins un agent, puis relancez `rucher setup` :");
         println!("  - Codex CLI : installer Codex CLI (npm install -g @openai/codex)");
@@ -148,6 +200,24 @@ pub(super) fn cmd_setup(args: SetupArgs) -> Result<(), Box<dyn Error>> {
         println!("  - Mistral Vibe : uv tool install mistral-vibe");
         println!(
             "  - Google Antigravity : irm https://antigravity.google/cli/install.ps1 | iex (Windows) ou curl -fsSL https://antigravity.google/cli/install.sh | bash"
+        );
+        println!(
+            "  - Claude CLI : npm install -g @agentclientprotocol/claude-agent-acp (adaptateur ACP ; Claude CLI requis, auth `claude auth login`)"
+        );
+        println!(
+            "  - DeepSeek Harness : npm install -g @deepseek-ai/dsh (profil ACP `dsh --profile acp` ; auth `DEEPSEEK_API_KEY` ou fournisseur configuré via `dsh web`)"
+        );
+        println!(
+            "  - Grok Build : curl -fsSL https://x.ai/cli/install.sh | bash (macOS/Linux), irm https://x.ai/cli/install.ps1 | iex (Windows PowerShell) ou npm install -g @xai-official/grok (ACP `grok agent stdio` ; auth `grok login` ou `XAI_API_KEY`)"
+        );
+        println!(
+            "  - Kimi Code : curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash, irm https://code.kimi.com/kimi-code/install.ps1 | iex (Windows PowerShell, Git for Windows requis) ou npm install -g @moonshot-ai/kimi-code (ACP `kimi acp` ; auth `kimi login`)"
+        );
+        println!(
+            "  - Muse Code (Meta) : curl -fsSL https://dev.meta.ai/install.sh | bash (macOS/Linux), irm https://dev.meta.ai/install.ps1 | iex (Windows PowerShell) (ACP `muse acp` ; auth `muse login`)"
+        );
+        println!(
+            "  - GitHub Copilot : npm install -g @github/copilot (Node 22+), winget install GitHub.Copilot (Windows) ou brew install --cask copilot-cli (ACP `copilot --acp --stdio` ; auth `copilot login`)"
         );
         return Ok(());
     }
@@ -236,6 +306,127 @@ fn print_setup_next_steps(detected: &[SetupProvider]) {
                 println!(
                     "    Mode Auto : repli sur default (approbations demandées) si le sandbox OS n'est pas disponible ; FullAccess requiert args = [\"acp\", \"--dangerously-skip-permissions\"]."
                 );
+            }
+            "claude" => {
+                let (auth, suggestion) = claude_auth_status(None);
+                match auth {
+                    Some(report) if report.status == "ok" => {
+                        println!("  - Claude CLI : {}.", report.detail);
+                    }
+                    Some(report) => {
+                        println!("  - Claude CLI : {}.", report.detail);
+                        if let Some(suggestion) = suggestion {
+                            println!("    {suggestion}");
+                        } else {
+                            println!(
+                                "    Se connecter avec `claude auth login` (ou définir ANTHROPIC_API_KEY)."
+                            );
+                        }
+                    }
+                    None => println!("  - Claude CLI : détecté."),
+                }
+            }
+            "deepseek" => {
+                let (auth, suggestion) = deepseek_auth_status(None);
+                match auth {
+                    Some(report) if report.status == "ok" => {
+                        println!("  - DeepSeek Harness : {}.", report.detail);
+                    }
+                    Some(report) => {
+                        println!("  - DeepSeek Harness : {}.", report.detail);
+                        if let Some(suggestion) = suggestion {
+                            println!("    {suggestion}");
+                        } else {
+                            println!(
+                                "    Définir `DEEPSEEK_API_KEY` (environnement du serveur ou `~/.dsh/.env`) ou configurer un fournisseur via `dsh web` (Settings → Models)."
+                            );
+                        }
+                    }
+                    None => println!("  - DeepSeek Harness : détecté."),
+                }
+                println!(
+                    "    Le profil `acp` (`dsh --profile acp`) utilise le fournisseur/modèle configuré côté DSH."
+                );
+            }
+            "grok" => {
+                let (auth, suggestion) = grok_auth_status(None);
+                match auth {
+                    Some(report) if report.status == "ok" => {
+                        println!("  - Grok Build : {}.", report.detail);
+                    }
+                    Some(report) => {
+                        println!("  - Grok Build : {}.", report.detail);
+                        if let Some(suggestion) = suggestion {
+                            println!("    {suggestion}");
+                        } else {
+                            println!(
+                                "    Se connecter avec `grok login` (ou `grok login --device-auth` en SSH/headless) ou définir XAI_API_KEY."
+                            );
+                        }
+                    }
+                    None => println!("  - Grok Build : détecté."),
+                }
+                println!(
+                    "    Mode FullAccess : opt-in via args (ex. args = [\"agent\", \"--always-approve\", \"stdio\"])."
+                );
+            }
+            "kimi" => {
+                let (auth, suggestion) = kimi_auth_status(None);
+                match auth {
+                    Some(report) if report.status == "ok" => {
+                        println!("  - Kimi Code : {}.", report.detail);
+                    }
+                    Some(report) => {
+                        println!("  - Kimi Code : {}.", report.detail);
+                        if let Some(suggestion) = suggestion {
+                            println!("    {suggestion}");
+                        } else {
+                            println!("    Se connecter avec `kimi login` dans un terminal.");
+                        }
+                    }
+                    None => println!("  - Kimi Code : détecté."),
+                }
+            }
+            "muse" => {
+                let (auth, suggestion) = muse_auth_status(None);
+                match auth {
+                    Some(report) if report.status == "ok" => {
+                        println!("  - Muse Code : {}.", report.detail);
+                    }
+                    Some(report) => {
+                        println!("  - Muse Code : {}.", report.detail);
+                        if let Some(suggestion) = suggestion {
+                            println!("    {suggestion}");
+                        } else {
+                            println!(
+                                "    Se connecter avec `muse login` dans un terminal (ou définir META_API_KEY)."
+                            );
+                        }
+                    }
+                    None => println!("  - Muse Code : détecté."),
+                }
+                println!(
+                    "    Modes exposés : Auto (onRequest) et FullAccess (allowAll) uniquement."
+                );
+            }
+            "copilot" => {
+                let (auth, suggestion) = copilot_auth_status(None);
+                match auth {
+                    Some(report) if report.status == "ok" => {
+                        println!("  - GitHub Copilot : {}.", report.detail);
+                    }
+                    Some(report) => {
+                        println!("  - GitHub Copilot : {}.", report.detail);
+                        if let Some(suggestion) = suggestion {
+                            println!("    {suggestion}");
+                        } else {
+                            println!(
+                                "    Se connecter avec `copilot login` (ou définir COPILOT_GITHUB_TOKEN)."
+                            );
+                        }
+                    }
+                    None => println!("  - GitHub Copilot : détecté."),
+                }
             }
             other => println!("  - {other} : détecté."),
         }

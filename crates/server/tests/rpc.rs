@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,8 +13,8 @@ use rucher_providers::{
     ProviderRegistry, ProviderSession, StartSessionParams, TurnPrompt,
 };
 use rucher_server::{
-    AppState, AuthState, EffectWorker, Orchestrator, ProviderRuntime, Scopes, VcsExecutor,
-    WorkerConfig, serve,
+    AppState, AuthState, EffectWorker, Orchestrator, ProviderRuntime, Scopes, SharedRegistry,
+    VcsExecutor, WorkerConfig, serve,
 };
 use rucher_store::Store;
 use rucher_vcs::Vcs;
@@ -140,6 +140,19 @@ async fn start_server() -> TestServer {
 }
 
 async fn start_server_with_registry(registry: ProviderRegistry) -> TestServer {
+    start_server_inner(registry, None).await
+}
+
+/// Serveur de test avec un `config.toml` temporaire explicite : les tests
+/// `config.get`/`config.update` ne touchent jamais le vrai fichier utilisateur.
+async fn start_server_with_config(registry: ProviderRegistry, config_path: PathBuf) -> TestServer {
+    start_server_inner(registry, Some(config_path)).await
+}
+
+async fn start_server_inner(
+    registry: ProviderRegistry,
+    config_path: Option<PathBuf>,
+) -> TestServer {
     let data = TempDir::new().unwrap();
     let repo = TempDir::new().unwrap();
     git(repo.path(), &["init", "-q"]);
@@ -153,7 +166,9 @@ async fn start_server_with_registry(registry: ProviderRegistry) -> TestServer {
     git(repo.path(), &["commit", "-q", "-m", "init"]);
 
     let store = Store::open(data.path().join("rucher.db")).unwrap();
-    let registry = Arc::new(registry);
+    // Un seul registre partageable pour le runtime, le VCS et l'état HTTP :
+    // `config.update` doit être visible par les trois à chaud.
+    let registry = SharedRegistry::new(Arc::new(registry));
     let vcs = Arc::new(Vcs::new(data.path().join("worktrees")));
     let orchestrator = Orchestrator::start(store.clone()).await.unwrap();
     let provider_runtime = Arc::new(ProviderRuntime::new(
@@ -189,13 +204,11 @@ async fn start_server_with_registry(registry: ProviderRegistry) -> TestServer {
 
     let (auth_inner, admin_token) = AuthState::new().unwrap();
     let auth = Arc::new(auth_inner);
-    let state = Arc::new(AppState::new(
-        orchestrator,
-        store,
-        vcs,
-        registry,
-        auth.clone(),
-    ));
+    let mut state_builder = AppState::new(orchestrator, store, vcs, registry, auth.clone());
+    if let Some(config_path) = config_path {
+        state_builder = state_builder.with_config_path(config_path);
+    }
+    let state = Arc::new(state_builder);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let serve_state = state.clone();
@@ -618,6 +631,7 @@ async fn rpc_scopes_are_enforced_for_every_known_method() {
         "fs.search",
         "terminal.list",
         "settings.get",
+        "config.get",
         "activity.list",
     ];
     const OPERATE_METHODS: &[&str] = &[
@@ -649,6 +663,7 @@ async fn rpc_scopes_are_enforced_for_every_known_method() {
         "terminal.resize",
         "terminal.close",
         "settings.update",
+        "config.update",
         "agent.restartSession",
         "attachment.upload",
     ];
@@ -762,6 +777,283 @@ async fn agent_list_returns_builtin_catalog() {
     assert_eq!(agents[1]["runtimeMode"], "readOnly");
     assert_eq!(agents[3]["runtimeMode"], "auto");
     assert!(agents[1..].iter().all(|agent| agent["delegates"] == false));
+}
+
+#[tokio::test]
+async fn config_get_missing_file_returns_known_providers_and_builtin_agents() {
+    let config_dir = TempDir::new().unwrap();
+    let config_path = config_dir.path().join("config.toml");
+    let server = start_server_with_config(ProviderRegistry::with_fake_echo(), config_path).await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
+        .await
+        .unwrap();
+
+    let result = ws.call("config.get", json!({})).await.unwrap();
+    assert_eq!(result["exists"], false);
+    assert!(
+        result.get("parseError").is_none_or(|value| value.is_null()),
+        "parseError doit être absent sur un fichier absent: {result}"
+    );
+    let providers = result["providers"].as_array().unwrap();
+    let ids: Vec<&str> = providers
+        .iter()
+        .map(|provider| provider["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "codex",
+            "opencode",
+            "vibe",
+            "antigravity",
+            "claude",
+            "deepseek",
+            "grok",
+            "kimi",
+            "muse",
+            "copilot"
+        ]
+    );
+    let claude = providers
+        .iter()
+        .find(|provider| provider["id"] == "claude")
+        .expect("provider claude dans le snapshot");
+    assert_eq!(claude["label"], "Claude CLI");
+    assert_eq!(claude["description"], "Claude Agent ACP (claude-agent-acp)");
+    let deepseek = providers
+        .iter()
+        .find(|provider| provider["id"] == "deepseek")
+        .expect("provider deepseek dans le snapshot");
+    assert_eq!(deepseek["label"], "DeepSeek Harness");
+    assert_eq!(
+        deepseek["description"],
+        "DeepSeek Harness ACP (dsh --profile acp)"
+    );
+    assert_eq!(deepseek["defaultArgs"], json!(["--profile", "acp"]));
+    let grok = providers
+        .iter()
+        .find(|provider| provider["id"] == "grok")
+        .expect("provider grok dans le snapshot");
+    assert_eq!(grok["label"], "Grok Build");
+    assert_eq!(grok["description"], "Grok Build ACP (grok agent stdio)");
+    assert_eq!(grok["defaultArgs"], json!(["agent", "stdio"]));
+    let kimi = providers
+        .iter()
+        .find(|provider| provider["id"] == "kimi")
+        .expect("provider kimi dans le snapshot");
+    assert_eq!(kimi["label"], "Kimi Code");
+    assert_eq!(kimi["description"], "Kimi Code CLI ACP (kimi acp)");
+    assert_eq!(kimi["defaultArgs"], json!(["acp"]));
+    let muse = providers
+        .iter()
+        .find(|provider| provider["id"] == "muse")
+        .expect("provider muse dans le snapshot");
+    assert_eq!(muse["label"], "Muse Code");
+    assert_eq!(muse["description"], "Muse Code ACP (muse acp)");
+    assert_eq!(muse["defaultArgs"], json!(["acp"]));
+    let copilot = providers
+        .iter()
+        .find(|provider| provider["id"] == "copilot")
+        .expect("provider copilot dans le snapshot");
+    assert_eq!(copilot["label"], "GitHub Copilot");
+    assert_eq!(
+        copilot["description"],
+        "GitHub Copilot CLI ACP (copilot --acp --stdio)"
+    );
+    assert_eq!(copilot["defaultArgs"], json!(["--acp", "--stdio"]));
+    assert!(
+        providers
+            .iter()
+            .all(|provider| provider["enabled"] == false),
+        "providers connus désactivés sans fichier: {providers:?}"
+    );
+    let agents = result["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 10);
+    assert!(agents.iter().all(|agent| agent["builtIn"] == true));
+    assert!(agents.iter().all(|agent| agent["enabled"] == true));
+    assert_eq!(agents[0]["id"], "orchestrator");
+    assert_eq!(agents[3]["id"], "coder");
+}
+
+#[tokio::test]
+async fn config_update_preserves_other_sections_and_reloads_registry() {
+    let config_dir = TempDir::new().unwrap();
+    let config_path = config_dir.path().join("config.toml");
+    let initial = "[server]\nport = 7878\n\n[notifications]\ndesktop = false\n\n[providers.fake]\nenabled = true\n";
+    std::fs::write(&config_path, initial).unwrap();
+    let server =
+        start_server_with_config(ProviderRegistry::with_fake_echo(), config_path.clone()).await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
+        .await
+        .unwrap();
+
+    let updated = ws
+        .call(
+            "config.update",
+            json!({
+                "providers": [
+                    { "id": "codex", "enabled": false, "command": "codex", "args": ["app-server"] },
+                    { "id": "fake", "enabled": true, "command": "/bin/fake-test", "args": ["--scenario", "x"] }
+                ],
+                "agents": [
+                    { "id": "coder", "providerId": "fake", "modelId": "fake-fast", "modelVariant": "high" }
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["exists"], true);
+    let providers = updated["providers"].as_array().unwrap();
+    let fake = providers
+        .iter()
+        .find(|provider| provider["id"] == "fake")
+        .expect("provider fake dans le snapshot");
+    assert_eq!(fake["enabled"], true);
+    assert_eq!(fake["command"], "/bin/fake-test");
+    assert_eq!(fake["args"], json!(["--scenario", "x"]));
+    assert_eq!(fake["available"], true);
+    let codex = providers
+        .iter()
+        .find(|provider| provider["id"] == "codex")
+        .expect("provider codex dans le snapshot");
+    assert_eq!(codex["enabled"], false);
+    assert_eq!(codex["command"], "codex");
+    assert_eq!(codex["args"], json!(["app-server"]));
+    let coder = updated["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["id"] == "coder")
+        .expect("agent coder dans le snapshot");
+    assert_eq!(coder["providerId"], "fake");
+    assert_eq!(coder["modelId"], "fake-fast");
+    assert_eq!(coder["modelVariant"], "high");
+
+    // Le fichier réécrit conserve les sections non touchées.
+    let written = std::fs::read_to_string(&config_path).unwrap();
+    assert!(written.contains("[server]"), "fichier réécrit:\n{written}");
+    assert!(written.contains("7878"), "fichier réécrit:\n{written}");
+    assert!(
+        written.contains("[notifications]"),
+        "fichier réécrit:\n{written}"
+    );
+    assert!(
+        written.contains("desktop = false"),
+        "fichier réécrit:\n{written}"
+    );
+    assert!(written.contains("fake-test"), "fichier réécrit:\n{written}");
+    assert!(
+        written.contains("[providers.codex]"),
+        "fichier réécrit:\n{written}"
+    );
+    assert!(
+        written.contains("enabled = false"),
+        "fichier réécrit:\n{written}"
+    );
+    assert!(
+        written.contains("[agents.coder]"),
+        "fichier réécrit:\n{written}"
+    );
+    assert!(written.contains("fake-fast"), "fichier réécrit:\n{written}");
+    assert!(written.contains("high"), "fichier réécrit:\n{written}");
+
+    // Rechargement à chaud : agent.list reflète immédiatement la mise à jour.
+    let listed = ws.call("agent.list", json!({})).await.unwrap();
+    let listed_coder = listed["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["id"] == "coder")
+        .expect("coder dans agent.list");
+    assert_eq!(listed_coder["providerId"], "fake");
+    assert_eq!(listed_coder["modelId"], "fake-fast");
+    assert_eq!(listed_coder["modelVariant"], "high");
+}
+
+#[tokio::test]
+async fn config_update_rejects_unknown_agent_provider_without_writing() {
+    let config_dir = TempDir::new().unwrap();
+    let config_path = config_dir.path().join("config.toml");
+    let initial = "[server]\nport = 7878\n\n[providers.fake]\nenabled = true\n";
+    std::fs::write(&config_path, initial).unwrap();
+    let server =
+        start_server_with_config(ProviderRegistry::with_fake_echo(), config_path.clone()).await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
+        .await
+        .unwrap();
+
+    let error = ws
+        .call(
+            "config.update",
+            json!({
+                "providers": [],
+                "agents": [{ "id": "coder", "providerId": "nope" }]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], -32602, "rejet attendu: {error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("nope"),
+        "message actionnable attendu: {error}"
+    );
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), initial);
+    let listed = ws.call("agent.list", json!({})).await.unwrap();
+    let coder = listed["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["id"] == "coder")
+        .unwrap();
+    assert!(coder.get("providerId").is_none_or(|value| value.is_null()));
+}
+
+#[tokio::test]
+async fn config_invalid_toml_reports_parse_error_and_update_preserves_file() {
+    let config_dir = TempDir::new().unwrap();
+    let config_path = config_dir.path().join("config.toml");
+    let initial = "[providers.codex\n";
+    std::fs::write(&config_path, initial).unwrap();
+    let server =
+        start_server_with_config(ProviderRegistry::with_fake_echo(), config_path.clone()).await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
+        .await
+        .unwrap();
+
+    let result = ws.call("config.get", json!({})).await.unwrap();
+    assert_eq!(result["exists"], true);
+    assert!(
+        result["parseError"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()),
+        "parseError attendu: {result}"
+    );
+    let providers = result["providers"].as_array().unwrap();
+    assert!(
+        providers.iter().any(|provider| provider["id"] == "codex"),
+        "providers connus par défaut: {providers:?}"
+    );
+    assert_eq!(result["agents"].as_array().unwrap().len(), 10);
+
+    let error = ws
+        .call(
+            "config.update",
+            json!({
+                "providers": [{ "id": "codex", "enabled": true }],
+                "agents": []
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], -32602, "rejet attendu: {error}");
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), initial);
 }
 
 #[tokio::test]

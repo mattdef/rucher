@@ -19,7 +19,10 @@ use super::support::env_gemini_api_key_present;
 use super::{
     AGY_DISABLE_AUTO_UPDATE_ENV, ANTIGRAVITY_BYPASS_PERMISSION_MODES,
     ANTIGRAVITY_CATALOG_PROBE_TIMEOUT, ANTIGRAVITY_PERMISSION_MODES, AcpFlavor,
-    CATALOG_PROBE_TIMEOUT, CATALOG_TTL, DEFAULT_ACP_PERMISSION_MODES,
+    CATALOG_PROBE_TIMEOUT, CATALOG_TTL, CLAUDE_BYPASS_PERMISSION_MODES, CLAUDE_PERMISSION_MODES,
+    COPILOT_PERMISSION_MODES, DEEPSEEK_PERMISSION_MODES, DEFAULT_ACP_PERMISSION_MODES,
+    GROK_BYPASS_PERMISSION_MODES, GROK_PERMISSION_MODES, KIMI_PERMISSION_MODES,
+    MUSE_PERMISSION_MODES,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -159,6 +162,229 @@ impl AcpProvider {
         provider
     }
 
+    /// Provider Claude CLI (`claude-agent-acp`, adaptateur ACP officiel
+    /// `@agentclientprotocol/claude-agent-acp`).
+    ///
+    /// Claude Code CLI n'a pas de mode ACP natif : l'adaptateur externe parle
+    /// ACP à Rucher. Aucun argument par défaut n'est ajouté.
+    ///
+    /// Modes exposés en repli sûr : `ReadOnly` → `plan`, `AutoAcceptEdits` →
+    /// `acceptEdits`, `Auto` → `default`. `FullAccess` n'est proposé que si
+    /// `--dangerously-skip-permissions` figure explicitement dans `args`
+    /// (même logique de repli sûr qu'Antigravity : le flag process reste
+    /// l'opt-in, jamais un repli permissif silencieux).
+    pub fn claude(command: impl Into<String>, args: Vec<String>) -> Self {
+        let bypass_permissions = args
+            .iter()
+            .any(|arg| arg == "--dangerously-skip-permissions");
+        Self::with_profile(
+            AcpProfile {
+                flavor: AcpFlavor::Claude,
+                resume: true,
+                dynamic_models: true,
+                permission_modes: if bypass_permissions {
+                    CLAUDE_BYPASS_PERMISSION_MODES
+                } else {
+                    CLAUDE_PERMISSION_MODES
+                },
+                subagents: true,
+            },
+            "claude",
+            "Claude CLI",
+            "claude",
+            command,
+            args,
+            Vec::new(),
+        )
+    }
+
+    /// Provider DeepSeek Harness (`dsh --profile acp`, harnais officiel
+    /// DeepSeek, package npm `@deepseek-ai/dsh`).
+    ///
+    /// `args` vide → `["--profile", "acp"]` ; un `args` explicite remplace le
+    /// défaut et est utilisé tel quel.
+    ///
+    /// Particularités du profil ACP officiel :
+    /// - pas de modes ACP (`configOptions` sans `mode`) : seul `Auto` est
+    ///   exposé, les approbations passent par outil
+    ///   (`session/request_permission`, `allow_once`/`reject_once`) ;
+    /// - authentification gérée par le harnais (`authMethods: []` :
+    ///   `DEEPSEEK_API_KEY` ou store `$DSH_HOME/.credentials.yaml`), jamais
+    ///   par un `authenticate` inventé par Rucher ;
+    /// - reprise par `session/resume` (sans replay d'historique), pas de
+    ///   `session/load` ; `session/close` est annoncé et utilisé au shutdown ;
+    /// - catalogue dynamique nécessaire : modèles groupés par provider
+    ///   (valeurs opaques JSON conservées comme ids) et variants
+    ///   `reasoning_effort` (valeur `""` = défaut provider, ignorée).
+    ///
+    /// Le profil ACP officiel n'émet pas `subagent_update` : `subagents: false`.
+    pub fn deepseek(command: impl Into<String>, mut args: Vec<String>) -> Self {
+        if args.is_empty() {
+            args = vec!["--profile".to_owned(), "acp".to_owned()];
+        }
+        Self::with_profile(
+            AcpProfile {
+                flavor: AcpFlavor::DeepSeek,
+                resume: true,
+                dynamic_models: true,
+                permission_modes: DEEPSEEK_PERMISSION_MODES,
+                subagents: false,
+            },
+            "deepseek",
+            "DeepSeek Harness",
+            "deepseek",
+            command,
+            args,
+            Vec::new(),
+        )
+    }
+
+    /// Provider Grok Build (`grok agent stdio`, xAI).
+    ///
+    /// `args` vide → `["agent", "stdio"]` ; un `args` explicite remplace tout
+    /// le défaut (les options `--model`, `--always-approve`/`--yolo`,
+    /// `--permission-mode` se placent après `agent` et avant `stdio`).
+    ///
+    /// Modes exposés en repli sûr : `ReadOnly` → `plan` (exigé),
+    /// `AutoAcceptEdits` → `acceptEdits` (repli `default`/`agent`),
+    /// `Auto` → `default` (repli `ask`/`agent`). `FullAccess` n'est proposé
+    /// que si les args contiennent `--always-approve`, `--yolo` ou
+    /// `--permission-mode=bypassPermissions` (ou la paire `--permission-mode
+    /// bypassPermissions`) : le flag process reste l'opt-in.
+    ///
+    /// L'authentification ACP est obligatoire avant `session/new` : Rucher
+    /// appelle `authenticate` avec `_meta.headless` (méthode forcée via
+    /// `with_auth_method`/`RUCHER_GROK_AUTH_METHOD`, sinon `xai.api_key` si
+    /// `XAI_API_KEY` est définie et annoncée, sinon `cached_token`).
+    pub fn grok(command: impl Into<String>, mut args: Vec<String>) -> Self {
+        if args.is_empty() {
+            args = vec!["agent".to_owned(), "stdio".to_owned()];
+        }
+        let bypass_permissions = grok_args_enable_full_access(&args);
+        Self::with_profile(
+            AcpProfile {
+                flavor: AcpFlavor::Grok,
+                resume: true,
+                dynamic_models: true,
+                permission_modes: if bypass_permissions {
+                    GROK_BYPASS_PERMISSION_MODES
+                } else {
+                    GROK_PERMISSION_MODES
+                },
+                subagents: false,
+            },
+            "grok",
+            "Grok Build",
+            "grok",
+            command,
+            args,
+            Vec::new(),
+        )
+    }
+
+    /// Provider Kimi Code (`kimi acp`, Moonshot).
+    ///
+    /// `args` vide → `["acp"]` ; un `args` explicite remplace le défaut.
+    ///
+    /// Modes exposés : `ReadOnly` → `plan` (exigé), `AutoAcceptEdits` →
+    /// `yolo` (repli `default`), `Auto` → `default` (repli sûr `plan`
+    /// averti), `FullAccess` → `auto` (repli `yolo`) — via l'option `mode`
+    /// des `configOptions` si présente, sinon `session/set_mode`.
+    ///
+    /// L'authentification est terminale (`kimi login`) : Rucher n'appelle
+    /// jamais `authenticate` pour sa méthode `login` (type `terminal`).
+    pub fn kimi(command: impl Into<String>, mut args: Vec<String>) -> Self {
+        if args.is_empty() {
+            args.push("acp".to_owned());
+        }
+        Self::with_profile(
+            AcpProfile {
+                flavor: AcpFlavor::Kimi,
+                resume: true,
+                dynamic_models: true,
+                permission_modes: KIMI_PERMISSION_MODES,
+                subagents: false,
+            },
+            "kimi",
+            "Kimi Code",
+            "kimi",
+            command,
+            args,
+            Vec::new(),
+        )
+    }
+
+    /// Provider Muse Code (`muse acp`, Meta Platforms — produit Meta, pas Amazon).
+    ///
+    /// `args` vide → `["acp"]` ; un `args` explicite remplace le défaut
+    /// (options utiles après `acp` : `--trust-workspace`, `--model`,
+    /// `--no-session-log`, `--disable-request-user-input`, `-c KEY=VALUE` ;
+    /// les flags d'approbation `--yolo`/`--approval-mode` sont refusés côté
+    /// `muse acp`, l'approbation se choisit par mode de session).
+    ///
+    /// Muse n'a ni mode lecture seule/plan ni mode édition spécifique :
+    /// seuls `Auto` (`onRequest`, défaut Muse) et `FullAccess` (`allowAll`,
+    /// exigé — erreur explicite si le mode n'est pas proposé) sont exposés.
+    /// Pas de `session/close` forcé (non annoncé par l'agent).
+    ///
+    /// L'authentification est terminale (`muse login`) : aucune méthode
+    /// `authenticate` agent exploitable n'est appelée automatiquement.
+    pub fn muse(command: impl Into<String>, mut args: Vec<String>) -> Self {
+        if args.is_empty() {
+            args.push("acp".to_owned());
+        }
+        Self::with_profile(
+            AcpProfile {
+                flavor: AcpFlavor::Muse,
+                resume: true,
+                dynamic_models: true,
+                permission_modes: MUSE_PERMISSION_MODES,
+                subagents: false,
+            },
+            "muse",
+            "Muse Code",
+            "muse",
+            command,
+            args,
+            Vec::new(),
+        )
+    }
+
+    /// Provider GitHub Copilot CLI (`copilot --acp --stdio`).
+    ///
+    /// `args` vide → `["--acp", "--stdio"]` (`--stdio` explicite, conforme à
+    /// la doc ; `--acp --port` serait TCP et inutilisable ici) ; un `args`
+    /// explicite remplace le défaut.
+    ///
+    /// Pas de mode édition spécifique : `ReadOnly` → mode `#plan` exigé +
+    /// `allow_all = off`, `Auto` → mode `#agent` + `allow_all = off`,
+    /// `FullAccess` → mode `#agent` + `allow_all = on` (option requise,
+    /// erreur explicite si absente). Les identifiants de modes sont des URLs
+    /// ACP (`…/session-modes#plan|agent|autopilot`) ou leurs formes courtes.
+    ///
+    /// L'authentification passe par `copilot login` / variables d'env
+    /// (`COPILOT_GITHUB_TOKEN`…) : aucun `authenticate` automatique.
+    pub fn copilot(command: impl Into<String>, mut args: Vec<String>) -> Self {
+        if args.is_empty() {
+            args = vec!["--acp".to_owned(), "--stdio".to_owned()];
+        }
+        Self::with_profile(
+            AcpProfile {
+                flavor: AcpFlavor::Copilot,
+                resume: true,
+                dynamic_models: true,
+                permission_modes: COPILOT_PERMISSION_MODES,
+                subagents: false,
+            },
+            "copilot",
+            "GitHub Copilot",
+            "copilot",
+            command,
+            args,
+            Vec::new(),
+        )
+    }
+
     /// Force la méthode `authenticate` ACP appelée après `initialize` (méthode
     /// `agent` non terminale annoncée par l'agent). `None` ou vide = laisser
     /// l'agent utiliser ses credentials en cache.
@@ -229,6 +455,21 @@ impl AcpProvider {
         let command = config.command.clone()?;
         Some(Self::new(command, config.args.clone()))
     }
+}
+
+/// Opt-in explicite `FullAccess` Grok Build dans les args de démarrage :
+/// `--always-approve`, `--yolo`, `--permission-mode=bypassPermissions` ou la
+/// paire `--permission-mode bypassPermissions`.
+fn grok_args_enable_full_access(args: &[String]) -> bool {
+    args.iter().enumerate().any(|(index, arg)| {
+        arg == "--always-approve"
+            || arg == "--yolo"
+            || arg.strip_prefix("--permission-mode=") == Some("bypassPermissions")
+            || (arg == "--permission-mode"
+                && args
+                    .get(index + 1)
+                    .is_some_and(|next| next == "bypassPermissions"))
+    })
 }
 
 fn apply_image_capability(models: &mut [ModelInfo], capability: Option<bool>) {

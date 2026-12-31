@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::delegation::parse_delegations;
+use crate::registry::SharedRegistry;
 use crate::{EffectError, EffectExecutor, Orchestrator, OrchestratorError, now_ms};
 
 type SessionKey = (ThreadId, RunId);
@@ -71,16 +72,20 @@ struct ActiveRun {
 /// Les effets VCS (`CaptureCheckpoint`, `Rollback`) sont ignorés ici : ils sont
 /// traités par l'exécuteur VCS.
 pub struct ProviderRuntime {
-    registry: Arc<ProviderRegistry>,
+    registry: SharedRegistry,
     orchestrator: Orchestrator,
     store: Store,
     sessions: Arc<Mutex<HashMap<SessionKey, Arc<ActiveRun>>>>,
 }
 
 impl ProviderRuntime {
-    pub fn new(registry: Arc<ProviderRegistry>, orchestrator: Orchestrator, store: Store) -> Self {
+    pub fn new(
+        registry: impl Into<SharedRegistry>,
+        orchestrator: Orchestrator,
+        store: Store,
+    ) -> Self {
         Self {
-            registry,
+            registry: registry.into(),
             orchestrator,
             store,
             sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -390,7 +395,7 @@ impl ProviderRuntime {
         let key = (thread_id, run_id);
         crate::lock_mutex(&self.sessions).insert(key, Arc::clone(&active));
         let handle = tokio::spawn(run_supervisor(SupervisorParams {
-            registry: Arc::clone(&self.registry),
+            registry: self.registry.current(),
             orchestrator: self.orchestrator.clone(),
             store: self.store.clone(),
             sessions: Arc::clone(&self.sessions),

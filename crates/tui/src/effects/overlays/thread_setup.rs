@@ -39,7 +39,7 @@ pub(super) async fn handle_add_project_key(app: &mut App, key: KeyEvent, client:
                         } else {
                             app.overlay = Overlay::None;
                             app.error(
-                                "Aucun provider actif : configurez config.toml puis relancez rucher serve",
+                                "Aucun provider actif : lancez /setup pour configurer les providers",
                             );
                         }
                         app.open_new_thread_after_project = false;

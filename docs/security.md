@@ -52,3 +52,148 @@ TLS intégré, OAuth/MCP, multi-utilisateur, isolation sandbox des agents, chiff
   (200 lignes, 512 caractères).
 - Une méthode d'authentification `type: "terminal"` n'est jamais passée à `authenticate` ;
   Rucher n'annonce pas `clientCapabilities.auth.terminal`.
+
+## Claude CLI (`claude-agent-acp`)
+
+- Le provider `claude` lance l'adaptateur officiel **`claude-agent-acp`**
+  (`@agentclientprotocol/claude-agent-acp`) en processus enfant ACP v1 sur stdio
+  (Claude Code CLI n'a pas de mode ACP natif ; l'ancien nom `claude-code-acp` est
+  toléré en fallback de résolution), avec les droits de l'utilisateur OS comme les
+  autres agents — Rucher n'ajoute pas de sandbox.
+- **Auth gérée par Claude CLI** : Rucher ne copie ni ne stocke les jetons Claude.
+  Les variables d'environnement de l'utilisateur (`ANTHROPIC_API_KEY`,
+  `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CONFIG_DIR`,
+  `CLAUDE_CODE_EXECUTABLE`) sont héritées par le processus enfant et ne sont
+  **jamais journalisées** ; la sonde `rucher doctor`/`rucher setup` teste seulement
+  leur présence (non vide) puis exécute `claude auth status` borné à 5 s, sans
+  jamais lire ni logger de secret.
+- **`--dangerously-skip-permissions`** (opt-in explicite dans
+  `[providers.claude] args`) contourne les demandes d'approbation de Claude et
+  expose `FullAccess` (`bypassPermissions`) : à réserver à un environnement
+  jetable. Par défaut, `FullAccess` n'est pas proposé et `ReadOnly` exige le mode
+  `plan` (échec explicite sinon, jamais un repli permissif silencieux).
+- Les erreurs stderr du processus enfant restent bornées par l'anneau commun
+  (200 lignes, 512 caractères).
+
+## DeepSeek Harness (`dsh --profile acp`)
+
+- Le provider `deepseek` lance le harnais CLI officiel **DeepSeek Harness**
+  (`dsh --profile acp`, package `@deepseek-ai/dsh`) en processus enfant ACP v1
+  sur stdio, avec les droits de l'utilisateur OS comme les autres agents —
+  Rucher n'ajoute pas de sandbox. `stdout` est réservé au protocole ACP ;
+  `stderr` reste borné par l'anneau commun (200 lignes, 512 caractères).
+- **Aucun credential copié ni stocké par Rucher** : l'authentification est
+  gérée par le harnais (`authMethods: []`, aucun `authenticate` émis par
+  Rucher). `DEEPSEEK_API_KEY` et `DSH_HOME` sont héritées de l'environnement
+  du serveur si elles y sont définies et ne sont **jamais journalisées**.
+- La sonde `rucher doctor`/`rucher setup` ne teste que la présence : variable
+  `DEEPSEEK_API_KEY` non vide, clé non vide dans `$DSH_HOME/.env`
+  (`~/.dsh/.env` par défaut — seule la clé booléenne est examinée), ou
+  `$DSH_HOME/.credentials.yaml` non vide (`metadata.len() > 0` uniquement,
+  contenu jamais lu ni journalisé).
+- **Modes** : DSH n'expose aucun mode ACP ; seul `Auto` est annoncé et les
+  approbations passent par `session/request_permission`. La variable
+  `DSH_PERMISSION_MODE` du harnais (défaut `workspace-write`) reste hors de
+  l'interface Rucher : `DSH_PERMISSION_MODE=danger-full-access` désactive
+  les approbations côté DSH — à réserver à un environnement contrôlé,
+  jamais posé par Rucher lui-même.
+
+## Grok Build (`grok agent stdio`)
+
+- Le provider `grok` lance le CLI officiel **Grok Build** (`grok agent stdio`,
+  xAI) en processus enfant ACP v1 sur stdio, avec les droits de
+  l'utilisateur OS comme les autres agents — Rucher n'ajoute pas de sandbox.
+- **Auth sans lecture de secret côté Rucher** : `XAI_API_KEY` n'est utilisée
+  que si elle est déjà présente dans l'environnement du serveur (héritée par
+  le processus enfant, jamais écrite dans les requêtes JSON-RPC ni
+  journalisée ; le seul signal transmis est le choix de la méthode
+  `authenticate`, toujours avec `_meta: { "headless": true }`).
+  `RUCHER_GROK_AUTH_METHOD` ne contient qu'un identifiant de méthode
+  (`xai.api_key`, `cached_token`…), jamais de secret. La sonde
+  `rucher doctor`/`setup` teste seulement la présence : `XAI_API_KEY` non
+  vide, ou `$GROK_HOME/auth.json` non vide (`metadata.len() > 0` uniquement,
+  contenu jamais lu ni journalisé).
+- **`--always-approve` / `--yolo` / `--permission-mode=bypassPermissions`**
+  (opt-in explicite dans `[providers.grok] args`) contourne les demandes
+  d'approbation de Grok et expose `FullAccess` (`bypassPermissions`) : à
+  réserver à un environnement jetable. Par défaut, `FullAccess` n'est pas
+  proposé et `ReadOnly` exige le mode `plan` (échec explicite sinon, jamais
+  un repli permissif silencieux).
+- Les erreurs stderr du processus enfant restent bornées par l'anneau commun
+  (200 lignes, 512 caractères).
+
+## Kimi Code (`kimi acp`)
+
+- Le provider `kimi` lance le CLI officiel **Kimi Code** (`kimi acp`,
+  Moonshot) en processus enfant ACP v1 sur stdio, avec les droits de
+  l'utilisateur OS comme les autres agents — Rucher n'ajoute pas de sandbox.
+- **Aucun credential copié ni stocké par Rucher** : la méthode d'auth
+  annoncée est de type `terminal` (`kimi login` au terminal, OAuth device
+  flow) et n'est jamais passée à `authenticate`. Les variables
+  d'environnement `KIMI_MODEL_NAME` / `KIMI_MODEL_API_KEY` et
+  `KIMI_CODE_HOME` sont héritées de l'environnement du serveur si elles y
+  sont définies et ne sont **jamais journalisées** ; `KIMI_API_KEY` seul
+  (ignoré par la CLI actuelle) n'est jamais présenté comme suffisant.
+- La sonde `rucher doctor`/`setup` ne teste que la présence : paire
+  `KIMI_MODEL_NAME` + `KIMI_MODEL_API_KEY` non vides, au moins un `.json`
+  non vide dans `$KIMI_CODE_HOME/credentials/` (taille uniquement, contenu
+  jamais lu ni journalisé), ou au moins un `[providers.*]` avec
+  `api_key`/`api_key_env` non vide dans `$KIMI_CODE_HOME/config.toml`
+  (parsé en TOML, valeurs jamais journalisées ni affichées).
+- **Modes** : les quatre modes Rucher sont exposés (`ReadOnly → plan`
+  exigé, `AutoAcceptEdits → yolo`, `Auto → default`, `FullAccess → auto`) —
+  `auto` approuve automatiquement les opérations sensibles côté Kimi : à
+  réserver aux environnements où ce niveau d'autonomie est voulu.
+- Les erreurs stderr du processus enfant restent bornées par l'anneau commun
+  (200 lignes, 512 caractères).
+
+## Muse Code (`muse acp`, Meta)
+
+- Le provider `muse` lance le CLI officiel **Muse Code** (Meta Platforms —
+  produit Meta, pas Amazon) `muse acp` en processus enfant ACP v1 sur
+  stdio, avec les droits de l'utilisateur OS comme les autres agents —
+  Rucher n'ajoute pas de sandbox.
+- **Aucun credential copié ni stocké par Rucher** : l'authentification est
+  gérée par le CLI (`muse login` au terminal, méthode ACP à elicitation URL
+  non supportée par Rucher — aucun `authenticate` automatique émis).
+  `META_API_KEY`, `MUSE_AUTH_PATH`, `MUSE_INSTALL_DIR` et `XDG_CONFIG_HOME`
+  sont héritées de l'environnement du serveur si elles y sont définies et ne
+  sont **jamais journalisées**.
+- La sonde `rucher doctor`/`setup` ne teste que la présence :
+  `META_API_KEY` non vide, ou `~/.config/muse/auth.json` (ordre :
+  `MUSE_AUTH_PATH`, `XDG_CONFIG_HOME/muse/auth.json`, `HOME/.config/muse/auth.json`)
+  dont l'objet `providers` est non vide (JSON parsé en booléen — après
+  `muse logout` le fichier subsiste mais `providers` est vidé — valeurs
+  jamais journalisées).
+- **Modes** : seuls `Auto` (`onRequest`) et `FullAccess` (`allowAll`) sont
+  exposés ; `allowAll` désactive les demandes d'approbation côté Muse : à
+  réserver à un environnement jetable. Aucun mode lecture seule n'existe —
+  ne pas confondre un thread `Auto` avec une garantie read-only.
+- Les erreurs stderr du processus enfant restent bornées par l'anneau commun
+  (200 lignes, 512 caractères).
+
+## GitHub Copilot (`copilot --acp --stdio`)
+
+- Le provider `copilot` lance le CLI officiel **GitHub Copilot**
+  (`copilot --acp --stdio`) en processus enfant ACP v1 sur stdio, avec les
+  droits de l'utilisateur OS comme les autres agents — Rucher n'ajoute pas
+  de sandbox.
+- **Aucun credential copié ni stocké par Rucher** : l'authentification est
+  gérée par le CLI (`copilot login`, keychain OS ou `~/.copilot/config.json` ;
+  aucun `authenticate` automatique émis). `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`,
+  `GITHUB_TOKEN` et `COPILOT_HOME` sont héritées de l'environnement du
+  serveur si elles y sont définies et ne sont **jamais journalisées** — la
+  sonde ne rapporte que le nom de la variable présente, jamais sa valeur.
+  Seuls les PAT fine-grained (`github_pat_`) et jetons `gho_`/`ghu_` sont
+  supportés par GitHub : les PAT classiques `ghp_` sont refusés et ne
+  doivent pas être présentés comme une voie d'auth valide.
+- La sonde `rucher doctor`/`setup` ne teste que la présence : variable de
+  jeton non vide, ou login attesté dans `$COPILOT_HOME/config.json` /
+  `~/.copilot/config.json` (`loggedInUsers` non vide ou `copilot_tokens`
+  non vide, JSON parsé en booléen, valeurs jamais journalisées).
+- **Modes** : `FullAccess` = mode `#agent` + `allow_all = on` désactive les
+  demandes d'approbation côté Copilot : à réserver à un environnement
+  jetable. `ReadOnly` exige le mode `#plan` (+ `allow_all = off`, éteint en
+  premier) : erreur explicite sinon, jamais un repli permissif silencieux.
+- Les erreurs stderr du processus enfant restent bornées par l'anneau commun
+  (200 lignes, 512 caractères).

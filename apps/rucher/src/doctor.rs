@@ -332,7 +332,7 @@ async fn build_doctor_report(config_path: &Path) -> Result<DoctorReport, Box<dyn
         }
     } else {
         suggestions.push(format!(
-            "Créer {} avec au moins un provider, par exemple :\n       [providers.codex]\n       enabled = true\n       [providers.opencode]\n       enabled = true\n       [providers.vibe]\n       enabled = true\n       [providers.antigravity]\n       enabled = true",
+            "Créer {} avec au moins un provider, par exemple :\n       [providers.codex]\n       enabled = true\n       [providers.opencode]\n       enabled = true\n       [providers.vibe]\n       enabled = true\n       [providers.antigravity]\n       enabled = true\n       [providers.claude]\n       enabled = true\n       [providers.deepseek]\n       enabled = true\n       [providers.grok]\n       enabled = true\n       [providers.kimi]\n       enabled = true\n       [providers.muse]\n       enabled = true\n       [providers.copilot]\n       enabled = true",
             config_path.display()
         ));
     }
@@ -397,9 +397,94 @@ async fn build_doctor_report(config_path: &Path) -> Result<DoctorReport, Box<dyn
             suggestion,
         });
     }
+    if !providers_config.providers.contains_key("claude")
+        && let Ok(resolved) = rucher_providers::resolve_claude_command(None)
+    {
+        detected_any = true;
+        let suggestion =
+            "[providers.claude] enabled = true pour utiliser Claude CLI détecté.".to_owned();
+        suggestions.push(suggestion.clone());
+        detected_unconfigured.push(DetectedProviderReport {
+            id: "claude".to_owned(),
+            program: resolved.program,
+            source: resolved.source.to_owned(),
+            suggestion,
+        });
+    }
+    if !providers_config.providers.contains_key("deepseek")
+        && let Ok(resolved) = rucher_providers::resolve_deepseek_command(None)
+    {
+        detected_any = true;
+        let suggestion =
+            "[providers.deepseek] enabled = true pour utiliser DeepSeek Harness détecté."
+                .to_owned();
+        suggestions.push(suggestion.clone());
+        detected_unconfigured.push(DetectedProviderReport {
+            id: "deepseek".to_owned(),
+            program: resolved.program,
+            source: resolved.source.to_owned(),
+            suggestion,
+        });
+    }
+    if !providers_config.providers.contains_key("grok")
+        && let Ok(resolved) = rucher_providers::resolve_grok_command(None)
+    {
+        detected_any = true;
+        let suggestion =
+            "[providers.grok] enabled = true pour utiliser Grok Build détecté.".to_owned();
+        suggestions.push(suggestion.clone());
+        detected_unconfigured.push(DetectedProviderReport {
+            id: "grok".to_owned(),
+            program: resolved.program,
+            source: resolved.source.to_owned(),
+            suggestion,
+        });
+    }
+    if !providers_config.providers.contains_key("kimi")
+        && let Ok(resolved) = rucher_providers::resolve_kimi_command(None)
+    {
+        detected_any = true;
+        let suggestion =
+            "[providers.kimi] enabled = true pour utiliser Kimi Code détecté.".to_owned();
+        suggestions.push(suggestion.clone());
+        detected_unconfigured.push(DetectedProviderReport {
+            id: "kimi".to_owned(),
+            program: resolved.program,
+            source: resolved.source.to_owned(),
+            suggestion,
+        });
+    }
+    if !providers_config.providers.contains_key("muse")
+        && let Ok(resolved) = rucher_providers::resolve_muse_command(None)
+    {
+        detected_any = true;
+        let suggestion =
+            "[providers.muse] enabled = true pour utiliser Muse Code détecté.".to_owned();
+        suggestions.push(suggestion.clone());
+        detected_unconfigured.push(DetectedProviderReport {
+            id: "muse".to_owned(),
+            program: resolved.program,
+            source: resolved.source.to_owned(),
+            suggestion,
+        });
+    }
+    if !providers_config.providers.contains_key("copilot")
+        && let Ok(resolved) = rucher_providers::resolve_copilot_command(None)
+    {
+        detected_any = true;
+        let suggestion =
+            "[providers.copilot] enabled = true pour utiliser GitHub Copilot détecté.".to_owned();
+        suggestions.push(suggestion.clone());
+        detected_unconfigured.push(DetectedProviderReport {
+            id: "copilot".to_owned(),
+            program: resolved.program,
+            source: resolved.source.to_owned(),
+            suggestion,
+        });
+    }
     if !detected_any {
         suggestions.push(
-            "Installer un agent (Codex CLI, OpenCode, Mistral Vibe, Google Antigravity) ou activer le provider fake avec RUCHER_FAKE_PROVIDER=1 pour essayer la TUI.".to_owned(),
+            "Installer un agent (Codex CLI, OpenCode, Mistral Vibe, Google Antigravity, Claude CLI, DeepSeek Harness, Grok Build, Kimi Code, Muse Code, GitHub Copilot) ou activer le provider fake avec RUCHER_FAKE_PROVIDER=1 pour essayer la TUI.".to_owned(),
         );
     }
 
@@ -532,6 +617,24 @@ fn unavailable_provider_suggestion(id: &str, detail: Option<&str>) -> String {
         ),
         "antigravity" => format!(
             "Antigravity CLI (agy) introuvable{suffix} : installer avec `irm https://antigravity.google/cli/install.ps1 | iex` (Windows PowerShell) ou `curl -fsSL https://antigravity.google/cli/install.sh | bash` (macOS/Linux), rouvrir un terminal puis vérifier `agy acp --help` (ACP >= 1.5.0) ; ou renseigner [providers.antigravity] command."
+        ),
+        "claude" => format!(
+            "Claude CLI (claude-agent-acp) introuvable{suffix} : installer l'adaptateur ACP officiel avec `npm install -g @agentclientprotocol/claude-agent-acp` (Claude CLI requis en plus, auth `claude auth login`) ; ou renseigner [providers.claude] command."
+        ),
+        "deepseek" => format!(
+            "DeepSeek Harness (dsh) introuvable{suffix} : installer avec `npm install -g @deepseek-ai/dsh`, vérifier `dsh --profile acp --help` ; ou renseigner [providers.deepseek] command."
+        ),
+        "grok" => format!(
+            "Grok Build (grok) introuvable{suffix} : installer avec `curl -fsSL https://x.ai/cli/install.sh | bash` (macOS/Linux), `irm https://x.ai/cli/install.ps1 | iex` (Windows PowerShell) ou `npm install -g @xai-official/grok`, vérifier `grok agent stdio` ; ou renseigner [providers.grok] command."
+        ),
+        "kimi" => format!(
+            "Kimi Code (kimi) introuvable{suffix} : installer avec `curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash`, `irm https://code.kimi.com/kimi-code/install.ps1 | iex` (Windows PowerShell, Git for Windows requis) ou `npm install -g @moonshot-ai/kimi-code`, vérifier `kimi acp` ; ou renseigner [providers.kimi] command."
+        ),
+        "muse" => format!(
+            "Muse Code (muse) introuvable{suffix} : installer avec `curl -fsSL https://dev.meta.ai/install.sh | bash` (macOS/Linux) ou `irm https://dev.meta.ai/install.ps1 | iex` (Windows PowerShell), puis se connecter avec `muse login` et vérifier `muse acp` ; ou renseigner [providers.muse] command."
+        ),
+        "copilot" => format!(
+            "GitHub Copilot (copilot) introuvable{suffix} : installer avec `npm install -g @github/copilot` (Node 22+), `winget install GitHub.Copilot` (Windows) ou `brew install --cask copilot-cli`, puis se connecter avec `copilot login` et vérifier `copilot --acp --stdio` ; ou renseigner [providers.copilot] command."
         ),
         "fake" => format!(
             "Provider fake indisponible{suffix} : vérifier [providers.fake] / RUCHER_FAKE_PROVIDER."

@@ -14,6 +14,7 @@ mod notifications;
 mod orchestrator;
 mod private_fs;
 mod provider_runtime;
+pub mod registry;
 mod server_info;
 mod terminal;
 mod title;
@@ -28,6 +29,7 @@ pub use notifications::{NotificationsConfig, spawn_webhook_dispatcher};
 pub use orchestrator::{Orchestrator, SubmitOutcome};
 pub use private_fs::write_private_file;
 pub use provider_runtime::ProviderRuntime;
+pub use registry::SharedRegistry;
 pub use server_info::{
     InstanceLock, ServerInfo, read_server_info, server_json_path, write_server_info,
 };

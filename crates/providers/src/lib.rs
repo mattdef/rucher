@@ -22,8 +22,11 @@ pub use agents::{
     MAX_DELEGATIONS_PER_ROUND, MAX_SUBAGENT_CONTEXT_CHARS, ResolvedAgentExec,
 };
 pub use binary::{
-    ResolvedCommand, antigravity_install_candidates, find_in_path, resolve_antigravity_command,
-    resolve_codex_command, resolve_opencode_command, resolve_vibe_acp_command,
+    ResolvedCommand, antigravity_install_candidates, copilot_install_candidates, find_in_path,
+    grok_install_candidates, kimi_install_candidates, muse_install_candidates,
+    resolve_antigravity_command, resolve_claude_command, resolve_codex_command,
+    resolve_copilot_command, resolve_deepseek_command, resolve_grok_command, resolve_kimi_command,
+    resolve_muse_command, resolve_opencode_command, resolve_vibe_acp_command,
 };
 pub use codex::CodexProvider;
 pub use error::ProviderError;

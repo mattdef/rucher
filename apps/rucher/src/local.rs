@@ -9,9 +9,9 @@ use rucher_protocol::{Project, ProjectId};
 use rucher_providers::{AgentCatalog, AgentsConfig, ProviderRegistry, ProvidersConfig};
 use rucher_server::{
     AppState, AuthState, EffectWorker, InstanceLock, NotificationsConfig, Orchestrator,
-    ProviderRuntime, ServerInfo, VcsExecutor, WorkerConfig, now_ms, publish_stopping,
-    read_server_info, serve_with_shutdown, server_json_path, spawn_webhook_dispatcher,
-    write_server_info,
+    ProviderRuntime, ServerInfo, SharedRegistry, VcsExecutor, WorkerConfig, now_ms,
+    publish_stopping, read_server_info, serve_with_shutdown, server_json_path,
+    spawn_webhook_dispatcher, write_server_info,
 };
 use rucher_store::{Store, StoreError, database_path, resolve_config_path, resolve_data_dir};
 use rucher_vcs::Vcs;
@@ -99,6 +99,9 @@ async fn start_local_server(
             config_path.display()
         );
     }
+    // Un seul registre partageable, cloné vers le superviseur, l'exécuteur
+    // VCS et l'état HTTP : `config.update` le remplace à chaud pour tous.
+    let shared_registry = SharedRegistry::new(registry);
 
     let store = Store::open(database_path(&data_dir))?;
     let vcs = Arc::new(Vcs::new(data_dir.join("worktrees")));
@@ -106,13 +109,13 @@ async fn start_local_server(
     let webhook_handle =
         spawn_webhook_dispatcher(orchestrator.clone(), store.clone(), notifications_config);
     let runtime = Arc::new(ProviderRuntime::new(
-        registry.clone(),
+        shared_registry.clone(),
         orchestrator.clone(),
         store.clone(),
     ));
     let vcs_executor = Arc::new(
         VcsExecutor::new(vcs.clone(), orchestrator.clone(), store.clone())
-            .with_registry(registry.clone()),
+            .with_registry(shared_registry.clone()),
     );
     let shutdown = CancellationToken::new();
     let provider_worker = Arc::new(EffectWorker::new(
@@ -130,13 +133,16 @@ async fn start_local_server(
     let vcs_handles = vcs_worker.spawn_for(&[rucher_store::Lane::Vcs], shutdown.clone());
 
     let (auth, admin_token) = AuthState::new_persistent(store.clone()).await?;
-    let state = Arc::new(AppState::new(
-        orchestrator.clone(),
-        store,
-        vcs,
-        registry,
-        Arc::new(auth),
-    ));
+    let state = Arc::new(
+        AppState::new(
+            orchestrator.clone(),
+            store,
+            vcs,
+            shared_registry,
+            Arc::new(auth),
+        )
+        .with_config_path(config_path.clone()),
+    );
 
     let listener = match TcpListener::bind((host.as_str(), port)).await {
         Ok(listener) => listener,

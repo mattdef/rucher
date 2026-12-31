@@ -42,6 +42,7 @@ pub async fn run_attach(addr: &str, token: &str) -> Result<(), Box<dyn std::erro
     let startup_dir = std::env::current_dir().ok();
     effects::start(&mut app, &client, startup_dir.as_deref()).await;
     effects::load_settings(&mut app, &client).await;
+    effects::open_setup_if_first_run(&mut app, &client).await;
 
     let reconnect_client = client.clone();
     tokio::spawn(async move {
