@@ -332,7 +332,7 @@ async fn build_doctor_report(config_path: &Path) -> Result<DoctorReport, Box<dyn
         }
     } else {
         suggestions.push(format!(
-            "Créer {} avec au moins un provider, par exemple :\n       [providers.codex]\n       enabled = true\n       [providers.opencode]\n       enabled = true\n       [providers.vibe]\n       enabled = true\n       [providers.antigravity]\n       enabled = true\n       [providers.claude]\n       enabled = true\n       [providers.deepseek]\n       enabled = true\n       [providers.grok]\n       enabled = true\n       [providers.kimi]\n       enabled = true\n       [providers.muse]\n       enabled = true\n       [providers.copilot]\n       enabled = true",
+            "Créer {} avec au moins un provider, par exemple :\n       [providers.codex]\n       enabled = true\n       [providers.opencode]\n       enabled = true\n       [providers.vibe]\n       enabled = true\n       [providers.antigravity]\n       enabled = true\n       [providers.claude]\n       enabled = true\n       [providers.deepseek]\n       enabled = true\n       [providers.grok]\n       enabled = true\n       [providers.kimi]\n       enabled = true\n       [providers.muse]\n       enabled = true\n       [providers.copilot]\n       enabled = true\n       [providers.zcode]\n       enabled = true",
             config_path.display()
         ));
     }
@@ -482,9 +482,23 @@ async fn build_doctor_report(config_path: &Path) -> Result<DoctorReport, Box<dyn
             suggestion,
         });
     }
+    if !providers_config.providers.contains_key("zcode")
+        && let Ok(resolved) = rucher_providers::resolve_zcode_command(None)
+    {
+        detected_any = true;
+        let suggestion =
+            "[providers.zcode] enabled = true pour utiliser Z.ai ZCode détecté.".to_owned();
+        suggestions.push(suggestion.clone());
+        detected_unconfigured.push(DetectedProviderReport {
+            id: "zcode".to_owned(),
+            program: resolved.program,
+            source: resolved.source.to_owned(),
+            suggestion,
+        });
+    }
     if !detected_any {
         suggestions.push(
-            "Installer un agent (Codex CLI, OpenCode, Mistral Vibe, Google Antigravity, Claude CLI, DeepSeek Harness, Grok Build, Kimi Code, Muse Code, GitHub Copilot) ou activer le provider fake avec RUCHER_FAKE_PROVIDER=1 pour essayer la TUI.".to_owned(),
+            "Installer un agent (Codex CLI, OpenCode, Mistral Vibe, Google Antigravity, Claude CLI, DeepSeek Harness, Grok Build, Kimi Code, Muse Code, GitHub Copilot, Z.ai ZCode) ou activer le provider fake avec RUCHER_FAKE_PROVIDER=1 pour essayer la TUI.".to_owned(),
         );
     }
 
@@ -635,6 +649,9 @@ fn unavailable_provider_suggestion(id: &str, detail: Option<&str>) -> String {
         ),
         "copilot" => format!(
             "GitHub Copilot (copilot) introuvable{suffix} : installer avec `npm install -g @github/copilot` (Node 22+), `winget install GitHub.Copilot` (Windows) ou `brew install --cask copilot-cli`, puis se connecter avec `copilot login` et vérifier `copilot --acp --stdio` ; ou renseigner [providers.copilot] command."
+        ),
+        "zcode" => format!(
+            "Z.ai ZCode (zcode-acp-server) introuvable{suffix} : installer le pont ACP communautaire avec `npm install -g zcode-acp-server` (Node.js >= 24) et ZCode Desktop/CLI en dessous (ou définir ZCODE_BIN), vérifier `zcode-acp-server` ; ou renseigner [providers.zcode] command."
         ),
         "fake" => format!(
             "Provider fake indisponible{suffix} : vérifier [providers.fake] / RUCHER_FAKE_PROVIDER."

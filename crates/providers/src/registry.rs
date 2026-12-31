@@ -327,6 +327,27 @@ impl ProviderRegistry {
             }
             registry.register(Arc::new(provider));
         }
+        if let Some(zcode_config) = config.providers.get("zcode")
+            && zcode_config.enabled.unwrap_or(true)
+        {
+            let configured = zcode_config
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
+            let resolved = crate::binary::resolve_zcode_command(configured);
+            let program = match &resolved {
+                Ok(resolved) => resolved.program.clone(),
+                Err(_) => configured.unwrap_or("zcode-acp-server").to_owned(),
+            };
+            let auth_method = std::env::var("RUCHER_ZCODE_AUTH_METHOD").ok();
+            let mut provider = AcpProvider::zcode(program, zcode_config.args.clone())
+                .with_auth_method(auth_method);
+            if let Ok(resolved) = resolved {
+                provider = provider.with_source(resolved.source);
+            }
+            registry.register(Arc::new(provider));
+        }
         if let Some(claude_config) = config.providers.get("claude")
             && claude_config.enabled.unwrap_or(true)
         {

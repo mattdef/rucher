@@ -197,3 +197,29 @@ TLS intégré, OAuth/MCP, multi-utilisateur, isolation sandbox des agents, chiff
   premier) : erreur explicite sinon, jamais un repli permissif silencieux.
 - Les erreurs stderr du processus enfant restent bornées par l'anneau commun
   (200 lignes, 512 caractères).
+
+## Z.ai ZCode (`zcode-acp-server`)
+
+- Le provider `zcode` lance le pont ACP **communautaire** `zcode-acp-server`
+  (processus enfant Node.js, non affilié à Z.ai), qui lance lui-même le CLI
+  ZCode (`zcode app-server --stdio`) : comme les autres agents, l'ensemble
+  tourne avec les droits de l'utilisateur OS — Rucher n'ajoute pas de
+  sandbox.
+- **Aucun credential copié ni stocké par Rucher** : les credentials sont
+  gérés par ZCode/pont dans `$ZCODE_HOME` (`~/.zcode` par défaut :
+  `v2/config.json`, `provider_config.json`, `credentials.json`, et compte
+  pont `v2/acp-accounts.json` owner-only créé par `zcode-acp setup`).
+  Rucher n'envoie que l'identifiant de méthode `zcode-credentials` à
+  `authenticate` (vérification de disponibilité par le pont, aucun secret en
+  JSON) ; `RUCHER_ZCODE_AUTH_METHOD` ne contient qu'un identifiant de
+  méthode. La sonde `rucher doctor`/`setup` vérifie seulement qu'au moins
+  un de ces fichiers est non vide (`metadata.len() > 0`, contenu jamais lu
+  ni journalisé).
+- **Modes** : `FullAccess` = mode `yolo` désactive les prompts de permission
+  ordinaires côté ZCode (deny/hooks peuvent rester) : à réserver à un
+  environnement jetable. `ReadOnly` exige `plan` — qui restreint
+  écritures/commandes sans être un sandbox OS strict : erreur explicite
+  sinon. Le mode `auto` interne de ZCode n'est jamais sélectionné par
+  Rucher.
+- Les erreurs stderr des processus enfants restent bornées par l'anneau
+  commun (200 lignes, 512 caractères).

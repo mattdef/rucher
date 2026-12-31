@@ -15,6 +15,7 @@ use rucher_providers::{
     resolve_antigravity_command, resolve_claude_command, resolve_codex_command,
     resolve_copilot_command, resolve_deepseek_command, resolve_grok_command, resolve_kimi_command,
     resolve_muse_command, resolve_opencode_command, resolve_vibe_acp_command,
+    resolve_zcode_command,
 };
 
 use super::*;
@@ -214,6 +215,12 @@ const KNOWN_PROVIDERS: &[KnownProvider] = &[
         description: "GitHub Copilot CLI ACP (copilot --acp --stdio)",
         default_args: &["--acp", "--stdio"],
     },
+    KnownProvider {
+        id: "zcode",
+        label: "Z.ai ZCode",
+        description: "Z.ai ZCode ACP (zcode-acp-server)",
+        default_args: &[],
+    },
 ];
 
 /// Détection du binaire d'un provider connu, même désactivé.
@@ -229,6 +236,7 @@ fn detected_for_known(id: &str, configured: Option<&str>) -> (Option<String>, Op
         "kimi" => resolve_kimi_command(configured),
         "muse" => resolve_muse_command(configured),
         "copilot" => resolve_copilot_command(configured),
+        "zcode" => resolve_zcode_command(configured),
         _ => return (None, None),
     };
     match resolved {

@@ -210,6 +210,13 @@ pub(super) async fn apply_acp_config(
                 let _ = apply_mode_change(client, session_id, &change, events).await?;
             }
         }
+        AcpFlavor::Zcode => {
+            let selection = wire::select_zcode_mode(&options, params.runtime_mode)
+                .map_err(ProviderError::Protocol)?;
+            if let Some(change) = selection {
+                let _ = apply_mode_change(client, session_id, &change, events).await?;
+            }
+        }
         AcpFlavor::Copilot => {
             // Série ordonnée mode + allow_all ; l'état local `options` est
             // mis à jour avec les réponses configOptions entre les étapes.

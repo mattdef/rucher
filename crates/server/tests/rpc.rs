@@ -812,7 +812,8 @@ async fn config_get_missing_file_returns_known_providers_and_builtin_agents() {
             "grok",
             "kimi",
             "muse",
-            "copilot"
+            "copilot",
+            "zcode"
         ]
     );
     let claude = providers
@@ -862,6 +863,14 @@ async fn config_get_missing_file_returns_known_providers_and_builtin_agents() {
         "GitHub Copilot CLI ACP (copilot --acp --stdio)"
     );
     assert_eq!(copilot["defaultArgs"], json!(["--acp", "--stdio"]));
+    let zcode = providers
+        .iter()
+        .find(|provider| provider["id"] == "zcode")
+        .expect("provider zcode dans le snapshot");
+    assert_eq!(zcode["label"], "Z.ai ZCode");
+    assert_eq!(zcode["description"], "Z.ai ZCode ACP (zcode-acp-server)");
+    // default_args vide : omis à la sérialisation (comme vibe/claude).
+    assert!(zcode.get("defaultArgs").is_none_or(|value| value.is_null()));
     assert!(
         providers
             .iter()

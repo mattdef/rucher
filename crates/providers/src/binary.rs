@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 /// Commande résolue et sa provenance (`config`, `path`, `windows-alias`,
-/// `windows-store`, `macos-app`, `npm`, `uv-tools`, `user-install`).
+/// `windows-store`, `macos-app`, `npm`, `uv-tools`, `user-install`, `desktop`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedCommand {
     pub program: String,
@@ -303,12 +303,90 @@ pub fn resolve_claude_command(configured: Option<&str>) -> Result<ResolvedComman
     ))
 }
 
-/// Résout le binaire DeepSeek Harness (`dsh`, package npm `@deepseek-ai/dsh`).
+/// Candidats d'installation DeepSeek Harness (`dsh`) hors `PATH`, dont le
+/// CLI **bundlé dans l'application Desktop** :
+///
+/// Windows : `%LOCALAPPDATA%\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd`
+/// (repli dérivé de `home` : `AppData/Local/Programs/DeepSeek Harness/.../dsh.cmd`).
+/// Unix : `~/.local/bin/dsh` et
+/// `~/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh`.
+/// Aucun chemin fixe hors `home` dans cette fonction pure (les chemins
+/// macOS `/usr/local/bin/dsh` et `/Applications/...` sont vérifiés dans
+/// [`resolve_deepseek_command`]).
+pub fn deepseek_install_candidates(
+    home: Option<&Path>,
+    local_app_data: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push = |candidate: PathBuf| {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    };
+    #[cfg(windows)]
+    {
+        let desktop_parts = [
+            "Programs",
+            "DeepSeek Harness",
+            "resources",
+            "runtime",
+            "cli",
+            "bin",
+            "dsh.cmd",
+        ];
+        if let Some(local) = local_app_data {
+            push(
+                desktop_parts
+                    .iter()
+                    .fold(local.to_path_buf(), |acc, part| acc.join(part)),
+            );
+        }
+        if let Some(home) = home {
+            let derived = ["AppData", "Local"]
+                .into_iter()
+                .fold(home.to_path_buf(), |acc, part| acc.join(part));
+            push(
+                desktop_parts
+                    .iter()
+                    .fold(derived, |acc, part| acc.join(part)),
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = local_app_data;
+        if let Some(home) = home {
+            push(home.join(".local").join("bin").join("dsh"));
+            push(
+                home.join("Applications")
+                    .join("DeepSeek Harness.app")
+                    .join("Contents")
+                    .join("Resources")
+                    .join("runtime")
+                    .join("cli")
+                    .join("bin")
+                    .join("dsh"),
+            );
+        }
+    }
+    candidates
+}
+
+/// Résout le binaire DeepSeek Harness (`dsh`).
+///
+/// Installations connues : le package npm `@deepseek-ai/dsh` (binaire dans
+/// le `PATH`, éventuellement enregistré par le menu « Manage dsh Command »
+/// de l'app Desktop) et le **CLI bundlé dans l'application Desktop**
+/// DeepSeek Harness.
 ///
 /// `configured` : chemin/nom explicite, ou `None`/`"auto"`/vide pour
-/// l'auto-détection. En mode auto : `dsh` dans le `PATH`. Le profil ACP
-/// officiel se lance avec `dsh --profile acp` (arguments par défaut du
-/// provider, pas de cette résolution).
+/// l'auto-détection. En mode auto : `dsh` dans le `PATH` (source `path`) →
+/// candidats Desktop de [`deepseek_install_candidates`] (source `desktop`),
+/// plus sous macOS `/usr/local/bin/dsh` et
+/// `/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh`
+/// (source `desktop`). Le profil ACP officiel se lance avec
+/// `dsh --profile acp` (arguments par défaut du provider, pas de cette
+/// résolution).
 pub fn resolve_deepseek_command(configured: Option<&str>) -> Result<ResolvedCommand, String> {
     if let Some(command) = configured
         .map(str::trim)
@@ -345,6 +423,36 @@ pub fn resolve_deepseek_command(configured: Option<&str>) -> Result<ResolvedComm
         });
     }
     attempts.push("PATH (dsh)");
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    for candidate in deepseek_install_candidates(home_dir().as_deref(), local_app_data.as_deref()) {
+        if candidate.is_file() {
+            return Ok(ResolvedCommand {
+                program: candidate.to_string_lossy().into_owned(),
+                source: "desktop",
+            });
+        }
+    }
+    #[cfg(windows)]
+    attempts.push("Desktop (%LOCALAPPDATA%\\Programs\\DeepSeek Harness\\...\\dsh.cmd)");
+    #[cfg(not(windows))]
+    attempts.push("~/.local/bin/dsh, ~/Applications/DeepSeek Harness.app/.../dsh");
+    #[cfg(target_os = "macos")]
+    {
+        for candidate in [
+            PathBuf::from("/usr/local/bin/dsh"),
+            PathBuf::from(
+                "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
+            ),
+        ] {
+            if candidate.is_file() {
+                return Ok(ResolvedCommand {
+                    program: candidate.to_string_lossy().into_owned(),
+                    source: "desktop",
+                });
+            }
+        }
+        attempts.push("/usr/local/bin/dsh, /Applications/DeepSeek Harness.app/.../dsh");
+    }
     Err(format!(
         "binaire DeepSeek Harness (dsh) introuvable (essayé : {})",
         attempts.join(", ")
@@ -665,6 +773,94 @@ pub fn resolve_copilot_command(configured: Option<&str>) -> Result<ResolvedComma
     attempts.push("~/.local/bin/copilot");
     Err(format!(
         "binaire GitHub Copilot (copilot) introuvable (essayé : {})",
+        attempts.join(", ")
+    ))
+}
+
+/// Candidats d'installation du pont ACP ZCode (`zcode-acp-server`) hors
+/// `PATH` : shim npm global Windows (`%APPDATA%\npm\zcode-acp-server.cmd`,
+/// repli dérivé de `home` : `AppData/Roaming/npm/...`, source `npm`) et
+/// `~/.local/bin/zcode-acp-server` sous Unix (source `user-install`).
+/// Retourne `(candidat, source)`.
+pub fn zcode_bridge_candidates(
+    appdata: Option<&Path>,
+    home: Option<&Path>,
+) -> Vec<(PathBuf, &'static str)> {
+    let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
+    let mut push = |candidate: PathBuf, source: &'static str| {
+        if !candidates
+            .iter()
+            .any(|(existing, _)| existing == &candidate)
+        {
+            candidates.push((candidate, source));
+        }
+    };
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = appdata {
+            push(appdata.join("npm").join("zcode-acp-server.cmd"), "npm");
+        }
+        if let Some(home) = home {
+            let derived = home
+                .join("AppData")
+                .join("Roaming")
+                .join("npm")
+                .join("zcode-acp-server.cmd");
+            push(derived, "npm");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = appdata;
+        if let Some(home) = home {
+            push(
+                home.join(".local").join("bin").join("zcode-acp-server"),
+                "user-install",
+            );
+        }
+    }
+    candidates
+}
+
+/// Résout le binaire du pont ACP ZCode (`zcode-acp-server`, package npm
+/// pont communautaire qui lance `zcode app-server --stdio` ; ZCode CLI n'a
+/// pas de mode ACP natif).
+///
+/// `configured` : chemin/nom explicite, ou `None`/`"auto"`/vide pour
+/// l'auto-détection. En mode auto : explicite > `zcode-acp-server` dans le
+/// `PATH` (`path`) > shim npm global Windows (`npm`) ou
+/// `~/.local/bin/zcode-acp-server` (Unix, `user-install`).
+/// Rucher ne résout pas le CLI `zcode` lui-même : le pont l'auto-découvre
+/// (`ZCODE_BIN` > PATH > bundle Desktop).
+pub fn resolve_zcode_command(configured: Option<&str>) -> Result<ResolvedCommand, String> {
+    if let Some(resolved) = resolve_explicit_binary(configured, "Z.ai ZCode (zcode-acp-server)") {
+        return resolved;
+    }
+    let mut attempts: Vec<&str> = Vec::new();
+    if let Some(found) = find_in_path("zcode-acp-server") {
+        return Ok(ResolvedCommand {
+            program: found.to_string_lossy().into_owned(),
+            source: "path",
+        });
+    }
+    attempts.push("PATH (zcode-acp-server)");
+    for (candidate, source) in zcode_bridge_candidates(
+        std::env::var_os("APPDATA").map(PathBuf::from).as_deref(),
+        home_dir().as_deref(),
+    ) {
+        if candidate.is_file() {
+            return Ok(ResolvedCommand {
+                program: candidate.to_string_lossy().into_owned(),
+                source,
+            });
+        }
+    }
+    #[cfg(windows)]
+    attempts.push("%APPDATA%\\npm\\zcode-acp-server.cmd");
+    #[cfg(not(windows))]
+    attempts.push("~/.local/bin/zcode-acp-server");
+    Err(format!(
+        "binaire Z.ai ZCode (zcode-acp-server) introuvable (essayé : {}) ; installer le pont avec `npm install -g zcode-acp-server` (Node.js >= 24, ZCode Desktop/CLI requis en dessous)",
         attempts.join(", ")
     ))
 }
@@ -1053,6 +1249,76 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_install_candidates_match_platform_layout() {
+        let home = Path::new("/home/test");
+        let local = Path::new("/local");
+        let candidates = deepseek_install_candidates(Some(home), Some(local));
+        if cfg!(windows) {
+            let from_local = local
+                .join("Programs")
+                .join("DeepSeek Harness")
+                .join("resources")
+                .join("runtime")
+                .join("cli")
+                .join("bin")
+                .join("dsh.cmd");
+            assert_eq!(candidates[0], from_local, "LOCALAPPDATA prioritaire");
+            let derived = home
+                .join("AppData")
+                .join("Local")
+                .join("Programs")
+                .join("DeepSeek Harness")
+                .join("resources")
+                .join("runtime")
+                .join("cli")
+                .join("bin")
+                .join("dsh.cmd");
+            assert_eq!(candidates[1], derived);
+            // Dédoublonnage : LOCALAPPDATA dérivé de home ne produit pas de doublon.
+            let local_from_home = home.join("AppData").join("Local");
+            let deduped = deepseek_install_candidates(Some(home), Some(local_from_home.as_path()));
+            assert_eq!(deduped.len(), 1, "candidats: {deduped:?}");
+            assert!(
+                deduped.iter().all(|c| c.ends_with("dsh.cmd")),
+                "Windows : le CLI bundlé Desktop est dsh.cmd, pas un .exe: {deduped:?}"
+            );
+        } else {
+            assert_eq!(
+                candidates,
+                vec![
+                    home.join(".local").join("bin").join("dsh"),
+                    home.join("Applications")
+                        .join("DeepSeek Harness.app")
+                        .join("Contents")
+                        .join("Resources")
+                        .join("runtime")
+                        .join("cli")
+                        .join("bin")
+                        .join("dsh"),
+                ]
+            );
+        }
+        assert!(deepseek_install_candidates(None, None).is_empty());
+    }
+
+    #[test]
+    fn deepseek_auto_detects_desktop_bundle_when_present() {
+        // Sur ce poste (et tout poste avec l'app Desktop), l'auto doit
+        // trouver dsh via un candidat — PATH (menu Manage dsh Command),
+        // Desktop bundlé ou ~/.local/bin — jamais une erreur "config".
+        for configured in [None, Some("auto")] {
+            if let Ok(resolved) = resolve_deepseek_command(configured) {
+                assert!(
+                    ["path", "desktop"].contains(&resolved.source),
+                    "source inattendue: {}",
+                    resolved.source
+                );
+                assert!(Path::new(&resolved.program).is_file());
+            }
+        }
+    }
+
+    #[test]
     fn deepseek_auto_treats_empty_and_auto_as_detection() {
         for configured in [None, Some(""), Some("  "), Some("auto"), Some("AUTO")] {
             if let Err(err) = resolve_deepseek_command(configured) {
@@ -1259,6 +1525,61 @@ mod tests {
             );
         }
         assert!(copilot_install_candidates(None).is_empty());
+    }
+
+    #[test]
+    fn zcode_explicit_resolution_and_missing_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let exe = dir.path().join(if cfg!(windows) {
+            "zcode-acp-server.cmd"
+        } else {
+            "zcode-acp-server"
+        });
+        std::fs::write(&exe, b"stub").unwrap();
+        let resolved = resolve_zcode_command(Some(&exe.to_string_lossy())).unwrap();
+        assert_eq!(resolved.source, "config");
+        assert_eq!(Path::new(&resolved.program), exe);
+        let err = resolve_zcode_command(Some("zcode-acp-server-inexistant-xyz")).unwrap_err();
+        assert!(err.contains("introuvable"), "{err}");
+        assert!(err.contains("ZCode"), "{err}");
+        assert!(err.contains("zcode-acp-server"), "{err}");
+    }
+
+    #[test]
+    fn zcode_auto_treats_empty_and_auto_as_detection() {
+        for configured in [None, Some(""), Some("  "), Some("auto"), Some("AUTO")] {
+            if let Err(err) = resolve_zcode_command(configured) {
+                assert!(err.contains("essayé"), "{err}");
+                assert!(err.contains("ZCode"), "{err}");
+                assert!(err.contains("zcode-acp-server"), "{err}");
+                assert!(err.contains("npm install -g zcode-acp-server"), "{err}");
+            }
+        }
+        let home = Path::new("/home/test");
+        let appdata = Path::new("/appdata");
+        let candidates = zcode_bridge_candidates(Some(appdata), Some(home));
+        if cfg!(windows) {
+            assert_eq!(
+                candidates[0],
+                (appdata.join("npm").join("zcode-acp-server.cmd"), "npm")
+            );
+            assert!(candidates.iter().any(|(path, source)| {
+                *source == "npm" && path.ends_with("zcode-acp-server.cmd")
+            }));
+            // Dédoublonnage quand APPDATA est dérivé de home.
+            let derived_appdata = home.join("AppData").join("Roaming");
+            let deduped = zcode_bridge_candidates(Some(derived_appdata.as_path()), Some(home));
+            assert_eq!(deduped.len(), 1, "candidats: {deduped:?}");
+        } else {
+            assert_eq!(
+                candidates,
+                vec![(
+                    home.join(".local").join("bin").join("zcode-acp-server"),
+                    "user-install"
+                )]
+            );
+        }
+        assert!(zcode_bridge_candidates(None, None).is_empty());
     }
 
     #[test]

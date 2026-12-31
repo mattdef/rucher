@@ -99,6 +99,7 @@ pub(super) fn diagnose_provider_auth(
         "kimi" => kimi_auth_status(config),
         "muse" => muse_auth_status(config),
         "copilot" => copilot_auth_status(config),
+        "zcode" => zcode_auth_status(config),
         _ => (None, None),
     }
 }
@@ -984,6 +985,98 @@ pub(super) fn copilot_auth_status(
         .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
     let program_found = rucher_providers::resolve_copilot_command(configured).is_ok();
     let (report, suggestion) = classify_copilot_auth(env_token, saved_login, program_found);
+    (Some(report), suggestion)
+}
+
+/// Répertoire ZCode : `$ZCODE_HOME` si défini non vide, sinon `~/.zcode`.
+fn zcode_home_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var("ZCODE_HOME")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        return Some(PathBuf::from(home));
+    }
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|home| PathBuf::from(home).join(".zcode"))
+}
+
+/// Classifie les signaux d'authentification Z.ai ZCode (fonction pure, testée).
+///
+/// Aucun secret n'est jamais lu ni journalisé : seuls des booléens de
+/// présence de fichiers non vides sont examinés.
+pub(super) fn classify_zcode_auth(
+    desktop_credentials: bool,
+    bridge_account: bool,
+    program_found: bool,
+) -> (AuthReport, Option<String>) {
+    if desktop_credentials {
+        return (
+            AuthReport {
+                status: "ok".to_owned(),
+                ok: Some(true),
+                detail: "credentials ZCode détectés (~/.zcode/v2 / $ZCODE_HOME/v2)".to_owned(),
+            },
+            None,
+        );
+    }
+    if bridge_account {
+        return (
+            AuthReport {
+                status: "ok".to_owned(),
+                ok: Some(true),
+                detail: "compte pont ZCode détecté ($ZCODE_HOME/v2/acp-accounts.json)".to_owned(),
+            },
+            None,
+        );
+    }
+    if !program_found {
+        return (
+            AuthReport {
+                status: "unchecked".to_owned(),
+                ok: None,
+                detail: "non vérifiée (commande `zcode-acp-server` introuvable)".to_owned(),
+            },
+            None,
+        );
+    }
+    (
+        AuthReport {
+            status: "missing".to_owned(),
+            ok: Some(false),
+            detail: "aucun identifiant ZCode détecté".to_owned(),
+        },
+        Some(
+            "Z.ai ZCode : connectez-vous dans l'application ZCode (ou configurez une clé API Coding Plan dans ~/.zcode), ou exécutez `zcode-acp setup --provider zai` (ou `bigmodel`) ; installer le pont avec `npm install -g zcode-acp-server` si absent."
+                .to_owned(),
+        ),
+    )
+}
+
+pub(super) fn zcode_auth_status(
+    config: Option<&ProviderConfig>,
+) -> (Option<AuthReport>, Option<String>) {
+    // Seule la présence d'un contenu est testée (metadata) : les fichiers
+    // de credentials ne sont jamais lus ni journalisés.
+    let non_empty =
+        |path: &std::path::Path| std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0);
+    let (desktop_credentials, bridge_account) = match zcode_home_dir() {
+        Some(home) => {
+            let v2 = home.join("v2");
+            (
+                ["config.json", "provider_config.json", "credentials.json"]
+                    .iter()
+                    .any(|name| non_empty(&v2.join(name))),
+                non_empty(&v2.join("acp-accounts.json")),
+            )
+        }
+        None => (false, false),
+    };
+    let _ = config;
+    let program_found = rucher_providers::resolve_zcode_command(None).is_ok();
+    let (report, suggestion) =
+        classify_zcode_auth(desktop_credentials, bridge_account, program_found);
     (Some(report), suggestion)
 }
 

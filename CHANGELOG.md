@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.4.2 - 2026-12-31 - DeepSeek Harness Desktop et Z.ai ZCode
+
+- Détection du CLI bundlé **DeepSeek Harness Desktop** : en mode `auto`,
+  après le `PATH`, Rucher cherche aussi le `dsh` livré avec l'app Desktop
+  (source `desktop`) —
+  `%LOCALAPPDATA%\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd`
+  sous Windows (un `.cmd`, pas un `.exe`), `~/.local/bin/dsh` sur Linux,
+  `/usr/local/bin/dsh` et bundles `DeepSeek Harness.app/.../dsh` sur macOS.
+  Utile quand seul le Desktop est installé (pas le package npm global) :
+  vérifié sur un poste Windows (`dsh --version` = `0.4.0-rc.2`,
+  `dsh --profile acp --help` OK) ; handshake réel
+  `probe_deepseek_handshake` OK, sans tour LLM.
+- Provider `zcode` (`[providers.zcode]`) : pilotage de Z.ai ZCode via le
+  pont ACP communautaire `zcode-acp-server` (package npm, Node.js >= 24 ;
+  le CLI ZCode n'a pas de mode ACP natif — le pont lance
+  `zcode app-server --stdio`, auto-découvert via `ZCODE_BIN`/PATH/bundle
+  Desktop). Commande par défaut `zcode-acp-server` sans argument
+  (`zcode-acp server` en configuration manuelle) ; résolution du pont
+  `config explicite > PATH > shim npm Windows > ~/.local/bin` (Unix).
+  Catalogue dynamique (`configOptions` `model` opaque `providerId\modelId`
+  et variants `thought`, `zcode-default`) et modes (`ReadOnly → plan`
+  exigé, `AutoAcceptEdits → edit` sinon `build`, `Auto → build` sinon
+  `guarded`, `FullAccess → yolo` exigé ; `auto` interne jamais choisi) via
+  l'option `mode` ou `session/set_mode`. Authentification du pont vérifiée
+  automatiquement (`authenticate("zcode-credentials")`, refus `-32000`
+  actionnable : credentials `~/.zcode` / `zcode-acp setup --provider
+  zai|bigmodel`) ; aucun secret journalisé (sonde : fichiers non vides,
+  `metadata` uniquement). Détection dans `/setup`, `rucher setup` et
+  `rucher doctor`. Tests unitaires/fixtures duplex et sonde réelle
+  `#[ignore]` fournis ; non validé sur le poste d'implémentation (pont et
+  ZCode absents).
+
 ## 0.4.1 — 2026-12-31 — Providers Claude/DeepSeek/Grok/Kimi/Muse/Copilot et /setup
 
 - Provider `claude` (`[providers.claude]`) : pilotage de Claude CLI via
@@ -101,7 +133,6 @@
   sonde réelle `#[ignore]` fournis ; non validé sur le poste
   d'implémentation (CLI absent — seul un shim VS Code non fonctionnel est
   dans le `PATH`).
-
 ## 0.4.0 — 2026-12-31 — Time travel unifié et TUI
 
 - Restauration unifiée à la frontière d'un run (`RestoreRequested/Completed/Failed` dans

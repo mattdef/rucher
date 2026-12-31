@@ -18,13 +18,14 @@ pub(crate) enum AcpFlavor {
     Kimi,
     Muse,
     Copilot,
+    Zcode,
 }
 
 impl AcpFlavor {
     /// L'agent annonce-t-il l'extension non standard
     /// `clientCapabilities.subagents` ? Omise pour les agents stricts
     /// (Antigravity, DeepSeek Harness, Grok Build, Kimi Code, Muse Code,
-    /// GitHub Copilot).
+    /// GitHub Copilot, ZCode).
     pub(crate) fn announces_subagents(self) -> bool {
         !matches!(
             self,
@@ -34,6 +35,7 @@ impl AcpFlavor {
                 | AcpFlavor::Kimi
                 | AcpFlavor::Muse
                 | AcpFlavor::Copilot
+                | AcpFlavor::Zcode
         )
     }
 }
@@ -105,6 +107,15 @@ const MUSE_PERMISSION_MODES: &[RuntimeMode] = &[RuntimeMode::Auto, RuntimeMode::
 /// `plan` + `allow_all = off`, `FullAccess` via `allow_all = on`.
 const COPILOT_PERMISSION_MODES: &[RuntimeMode] = &[
     RuntimeMode::ReadOnly,
+    RuntimeMode::Auto,
+    RuntimeMode::FullAccess,
+];
+/// ZCode (pont `zcode-acp-server`) expose ses modes d'approbation
+/// (`plan`, `build`, `edit`, `guarded`, `yolo`) : les quatre modes Rucher
+/// sont mappables (`auto` reste un mode interne réservé, jamais choisi).
+const ZCODE_PERMISSION_MODES: &[RuntimeMode] = &[
+    RuntimeMode::ReadOnly,
+    RuntimeMode::AutoAcceptEdits,
     RuntimeMode::Auto,
     RuntimeMode::FullAccess,
 ];

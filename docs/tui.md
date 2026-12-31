@@ -318,7 +318,10 @@ La TUI couvre le cœur du pilotage d'agents :
   (`allowAll`, exigé) existent — ni lecture seule ni édition spécifique ;
   pour GitHub Copilot, `ReadOnly` → mode `#plan` exigé + `allow_all = off`,
   `Auto` → `#agent` + `allow_all = off`, `FullAccess` → `#agent` +
-  `allow_all = on` (requis), pas d'`AutoAcceptEdits` ; pour DeepSeek Harness,
+  `allow_all = on` (requis), pas d'`AutoAcceptEdits` ; pour Z.ai ZCode (via
+  le pont `zcode-acp-server`), les quatre modes existent (`ReadOnly` →
+  `plan` exigé, `AutoAcceptEdits` → `edit`, `Auto` → `build`, `FullAccess`
+  → `yolo` exigé) ; pour DeepSeek Harness,
   aucun mode ACP n'existe : seul `Auto` est exposé et les approbations sont
   demandées par outil).
 - Les sous-agents sont câblés pour `fake` (tests), ACP (`subagent_update` et sessions
@@ -336,7 +339,7 @@ La TUI couvre le cœur du pilotage d'agents :
   restauration côté serveur et la TUI n'affiche le succès qu'après la réponse RPC (qui
   rapporte le détail déjà restauré) ; en cas d'échec, l'erreur du serveur est affichée et
   rien n'est tronqué. Pour les providers sans rollback natif (ACP : OpenCode, Vibe,
-  Antigravity, Claude CLI, DeepSeek Harness, Grok Build, Kimi Code, Muse Code, GitHub Copilot) et les agents délégants, la restauration invalide la session provider
+  Antigravity, Claude CLI, DeepSeek Harness, Grok Build, Kimi Code, Muse Code, GitHub Copilot, Z.ai ZCode) et les agents délégants, la restauration invalide la session provider
   (handoff) ; le tour suivant reçoit un contexte borné des messages restants. La capacité
   est relue sur le provider courant du registre après un changement de provider.
 - Panneau Fichiers : `o` ouvre le fichier sélectionné avec l'application système par

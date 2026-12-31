@@ -2014,6 +2014,260 @@ async fn fixture_copilot_full_access_turns_allow_all_on() {
     agent.await.unwrap();
 }
 
+#[test]
+fn zcode_provider_capabilities_and_default_args() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let exe = dir.path().join(if cfg!(windows) {
+        "zcode-acp-server.cmd"
+    } else {
+        "zcode-acp-server"
+    });
+    std::fs::write(&exe, b"stub").unwrap();
+    let program = exe.to_string_lossy().into_owned();
+
+    let provider = AcpProvider::zcode(program.clone(), Vec::new());
+    let info = provider.info();
+    assert_eq!(info.id, "zcode");
+    assert_eq!(info.name, "Z.ai ZCode");
+    assert!(info.available);
+    assert!(info.capabilities.resume);
+    assert!(!info.capabilities.conversation_rollback);
+    assert!(!info.capabilities.subagents);
+    assert_eq!(info.capabilities.models[0].id, "zcode-default");
+    assert_eq!(
+        info.capabilities.permission_modes,
+        vec![
+            RuntimeMode::ReadOnly,
+            RuntimeMode::AutoAcceptEdits,
+            RuntimeMode::Auto,
+            RuntimeMode::FullAccess
+        ]
+    );
+    assert!(provider.args.is_empty(), "aucun argument par défaut");
+
+    let explicit = AcpProvider::zcode("zcode-acp".to_owned(), vec!["server".to_owned()]);
+    assert_eq!(explicit.args, vec!["server".to_owned()]);
+    let _ = program;
+}
+
+fn zcode_initialize_result() -> Value {
+    json!({
+        "protocolVersion": 1,
+        "agentCapabilities": {
+            "loadSession": true,
+            "promptCapabilities": {"image": true},
+            "sessionCapabilities": {"resume": {}, "close": {}}
+        },
+        "authMethods": [
+            {"id": "zcode-credentials", "name": "ZCode credentials"}
+        ]
+    })
+}
+
+fn zcode_params(resume_id: Option<&str>) -> StartSessionParams {
+    let mut params = params(resume_id);
+    params.model_id = "zcode-default".to_owned();
+    params
+}
+
+#[tokio::test]
+async fn fixture_zcode_authenticates_credentials_and_applies_config() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        assert_eq!(init["method"], "initialize");
+        assert!(
+            init["params"]["clientCapabilities"]
+                .get("subagents")
+                .is_none(),
+            "l'extension subagents ne doit pas être annoncée au pont ZCode"
+        );
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result": zcode_initialize_result()}),
+        )
+        .await;
+
+        // Auth automatique du pont : zcode-credentials, sans _meta.headless.
+        let auth = read_json(&mut agent_lines).await;
+        assert_eq!(auth["method"], "authenticate");
+        assert_eq!(auth["params"]["methodId"], "zcode-credentials");
+        assert!(auth["params"].get("_meta").is_none());
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":auth["id"],"result":{}}),
+        )
+        .await;
+
+        let new = read_json(&mut agent_lines).await;
+        assert_eq!(new["method"], "session/new");
+        write_json(
+            &mut agent_out,
+            &json!({
+                "jsonrpc":"2.0","id":new["id"],"result":{
+                    "sessionId":"sess-zcode",
+                    "configOptions":[
+                        {"id":"model","name":"Model","category":"model","type":"select","currentValue":"zai\\GLM-5","options":[
+                            {"value":"zai\\GLM-5","name":"GLM-5"},
+                            {"value":"zai\\GLM-5-Turbo","name":"GLM-5 Turbo"}
+                        ]},
+                        {"id":"thought","name":"Thought","category":"thought_level","type":"select","currentValue":"low","options":[
+                            {"value":"low"},{"value":"high"}
+                        ]},
+                        {"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"build","options":[
+                            {"value":"plan"},{"value":"build"},{"value":"edit"},{"value":"guarded"},{"value":"yolo"}
+                        ]}
+                    ]
+                }}
+            ),
+        )
+        .await;
+
+        let set_model = read_json(&mut agent_lines).await;
+        assert_eq!(set_model["method"], "session/set_config_option");
+        assert_eq!(set_model["params"]["configId"], "model");
+        assert_eq!(set_model["params"]["value"], "zai\\GLM-5-Turbo");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_model["id"],"result":{"configOptions":[
+                {"id":"model","category":"model","type":"select","currentValue":"zai\\GLM-5-Turbo","options":[{"value":"zai\\GLM-5"},{"value":"zai\\GLM-5-Turbo"}]},
+                {"id":"thought","category":"thought_level","type":"select","currentValue":"low","options":[{"value":"low"},{"value":"high"}]},
+                {"id":"mode","category":"mode","type":"select","currentValue":"build","options":[{"value":"plan"},{"value":"build"},{"value":"edit"},{"value":"yolo"}]}
+            ]}}),
+        )
+        .await;
+
+        let set_thought = read_json(&mut agent_lines).await;
+        assert_eq!(set_thought["method"], "session/set_config_option");
+        assert_eq!(set_thought["params"]["configId"], "thought");
+        assert_eq!(set_thought["params"]["value"], "high");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_thought["id"],"result":{"configOptions":[
+                {"id":"mode","category":"mode","type":"select","currentValue":"build","options":[{"value":"plan"},{"value":"build"},{"value":"edit"},{"value":"yolo"}]}
+            ]}}),
+        )
+        .await;
+
+        let set_mode = read_json(&mut agent_lines).await;
+        assert_eq!(set_mode["method"], "session/set_config_option");
+        assert_eq!(set_mode["params"]["configId"], "mode");
+        assert_eq!(set_mode["params"]["value"], "edit");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":set_mode["id"],"result":{"configOptions":[]}}),
+        )
+        .await;
+
+        let prompt = read_json(&mut agent_lines).await;
+        assert_eq!(prompt["method"], "session/prompt");
+        assert_eq!(prompt["params"]["prompt"][0]["text"], "Salut ZCode");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-zcode","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Bonjour de ZCode"}}}}),
+        )
+        .await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"end_turn"}}),
+        )
+        .await;
+
+        let cancel = read_json(&mut agent_lines).await;
+        assert_eq!(cancel["method"], "session/cancel");
+        let close = read_json(&mut agent_lines).await;
+        assert_eq!(close["method"], "session/close");
+        assert_eq!(close["params"]["sessionId"], "sess-zcode");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":close["id"],"result":{}}),
+        )
+        .await;
+    });
+
+    let mut session_params = zcode_params(None);
+    session_params.model_id = "zai\\GLM-5-Turbo".to_owned();
+    session_params.model_variant = Some("high".to_owned());
+    session_params.runtime_mode = RuntimeMode::AutoAcceptEdits;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &session_params,
+        "zcode-default",
+        AcpFlavor::Zcode,
+        None,
+        false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.resume_id().as_deref(), Some("sess-zcode"));
+    session
+        .send_turn(TurnPrompt::text("Salut ZCode"))
+        .await
+        .unwrap();
+    let mut events = Vec::new();
+    loop {
+        let event = next_event(&mut rx).await;
+        let done = matches!(event, ProviderEvent::TurnCompleted { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(
+        events,
+        vec![
+            ProviderEvent::TextDelta("Bonjour de ZCode".to_owned()),
+            ProviderEvent::TurnCompleted { usage: None },
+        ]
+    );
+    session.shutdown().await.unwrap();
+    agent.await.unwrap();
+}
+
+#[tokio::test]
+async fn fixture_zcode_credentials_auth_failure_is_actionable() {
+    let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
+    let agent = tokio::spawn(async move {
+        let init = read_json(&mut agent_lines).await;
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result": zcode_initialize_result()}),
+        )
+        .await;
+        let auth = read_json(&mut agent_lines).await;
+        assert_eq!(auth["method"], "authenticate");
+        assert_eq!(auth["params"]["methodId"], "zcode-credentials");
+        write_json(
+            &mut agent_out,
+            &json!({"jsonrpc":"2.0","id":auth["id"],"error":{"code":-32000,"message":"No ZCode credentials available"}}),
+        )
+        .await;
+    });
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let error = AcpSession::connect(
+        connection(client_stream),
+        None,
+        tx,
+        &zcode_params(None),
+        "zcode-default",
+        AcpFlavor::Zcode,
+        None,
+        false,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
+    )
+    .await
+    .err()
+    .expect("auth ZCode requise actionnable");
+    let message = error.to_string();
+    assert!(message.contains("zcode-acp setup"), "{message}");
+    assert!(message.contains("~/.zcode"), "{message}");
+    agent.await.unwrap();
+}
+
 #[tokio::test]
 async fn fixture_claude_applies_accept_edits_mode() {
     let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
@@ -2940,6 +3194,45 @@ async fn probe_copilot_handshake() {
         .start_session(session_params, tx)
         .await
         .expect("handshake + session/new GitHub Copilot");
+    assert!(session.resume_id().is_some());
+    session.shutdown().await.unwrap();
+}
+
+fn zcode_program() -> String {
+    match std::env::var("RUCHER_TEST_ZCODE_COMMAND") {
+        Ok(command) if !command.trim().is_empty() && !command.eq_ignore_ascii_case("auto") => {
+            command
+        }
+        _ => {
+            crate::binary::resolve_zcode_command(None)
+                .expect("zcode-acp-server introuvable")
+                .program
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "sonde réelle Z.ai ZCode via pont zcode-acp-server (installé/authentifié requis)"]
+async fn probe_zcode_handshake() {
+    let args = match std::env::var("RUCHER_TEST_ZCODE_ARGS") {
+        Ok(args) if !args.trim().is_empty() => args.split_whitespace().map(str::to_owned).collect(),
+        _ => Vec::new(),
+    };
+    let provider = AcpProvider::zcode(zcode_program(), args);
+    assert!(
+        provider.info().available,
+        "zcode-acp-server introuvable: {:?}",
+        provider.info().detail
+    );
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut session_params = zcode_params(None);
+    session_params.cwd = dir.path().to_path_buf();
+    session_params.runtime_mode = RuntimeMode::Auto;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session = provider
+        .start_session(session_params, tx)
+        .await
+        .expect("handshake + session/new ZCode");
     assert!(session.resume_id().is_some());
     session.shutdown().await.unwrap();
 }

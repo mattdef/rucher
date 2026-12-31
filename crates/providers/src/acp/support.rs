@@ -77,6 +77,9 @@ pub(super) fn auth_required_message(flavor: AcpFlavor) -> String {
         AcpFlavor::Copilot => {
             "Authentification GitHub Copilot requise : exécutez `copilot login` (ou `copilot login --device-code`) dans un terminal, ou définissez COPILOT_GITHUB_TOKEN (recommandé) / GH_TOKEN / GITHUB_TOKEN dans l'environnement du serveur Rucher, ou lancez `gh auth login`, puis relancez le tour.".to_owned()
         }
+        AcpFlavor::Zcode => {
+            "Authentification ZCode requise : connectez-vous dans l'application ZCode (ou configurez une clé API Coding Plan dans ~/.zcode), ou exécutez `zcode-acp setup --provider zai` (ou `bigmodel`) pour enregistrer une clé de plan, puis relancez le tour.".to_owned()
+        }
         _ => "Authentification requise par l'agent ACP (voir l'authentification du provider).".to_owned(),
     }
 }
@@ -185,6 +188,10 @@ pub(super) async fn authenticate_from_env_if_available(
 /// - sinon, pour Grok uniquement : méthode automatique choisie par
 ///   [`select_grok_auth_method`] (`xai.api_key`/`cached_token`), toujours
 ///   avec `_meta.headless`, ou rien si aucune n'est annoncée ;
+/// - sinon, pour ZCode uniquement : `authenticate("zcode-credentials")`
+///   (vérification de disponibilité du pont, sans `_meta`) si la méthode
+///   agent est annoncée — un refus `-32000` devient l'erreur ZCode
+///   actionnable via [`auth_required_error`] ;
 /// - sinon : rien (l'agent utilise ses credentials en cache ; sa méthode
 ///   `terminal` éventuelle n'est jamais appelée).
 pub(super) async fn authenticate_if_needed(
@@ -206,6 +213,13 @@ pub(super) async fn authenticate_if_needed(
         && let Some(method) = select_grok_auth_method(init, env_xai_api_key_present())
     {
         return request_authenticate_headless(client, init, method, flavor).await;
+    }
+    if flavor == AcpFlavor::Zcode
+        && wire::auth_method_ids(init, true)
+            .iter()
+            .any(|method| method == "zcode-credentials")
+    {
+        return request_authenticate(client, init, "zcode-credentials", flavor).await;
     }
     Ok(())
 }

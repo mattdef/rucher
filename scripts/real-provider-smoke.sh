@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Smoke tests réels des providers installés (détection de dérive des protocoles ACP/Codex/Vibe/Antigravity/Claude/DeepSeek/Grok/Kimi/Muse/Copilot).
+# Smoke tests réels des providers installés (détection de dérive des protocoles ACP/Codex/Vibe/Antigravity/Claude/DeepSeek/Grok/Kimi/Muse/Copilot/ZCode).
 # Par défaut : handshakes + catalogues uniquement (aucun tour LLM).
 # RUCHER_SMOKE_TURNS=1 : ajoute les tours simples réels (consomme des tokens).
 set -euo pipefail
@@ -264,4 +264,31 @@ if copilot_available; then
   fi
 else
   echo "SKIP GitHub Copilot (copilot absent ; définir RUCHER_TEST_COPILOT_COMMAND pour forcer)"
+fi
+
+zcode_available() {
+  [ -n "${RUCHER_TEST_ZCODE_COMMAND:-}" ] && return 0
+  has_cmd zcode-acp-server && return 0
+  [ -n "${APPDATA:-}" ] && [ -f "$APPDATA/npm/zcode-acp-server.cmd" ] && return 0
+  [ -x "$HOME/.local/bin/zcode-acp-server" ]
+}
+
+# 0 = authentifié (credentials ZCode ou compte pont non vides dans $ZCODE_HOME/v2) ;
+# échec = SKIP propre. Contenu jamais lu, taille seule testée.
+zcode_authenticated() {
+  local zhome="${ZCODE_HOME:-$HOME/.zcode}/v2"
+  [ -s "$zhome/config.json" ] && return 0
+  [ -s "$zhome/provider_config.json" ] && return 0
+  [ -s "$zhome/credentials.json" ] && return 0
+  [ -s "$zhome/acp-accounts.json" ]
+}
+
+if zcode_available; then
+  if zcode_authenticated; then
+    run_probe acp::tests::probe_zcode_handshake
+  else
+    echo "SKIP Z.ai ZCode (pont installé mais non authentifié : se connecter dans ZCode Desktop, configurer une clé dans ~/.zcode, ou exécuter \`zcode-acp setup --provider zai\`)"
+  fi
+else
+  echo "SKIP Z.ai ZCode (zcode-acp-server absent ; définir RUCHER_TEST_ZCODE_COMMAND pour forcer)"
 fi

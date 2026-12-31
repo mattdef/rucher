@@ -22,7 +22,7 @@ use super::{
     CATALOG_PROBE_TIMEOUT, CATALOG_TTL, CLAUDE_BYPASS_PERMISSION_MODES, CLAUDE_PERMISSION_MODES,
     COPILOT_PERMISSION_MODES, DEEPSEEK_PERMISSION_MODES, DEFAULT_ACP_PERMISSION_MODES,
     GROK_BYPASS_PERMISSION_MODES, GROK_PERMISSION_MODES, KIMI_PERMISSION_MODES,
-    MUSE_PERMISSION_MODES,
+    MUSE_PERMISSION_MODES, ZCODE_PERMISSION_MODES,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -379,6 +379,41 @@ impl AcpProvider {
             "copilot",
             "GitHub Copilot",
             "copilot",
+            command,
+            args,
+            Vec::new(),
+        )
+    }
+
+    /// Provider Z.ai ZCode via le pont ACP communautaire `zcode-acp-server`.
+    ///
+    /// ZCode CLI n'a **pas** de mode ACP natif : le pont npm
+    /// `zcode-acp-server` (Node.js >= 24 requis) lance
+    /// `zcode app-server --stdio` en dessous et traduit vers ACP.
+    /// `args` par défaut **vides** (commande `zcode-acp-server` sans
+    /// argument) ; un `args` explicite est utilisé tel quel (alternative
+    /// manuelle : `command = "zcode-acp"`, `args = ["server"]`).
+    ///
+    /// Le pont auto-découvre le CLI ZCode (`ZCODE_BIN`, sinon `zcode` dans
+    /// le `PATH`, sinon le bundle Desktop) — Rucher ne résout que le pont.
+    ///
+    /// Modes : `ReadOnly` → `plan` exigé, `AutoAcceptEdits` → `edit` (repli
+    /// `build`), `Auto` → `build` (repli `guarded`), `FullAccess` → `yolo`
+    /// exigé (erreur explicite sinon ; `auto`, interne réservé, jamais
+    /// choisi). L'authentification du pont (`zcode-credentials`) est
+    /// vérifiée automatiquement après `initialize` si elle est annoncée.
+    pub fn zcode(command: impl Into<String>, args: Vec<String>) -> Self {
+        Self::with_profile(
+            AcpProfile {
+                flavor: AcpFlavor::Zcode,
+                resume: true,
+                dynamic_models: true,
+                permission_modes: ZCODE_PERMISSION_MODES,
+                subagents: false,
+            },
+            "zcode",
+            "Z.ai ZCode",
+            "zcode",
             command,
             args,
             Vec::new(),

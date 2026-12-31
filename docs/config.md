@@ -8,7 +8,8 @@ Données : `~/.rucher` (surcharge : `RUCHER_HOME`), base SQLite `rucher.db`, wor
 `rucher setup` détecte les agents installés (Codex CLI, OpenCode, Mistral Vibe, Google
 Antigravity CLI, Claude CLI via `claude-agent-acp`, DeepSeek Harness via `dsh`,
 Grok Build via `grok agent stdio`, Kimi Code via `kimi acp`, Muse Code via
-`muse acp`, GitHub Copilot via `copilot --acp --stdio`) et écrit un `config.toml` minimal avec `enabled = true` pour chacun :
+`muse acp`, GitHub Copilot via `copilot --acp --stdio`, Z.ai ZCode via
+`zcode-acp-server`) et écrit un `config.toml` minimal avec `enabled = true` pour chacun :
 - `--dry-run` affiche le chemin cible et le TOML sans rien écrire ;
 - sans `--force`, une configuration existante n'est jamais écrasée ;
 - les étapes suivantes (auth, sandbox Windows Codex, `rucher doctor`, lancement) sont
@@ -76,7 +77,7 @@ args = ["app-server"]
 ```
 
 `rucher doctor` affiche la source retenue (`config`, `path`, `windows-alias`, `windows-store`,
-`macos-app`, `npm`, `uv-tools`, `user-install`).
+`macos-app`, `npm`, `uv-tools`, `user-install`, `desktop`).
 Si le package Store est mis à jour, le chemin versionné change : en mode `auto`, Rucher relit le
 package au probe/au démarrage suivant (et retente une résolution si le binaire a disparu).
 
@@ -318,7 +319,8 @@ enabled = true
 ## DeepSeek Harness (ACP)
 
 Rucher pilote **DeepSeek Harness** via son harnais CLI officiel `dsh`
-(package npm `@deepseek-ai/dsh`), avec le profil ACP `dsh --profile acp`
+(package npm `@deepseek-ai/dsh`, ou CLI bundlé dans l'application Desktop
+DeepSeek Harness), avec le profil ACP `dsh --profile acp`
 (ACP v1 sur stdio ; `stdout` est réservé au protocole). Le profil ACP
 officiel annonce `sessionCapabilities: { close, list, resume }`, pas de
 `session/load`, pas de modes ACP, et `authMethods: []` (authentification
@@ -327,16 +329,27 @@ gérée par le harnais lui-même).
 ```toml
 [providers.deepseek]
 enabled = true
-# command absent ou "auto" : détection automatique de dsh dans le PATH
+# command absent ou "auto" : détection automatique de dsh
 # ordre : command explicite (fichier ou PATH) > PATH (dsh)
+#         > Desktop bundlé (source desktop) :
+#           %LOCALAPPDATA%\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd (Windows)
+#           ~/.local/bin/dsh et ~/Applications/DeepSeek Harness.app/.../dsh (Unix)
+#           /usr/local/bin/dsh et /Applications/DeepSeek Harness.app/.../dsh (macOS)
 # command = "dsh"
 # args omis = ["--profile", "acp"] ; un args explicite remplace le défaut
 # args = ["--profile", "acp"]
 ```
 
 - **Installation** : `npm install -g @deepseek-ai/dsh` (prérequis :
-  Node.js/npm ; le harnais est en preview officielle). Vérifier la
-  présence du binaire avec `dsh --profile acp --help`.
+  Node.js/npm ; le harnais est en preview officielle), ou l'application
+  **Desktop DeepSeek Harness**, qui bundle le même CLI hors `PATH` :
+  `%LOCALAPPDATA%\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd`
+  sous Windows (un `.cmd`, pas un `.exe`), `~/.local/bin/dsh` sur Linux et
+  `/usr/local/bin/dsh` sur macOS, plus le bundle
+  `DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh`. Le menu
+  « Manage dsh Command » de l'app Desktop peut aussi enregistrer `dsh`
+  dans le `PATH` de l'utilisateur. Vérifier la présence du binaire avec
+  `dsh --version` et `dsh --profile acp --help`.
 - **Authentification** : le harnais gère seul ses credentials ; Rucher ne
   lit, ne copie ni ne journalise aucun secret.
   - `DEEPSEEK_API_KEY` dans l'environnement du serveur Rucher (héritée par
@@ -636,6 +649,78 @@ enabled = true
   `configOptions`/`modes` peuvent varier selon les versions) ;
   `thread.rollback`/`thread.rewind` passent par reconstruction de contexte
   (handoff), comme pour les autres providers ACP sans rollback natif.
+
+## Z.ai ZCode (ACP)
+
+Rucher pilote **Z.ai ZCode** via le pont ACP communautaire
+`zcode-acp-server` : le CLI ZCode n'a **pas** de mode ACP natif (feature
+request ouverte côté Z.ai) ; le pont (package npm, Node.js >= 24 requis)
+lance `zcode app-server --stdio` en dessous et traduit vers ACP. Rucher
+ne résout que le pont — c'est lui qui auto-découvre le CLI ZCode :
+`ZCODE_BIN` > `zcode` dans le `PATH` > bundle Desktop
+(`%LOCALAPPDATA%\Programs\ZCode\resources\glm\zcode.cjs` sous Windows,
+`/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs` sur macOS,
+`/opt/ZCode/resources/glm/zcode.cjs` ou `/usr/lib/zcode/glm/zcode.cjs`
+sous Linux).
+
+```toml
+[providers.zcode]
+enabled = true
+# command absent ou "auto" : détection automatique de zcode-acp-server
+# ordre : command explicite (fichier ou PATH) > PATH (zcode-acp-server)
+#         > shim npm Windows %APPDATA%\npm\zcode-acp-server.cmd (source npm)
+#         > ~/.local/bin/zcode-acp-server (Unix, source user-install)
+# command = "zcode-acp-server"
+# args omis = [] (le pont se lance sans argument ; alternative manuelle :
+# command = "zcode-acp", args = ["server"])
+```
+
+- **Installation** : `npm install -g zcode-acp-server` (Node.js >= 24),
+  plus ZCode Desktop ou le CLI ZCode en dessous (auto-découvert par le
+  pont, ou `ZCODE_BIN` explicite). Vérifier le pont avec
+  `zcode-acp-server --help` (ou la commande configurée).
+- **Authentification** : le pont annonce **une seule méthode agent**
+  `zcode-credentials` ; `authenticate({ methodId: "zcode-credentials" })`
+  est une vérification de disponibilité (credentials présents → `{}`, sinon
+  erreur `-32000` actionnable). Rucher l'appelle automatiquement après
+  `initialize` si elle est annoncée (sans `_meta`, méthode forçable via
+  `RUCHER_ZCODE_AUTH_METHOD`). Les credentials viennent de ZCode
+  Desktop/CLI (`$ZCODE_HOME/v2/config.json`, `provider_config.json`,
+  `credentials.json` ; `ZCODE_HOME` vaut `~/.zcode` par défaut) ou d'un
+  compte privé du pont créé par `zcode-acp setup --provider zai|bigmodel`
+  (`$ZCODE_HOME/v2/acp-accounts.json`, owner-only). Aucun login interactif
+  côté éditeur. La sonde `rucher doctor`/`setup` teste seulement la
+  présence d'un fichier non vide (`metadata` uniquement, contenu jamais
+  lu ni journalisé).
+- **Modèles & variants** : `zcode-default` côté Rucher conserve le modèle
+  par défaut de ZCode. Le catalogue `provider.models` est dynamique
+  (`configOptions` de `session/new` : `model`, catégorie `model`, dont les
+  valeurs opaques `providerId\modelId` sont conservées telles quelles ;
+  `thought`, catégorie `thought_level`, variants d'effort) ; la sélection
+  passe par `session/set_config_option`. Un `_meta.zcode.providers`
+  éventuel est ignoré.
+- **Modes (`RuntimeMode` → mode ACP)** :
+
+  | Rucher | ZCode | Comportement |
+  |---|---|---|
+  | `ReadOnly` | `plan` | **Exigé** : erreur explicite si la surface ou `plan` est absent. `plan` restreint écritures/commandes, sans sandbox OS strict. |
+  | `AutoAcceptEdits` | `edit` (repli `build`) | Éditions du workspace typiquement auto-approuvées, le reste suit `build`. |
+  | `Auto` | `build` (repli `guarded`) | Défaut ZCode : demandes d'approbation normales. |
+  | `FullAccess` | `yolo` | **Exigé** : erreur explicite si `yolo` absent (pas de repli permissif). `yolo` saute les prompts ordinaires ; deny/hooks peuvent rester. |
+
+  Les autres valeurs connues sont `guarded` (appels ordinaires tolérants,
+  commandes dangereuses demandées). `auto` est un mode **interne réservé**
+  de ZCode : Rucher ne le choisit jamais. Application via l'option `mode`
+  des `configOptions` (`session/set_config_option`) sinon les modes
+  top-level (`session/set_mode`).
+- **Reprise** : `resume = true`, `dynamic_models = true`,
+  `subagents = false`, `conversation_rollback = false` (`loadSession`/
+  resume/close selon les capacités annoncées par le pont).
+- **Limites** : pont **communautaire** (pas un mode ACP natif de ZCode) —
+  les surfaces exposées peuvent varier avec ses versions ; `plan` n'est
+  pas un sandbox OS strict ; `thread.rollback`/`thread.rewind` passent par
+  reconstruction de contexte (handoff), comme pour les autres providers
+  ACP sans rollback natif.
 
 ## Agents spécialisés
 

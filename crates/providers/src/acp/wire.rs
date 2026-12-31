@@ -178,11 +178,17 @@ pub fn model_option(result: &Value) -> Option<&Value> {
 }
 
 /// Option de variante / effort (`id = effort`/`thought_level`/`thinking`/
-/// `reasoning_effort` ou `category = thought_level`).
+/// `reasoning_effort`/`thought` ou `category = thought_level`).
 pub fn effort_option(result: &Value) -> Option<&Value> {
-    ["effort", "thought_level", "thinking", "reasoning_effort"]
-        .into_iter()
-        .find_map(|id| config_option(result, id, "thought_level"))
+    [
+        "effort",
+        "thought_level",
+        "thinking",
+        "reasoning_effort",
+        "thought",
+    ]
+    .into_iter()
+    .find_map(|id| config_option(result, id, "thought_level"))
 }
 
 pub fn config_option_id(option: &Value) -> Option<&str> {
@@ -891,6 +897,47 @@ pub fn select_copilot_changes(
         }
     }
     Ok(changes)
+}
+
+/// Choisit le mode ACP de ZCode (pont `zcode-acp-server`) en repli sûr :
+/// - `ReadOnly` exige `plan` (erreur explicite si surface absente ou `plan`
+///   non proposé — `plan` restreint écritures/commandes, sans sandbox OS) ;
+/// - `AutoAcceptEdits` → `edit` sinon `build` ;
+/// - `Auto` → `build` sinon `guarded` ;
+/// - `FullAccess` → `yolo` **exigé** (erreur explicite si absent : jamais de
+///   repli permissif silencieux, et `auto` — mode interne réservé — n'est
+///   jamais choisi).
+pub fn select_zcode_mode(
+    result: &Value,
+    runtime_mode: RuntimeMode,
+) -> Result<Option<ModeChange>, String> {
+    let (preferred, fallback, required): (&[&str], &[&str], bool) = match runtime_mode {
+        RuntimeMode::ReadOnly => (&["plan"], &[], true),
+        RuntimeMode::AutoAcceptEdits => (&["edit"], &["build"], false),
+        RuntimeMode::Auto => (&["build"], &["guarded"], false),
+        RuntimeMode::FullAccess => (&["yolo"], &[], true),
+    };
+    select_mode_change(
+        result,
+        preferred,
+        fallback,
+        None,
+        required,
+        match runtime_mode {
+            RuntimeMode::ReadOnly => {
+                "Z.ai ZCode: surface de modes absente (ni configOptions.mode ni modes) ; impossible de garantir le mode lecture seule (plan)."
+            }
+            _ => {
+                "Z.ai ZCode: surface de modes absente (ni configOptions.mode ni modes) ; impossible d'activer FullAccess (yolo)."
+            }
+        },
+        match runtime_mode {
+            RuntimeMode::ReadOnly => {
+                "Z.ai ZCode: mode `plan` (lecture seule) non proposé par l'agent."
+            }
+            _ => "Z.ai ZCode: mode `yolo` (FullAccess) non proposé par l'agent.",
+        },
+    )
 }
 
 pub fn extract_session_id(result: &Value) -> Option<String> {
@@ -2105,6 +2152,177 @@ mod tests {
                 .iter()
                 .all(|(_, value)| value != COPILOT_AUTOPILOT_URL)
         );
+    }
+
+    fn zcode_config_result(current: &str, values: &[&str]) -> Value {
+        json!({
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "currentValue": current,
+                "options": values.iter().map(|value| json!({"value": value})).collect::<Vec<_>>()
+            }]
+        })
+    }
+
+    #[test]
+    fn zcode_mode_mapping_covers_all_runtime_modes() {
+        let values = ["plan", "build", "edit", "guarded", "yolo", "auto"];
+        let change = select_zcode_mode(
+            &zcode_config_result("build", &values),
+            RuntimeMode::ReadOnly,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            change.channel,
+            ModeChannel::ConfigOption {
+                config_id: "mode".to_owned()
+            }
+        );
+        assert_eq!(change.value.as_deref(), Some("plan"));
+
+        let change = select_zcode_mode(
+            &zcode_config_result("build", &values),
+            RuntimeMode::AutoAcceptEdits,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(change.value.as_deref(), Some("edit"));
+
+        // edit absent : repli build (déjà courant ici -> aucun envoi).
+        let change = select_zcode_mode(
+            &zcode_config_result("build", &["plan", "build"]),
+            RuntimeMode::AutoAcceptEdits,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(change.value, None);
+
+        let change = select_zcode_mode(&zcode_config_result("plan", &values), RuntimeMode::Auto)
+            .unwrap()
+            .unwrap();
+        assert_eq!(change.value.as_deref(), Some("build"));
+
+        // build absent : repli guarded.
+        let change = select_zcode_mode(
+            &zcode_config_result("plan", &["plan", "guarded"]),
+            RuntimeMode::Auto,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(change.value.as_deref(), Some("guarded"));
+
+        let change = select_zcode_mode(
+            &zcode_config_result("build", &values),
+            RuntimeMode::FullAccess,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(change.value.as_deref(), Some("yolo"));
+    }
+
+    #[test]
+    fn zcode_mode_requires_plan_and_yolo_and_never_picks_auto() {
+        // plan absent / surface absente en ReadOnly : erreur explicite.
+        assert!(
+            select_zcode_mode(
+                &zcode_config_result("build", &["build"]),
+                RuntimeMode::ReadOnly
+            )
+            .is_err()
+        );
+        assert!(select_zcode_mode(&json!({}), RuntimeMode::ReadOnly).is_err());
+        // yolo absent en FullAccess : erreur explicite, même si `auto`
+        // (mode interne réservé) est proposé.
+        let err = select_zcode_mode(
+            &zcode_config_result("build", &["build", "auto"]),
+            RuntimeMode::FullAccess,
+        )
+        .unwrap_err();
+        assert!(err.contains("yolo"), "{err}");
+        assert!(select_zcode_mode(&json!({}), RuntimeMode::FullAccess).is_err());
+        // Sans surface et mode non exigeant : rien à appliquer.
+        assert_eq!(
+            select_zcode_mode(&json!({}), RuntimeMode::Auto).unwrap(),
+            None
+        );
+        // `auto` seul proposé en Auto : aucun changement (jamais choisi).
+        let change = select_zcode_mode(&zcode_config_result("auto", &["auto"]), RuntimeMode::Auto)
+            .unwrap()
+            .unwrap();
+        assert_eq!(change.value, None);
+    }
+
+    #[test]
+    fn zcode_mode_supports_top_level_modes() {
+        let top = json!({
+            "modes": {
+                "currentModeId": "build",
+                "availableModes": [
+                    {"id": "plan"},
+                    {"id": "build"},
+                    {"id": "edit"},
+                    {"id": "guarded"},
+                    {"id": "yolo"}
+                ]
+            }
+        });
+        let change = select_zcode_mode(&top, RuntimeMode::AutoAcceptEdits)
+            .unwrap()
+            .unwrap();
+        assert_eq!(change.channel, ModeChannel::SessionMode);
+        assert_eq!(change.value.as_deref(), Some("edit"));
+        let change = select_zcode_mode(&top, RuntimeMode::ReadOnly)
+            .unwrap()
+            .unwrap();
+        assert_eq!(change.value.as_deref(), Some("plan"));
+        // Préférence configOptions quand les deux surfaces sont présentes.
+        let mut both = top.clone();
+        both["configOptions"] =
+            zcode_config_result("build", &["build", "yolo"])["configOptions"].clone();
+        let change = select_zcode_mode(&both, RuntimeMode::FullAccess)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(change.channel, ModeChannel::ConfigOption { .. }));
+    }
+
+    #[test]
+    fn zcode_thought_option_is_an_effort_option() {
+        let result = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "zai\\GLM-5",
+                    "options": [{"value": "zai\\GLM-5", "name": "GLM-5"}]
+                },
+                {
+                    "id": "thought",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [
+                        {"value": "low"},
+                        {"value": "high"}
+                    ]
+                }
+            ]
+        });
+        assert_eq!(
+            effort_option(&result).and_then(config_option_id),
+            Some("thought")
+        );
+        assert_eq!(
+            parse_variants(&result)
+                .iter()
+                .map(|variant| variant.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["low", "high"]
+        );
+        // Valeur de modèle opaque providerId\modelId conservée telle quelle.
+        let models = parse_models(&result);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "zai\\GLM-5");
     }
 
     #[test]

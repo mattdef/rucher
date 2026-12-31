@@ -9,7 +9,7 @@ use super::SetupArgs;
 use super::auth_probe::{
     antigravity_auth_status, claude_auth_status, codex_auth_path, copilot_auth_status,
     deepseek_auth_status, grok_auth_status, kimi_auth_status, muse_auth_status,
-    opencode_auth_status, vibe_api_key_available,
+    opencode_auth_status, vibe_api_key_available, zcode_auth_status,
 };
 use super::fail;
 
@@ -99,6 +99,13 @@ fn detect_setup_providers() -> Vec<SetupProvider> {
             source: resolved.source,
         });
     }
+    if let Ok(resolved) = rucher_providers::resolve_zcode_command(None) {
+        detected.push(SetupProvider {
+            id: "zcode",
+            program: resolved.program,
+            source: resolved.source,
+        });
+    }
     detected
 }
 
@@ -121,6 +128,7 @@ pub(super) fn setup_config_toml(ids: &[&str]) -> String {
             "kimi" => ("kimi", "Kimi Code (kimi acp)"),
             "muse" => ("muse", "Muse Code (muse acp)"),
             "copilot" => ("copilot", "GitHub Copilot (copilot --acp --stdio)"),
+            "zcode" => ("zcode", "Z.ai ZCode (zcode-acp-server)"),
             other => (other, other),
         };
         output.push_str(&format!(
@@ -191,7 +199,7 @@ pub(super) fn cmd_setup(args: SetupArgs) -> Result<(), Box<dyn Error>> {
     let detected = detect_setup_providers();
     if detected.is_empty() {
         println!(
-            "Aucun agent détecté (Codex CLI, OpenCode, Mistral Vibe, Google Antigravity, Claude CLI, DeepSeek Harness, Grok Build, Kimi Code, Muse Code, GitHub Copilot)."
+            "Aucun agent détecté (Codex CLI, OpenCode, Mistral Vibe, Google Antigravity, Claude CLI, DeepSeek Harness, Grok Build, Kimi Code, Muse Code, GitHub Copilot, Z.ai ZCode)."
         );
         println!("Rien n'a été écrit.");
         println!("\nInstallez au moins un agent, puis relancez `rucher setup` :");
@@ -218,6 +226,9 @@ pub(super) fn cmd_setup(args: SetupArgs) -> Result<(), Box<dyn Error>> {
         );
         println!(
             "  - GitHub Copilot : npm install -g @github/copilot (Node 22+), winget install GitHub.Copilot (Windows) ou brew install --cask copilot-cli (ACP `copilot --acp --stdio` ; auth `copilot login`)"
+        );
+        println!(
+            "  - Z.ai ZCode : npm install -g zcode-acp-server (pont ACP communautaire, Node.js >= 24 ; ZCode Desktop/CLI requis en dessous, credentials dans ~/.zcode ou `zcode-acp setup --provider zai`, ou ZCODE_BIN)"
         );
         return Ok(());
     }
@@ -427,6 +438,28 @@ fn print_setup_next_steps(detected: &[SetupProvider]) {
                     }
                     None => println!("  - GitHub Copilot : détecté."),
                 }
+            }
+            "zcode" => {
+                let (auth, suggestion) = zcode_auth_status(None);
+                match auth {
+                    Some(report) if report.status == "ok" => {
+                        println!("  - Z.ai ZCode : {}.", report.detail);
+                    }
+                    Some(report) => {
+                        println!("  - Z.ai ZCode : {}.", report.detail);
+                        if let Some(suggestion) = suggestion {
+                            println!("    {suggestion}");
+                        } else {
+                            println!(
+                                "    Connectez-vous dans ZCode puis relancez `rucher doctor`."
+                            );
+                        }
+                    }
+                    None => println!("  - Z.ai ZCode : détecté."),
+                }
+                println!(
+                    "    Le pont `zcode-acp-server` pilote le CLI ZCode (`zcode app-server --stdio`) découvert automatiquement (ZCODE_BIN / PATH / bundle Desktop)."
+                );
             }
             other => println!("  - {other} : détecté."),
         }

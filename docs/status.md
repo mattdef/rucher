@@ -72,7 +72,9 @@ du README pour le garder lisible.
   ou credential sauvegardé (`~/.config/muse/auth.json`, `providers` non
   vide), GitHub Copilot : `COPILOT_GITHUB_TOKEN`/`GH_TOKEN`/`GITHUB_TOKEN`
   dans l'env (nom seul, jamais la valeur) ou login dans
-  `$COPILOT_HOME/config.json` / `~/.copilot/config.json`)), sonde
+  `$COPILOT_HOME/config.json` / `~/.copilot/config.json`, Z.ai ZCode :
+  credentials dans `$ZCODE_HOME/v2/` ou compte pont `acp-accounts.json`
+  non vides (`metadata` uniquement))), sonde
   `windowsSandbox/readiness` du Codex sur Windows, détecte les agents installés non configurés,
   et affiche une section « Suggestions » actionnable. `rucher doctor --json` expose le même
   rapport structuré (scripting) ; il valide aussi la section `[agents.*]` (rapport JSON
@@ -80,7 +82,8 @@ du README pour le garder lisible.
   installés (Codex CLI, OpenCode, Mistral Vibe, Antigravity CLI, Claude CLI via
   `claude-agent-acp`, DeepSeek Harness via `dsh`, Grok Build via
   `grok agent stdio`, Kimi Code via `kimi acp`, Muse Code via `muse acp`,
-  GitHub Copilot via `copilot --acp --stdio`) et écrit `config.toml` (sans
+  GitHub Copilot via `copilot --acp --stdio`, Z.ai ZCode via
+  `zcode-acp-server`) et écrit `config.toml` (sans
   écraser sans `--force`, écriture atomique), puis affiche les étapes d'auth/sandbox restantes.
 - Agents spécialisés natifs : catalogue de 10 agents intégrés (`agent.list`, sélection
   `Ctrl+N`/`Ctrl+M`, affichés dans l'en-tête), configuration `[agents.<id>]` de
@@ -220,7 +223,10 @@ du README pour le garder lisible.
 - **DeepSeek Harness** : provider `deepseek` via le harnais CLI officiel
   `dsh` (`@deepseek-ai/dsh`), profil ACP `dsh --profile acp` (arguments
   par défaut `["--profile", "acp"]` ; un `args` explicite remplace le
-  défaut). Résolution : `config explicite > PATH (dsh)`. Catalogue
+  défaut). Résolution : `config explicite > PATH (dsh) > CLI bundlé Desktop`
+  (source `desktop` : `%LOCALAPPDATA%\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd`
+  sous Windows, `~/.local/bin/dsh`, `/usr/local/bin/dsh` et bundles
+  `DeepSeek Harness.app` sous Unix/macOS). Catalogue
   dynamique (`configOptions` `model` groupés par fournisseur — valeurs
   opaques JSON conservées telles quelles comme ids — et variants
   `reasoning_effort`, valeur `""` = défaut fournisseur ignorée) ;
@@ -234,9 +240,14 @@ du README pour le garder lisible.
   (capacités, args par défaut/explicites, payload DSH réaliste, absence
   de `clientCapabilities.subagents`, modèle + `reasoning_effort`, prompt,
   `session/close`), sonde réelle `#[ignore]` `probe_deepseek_handshake`
-  fournie. **Non validé sur ce poste** : `dsh` est absent au moment de
-  l'implémentation, aucun résultat réel n'est donc revendiqué pour
-  DeepSeek Harness ici.
+  fournie. **Sur ce poste** : le package npm global n'est pas installé,
+  mais l'app **DeepSeek Harness Desktop** l'est — son CLI bundlé
+  (`%LOCALAPPDATA%\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd`,
+  un `.cmd` et non un `.exe`, absent du `PATH`) est désormais détecté
+  automatiquement (source `desktop`) ; vérifié sur la machine :
+  `dsh --version` → `0.4.0-rc.2`, `dsh --profile acp --help` OK, et sonde
+  réelle `probe_deepseek_handshake` OK (handshake + `session/new` via
+  `dsh --profile acp`, sans tour LLM).
 
 - **Grok Build** : provider `grok` via `grok agent stdio` (arguments par
   défaut `["agent", "stdio"]` ; un `args` explicite remplace tout le
@@ -318,10 +329,33 @@ du README pour le garder lisible.
   dans le `PATH` et répond « GitHub Copilot CLI was not found »), aucun
   résultat réel n'est donc revendiqué pour GitHub Copilot ici.
 
+- **Z.ai ZCode** : provider `zcode` via le pont ACP **communautaire**
+  `zcode-acp-server` (`npm install -g zcode-acp-server`, Node.js >= 24) —
+  le CLI ZCode n'a pas de mode ACP natif ; le pont lance
+  `zcode app-server --stdio` (auto-découvert : `ZCODE_BIN` > PATH > bundle
+  Desktop). Commande par défaut `zcode-acp-server` **sans argument**
+  (`zcode-acp server` en configuration manuelle). Résolution du pont :
+  `config explicite > PATH (zcode-acp-server) > shim npm Windows
+  (%APPDATA%\npm\zcode-acp-server.cmd) > ~/.local/bin/zcode-acp-server`
+  (Unix). Catalogue dynamique (`configOptions` `model` opaque
+  `providerId\modelId`, `thought`/`thought_level`) ; modes
+  (`ReadOnly → plan` exigé, `AutoAcceptEdits → edit` sinon `build`,
+  `Auto → build` sinon `guarded`, `FullAccess → yolo` exigé ; `auto`
+  interne jamais choisi) via l'option `mode` ou `session/set_mode` ;
+  `resume`, `dynamic_models`, pas de sous-agents ni de rollback natif.
+  Auth pont automatique `authenticate("zcode-credentials")` quand annoncée
+  (vérification de disponibilité, refus `-32000` actionnable : ZCode
+  Desktop/`~/.zcode` ou `zcode-acp setup --provider zai|bigmodel`).
+  Fixtures duplex et tests unitaires fournis, sonde réelle `#[ignore]`
+  `probe_zcode_handshake` fournie. **Non validé sur ce poste** : ni le
+  pont (`zcode-acp-server`) ni ZCode Desktop/CLI (`~/.zcode` absent) n'y
+  sont installés au moment de l'implémentation, aucun résultat réel n'est
+  donc revendiqué pour Z.ai ZCode ici.
+
 ## Limites connues
 
 - Le rollback conversationnel **natif** reste limité aux providers qui le supportent
-  (Codex, fake) ; pour ACP (dont Antigravity, Claude CLI, DeepSeek Harness, Grok Build, Kimi Code, Muse Code et GitHub Copilot), `thread.rollback` comme `thread.rewind`
+  (Codex, fake) ; pour ACP (dont Antigravity, Claude CLI, DeepSeek Harness, Grok Build, Kimi Code, Muse Code, GitHub Copilot et Z.ai ZCode), `thread.rollback` comme `thread.rewind`
   restaurent fichiers et conversation par reconstruction de contexte (handoff) : le
   checkpoint n'est plus refusé. La capacité est relue sur le provider courant du registre,
   y compris après un changement de provider via `thread.update` (le booléen stocké à la

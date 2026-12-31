@@ -55,7 +55,7 @@ apps/rucher        binaire unique (serve, attach, pair, doctor, setup)
 crates/protocol    JSON-RPC 2.0 versionné (v2) et DTOs partagés
 crates/core        domaine pur : ThreadState, Command, decide, Event, Effect
 crates/store       SQLite (WAL, migrations, projections, outbox, rétention)
-crates/providers   capacités, registre, fake, ACP (OpenCode, Vibe, Antigravity, Claude via adaptateur officiel, DeepSeek Harness, Grok Build, Kimi Code, Muse Code, GitHub Copilot), Codex, supervision, JSON-RPC stdio
+crates/providers   capacités, registre, fake, ACP (OpenCode, Vibe, Antigravity, Claude via adaptateur officiel, DeepSeek Harness, Grok Build, Kimi Code, Muse Code, GitHub Copilot, Z.ai ZCode via pont communautaire), Codex, supervision, JSON-RPC stdio
 crates/vcs         git/gh : worktrees, diff, commit/push/PR, checkpoints/rollback
 crates/server      orchestrateur, workers d'effets, runtime providers, VCS, RPC/auth
 crates/client      client WebSocket asynchrone (notifications, reconnexion)
@@ -83,6 +83,9 @@ Prérequis : Rust stable `1.99.1` (épinglé par `rust-toolchain.toml` et lu par
 
 ## État / limites connues
 
+- Version `0.4.2` : détection du CLI bundlé DeepSeek Harness Desktop
+  (`dsh.cmd` sous Windows, source `desktop`) et provider Z.ai ZCode via le
+  pont communautaire `zcode-acp-server`.
 - Version `0.4.1` : nouveaux providers ACP Claude CLI (via l'adaptateur officiel
   `claude-agent-acp`), DeepSeek Harness (`dsh --profile acp`), Grok Build
   (`grok agent stdio`), Kimi Code (`kimi acp`), Muse Code (Meta, `muse acp`) et

@@ -153,8 +153,8 @@ mod tests {
     use super::auth_probe::{
         classify_antigravity_auth, classify_claude_auth, classify_copilot_auth,
         classify_deepseek_auth, classify_grok_auth, classify_kimi_auth, classify_muse_auth,
-        copilot_config_has_login, dotenv_has_non_empty_key, kimi_config_has_provider_credentials,
-        muse_auth_file_has_provider,
+        classify_zcode_auth, copilot_config_has_login, dotenv_has_non_empty_key,
+        kimi_config_has_provider_credentials, muse_auth_file_has_provider,
     };
     use super::doctor::{
         AgentReport, AuthReport, ConfigReport, DataDirReport, DetectedProviderReport, DoctorReport,
@@ -559,6 +559,55 @@ mod tests {
         assert!(!copilot_config_has_login(r#"{"copilot_tokens":{}}"#));
         assert!(!copilot_config_has_login("{}"));
         assert!(!copilot_config_has_login("pas du json"));
+    }
+
+    #[test]
+    fn setup_toml_enables_zcode_with_expected_label() {
+        let toml_text = setup_config_toml(&["codex", "zcode"]);
+        assert!(toml_text.contains("# Z.ai ZCode (zcode-acp-server)"));
+        assert!(toml_text.contains("[providers.zcode]\nenabled = true"));
+        let parsed = ProvidersConfig::from_toml_str(&toml_text).unwrap();
+        assert_eq!(
+            parsed.providers.get("zcode").and_then(|cfg| cfg.enabled),
+            Some(true)
+        );
+        assert!(!parsed.providers.contains_key("vibe"));
+    }
+
+    #[test]
+    fn zcode_auth_classification_covers_signals() {
+        // Credentials Desktop/CLI dans ~/.zcode : ok, même sans pont.
+        let (report, suggestion) = classify_zcode_auth(true, false, false);
+        assert_eq!(report.status, "ok");
+        assert_eq!(report.ok, Some(true));
+        assert!(report.detail.contains(".zcode"));
+        assert!(suggestion.is_none());
+
+        // Compte privé du pont (zcode-acp setup) : ok.
+        let (report, suggestion) = classify_zcode_auth(false, true, false);
+        assert_eq!(report.status, "ok");
+        assert!(report.detail.contains("acp-accounts.json"));
+        assert!(suggestion.is_none());
+
+        // Pont introuvable et aucun credential : unchecked.
+        let (report, suggestion) = classify_zcode_auth(false, false, false);
+        assert_eq!(report.status, "unchecked");
+        assert!(report.ok.is_none());
+        assert!(report.detail.contains("zcode-acp-server"));
+        assert!(suggestion.is_none());
+
+        // Aucun signal alors que le pont est présent : missing + suggestion.
+        let (report, suggestion) = classify_zcode_auth(false, false, true);
+        assert_eq!(report.status, "missing");
+        assert_eq!(report.ok, Some(false));
+        assert!(report.detail.contains("aucun identifiant ZCode"));
+        let suggestion = suggestion.unwrap();
+        assert!(suggestion.contains("zcode-acp setup"), "{suggestion}");
+        assert!(suggestion.contains("~/.zcode"), "{suggestion}");
+        assert!(
+            suggestion.contains("npm install -g zcode-acp-server"),
+            "{suggestion}"
+        );
     }
 
     #[test]

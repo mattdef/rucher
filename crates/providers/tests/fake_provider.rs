@@ -944,6 +944,78 @@ fn registry_from_config_registers_copilot_with_explicit_binary() {
 }
 
 #[test]
+fn registry_from_config_registers_zcode_with_explicit_binary() {
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let exe = dir.path().join(if cfg!(windows) {
+        "zcode-acp-server.cmd"
+    } else {
+        "zcode-acp-server"
+    });
+    std::fs::write(&exe, b"stub").unwrap();
+    let config = ProvidersConfig {
+        providers: BTreeMap::from([(
+            "zcode".to_owned(),
+            ProviderConfig {
+                enabled: Some(true),
+                command: Some(exe.to_string_lossy().into_owned()),
+                args: Vec::new(),
+                scenario: None,
+            },
+        )]),
+    };
+    let registry = ProviderRegistry::from_config(&config).unwrap();
+    let infos = registry.list();
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].id, "zcode");
+    assert_eq!(infos[0].name, "Z.ai ZCode");
+    assert!(infos[0].available);
+    assert_eq!(infos[0].detail.as_deref(), Some("source: config"));
+    assert!(infos[0].capabilities.resume);
+    assert!(!infos[0].capabilities.subagents);
+    assert!(!infos[0].capabilities.conversation_rollback);
+    assert_eq!(
+        infos[0].capabilities.permission_modes,
+        vec![
+            RuntimeMode::ReadOnly,
+            RuntimeMode::AutoAcceptEdits,
+            RuntimeMode::Auto,
+            RuntimeMode::FullAccess
+        ]
+    );
+    assert_eq!(infos[0].capabilities.models[0].id, "zcode-default");
+    assert_eq!(registry.get("zcode").unwrap().info().id, "zcode");
+
+    // Args explicites transmis tels quels (alternative zcode-acp server).
+    let explicit = ProvidersConfig {
+        providers: BTreeMap::from([(
+            "zcode".to_owned(),
+            ProviderConfig {
+                enabled: Some(true),
+                command: Some("zcode-acp".to_owned()),
+                args: vec!["server".to_owned()],
+                scenario: None,
+            },
+        )]),
+    };
+    let explicit_registry = ProviderRegistry::from_config(&explicit).unwrap();
+    assert_eq!(explicit_registry.list()[0].id, "zcode");
+    assert!(!explicit_registry.list()[0].available);
+
+    let disabled = ProvidersConfig {
+        providers: BTreeMap::from([(
+            "zcode".to_owned(),
+            ProviderConfig {
+                enabled: Some(false),
+                ..ProviderConfig::default()
+            },
+        )]),
+    };
+    assert!(ProviderRegistry::from_config(&disabled).unwrap().is_empty());
+}
+
+#[test]
 fn registry_from_config_registers_acp_and_codex() {
     use std::collections::BTreeMap;
 
