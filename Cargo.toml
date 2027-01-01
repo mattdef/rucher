@@ -35,7 +35,7 @@ rucher-tui = { version = "0.4.6", path = "crates/tui" }
 # Runtime et transport
 tokio = { version = "1.55.0", features = ["full"] }
 axum = { version = "0.8.9", features = ["ws"] }
-tokio-tungstenite = "0.29.0"
+tokio-tungstenite = "0.30.0"
 futures-util = "0.3.34"
 tokio-util = { version = "0.7.20", features = ["rt"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
@@ -73,7 +73,7 @@ windows-sys = "0.101.0"
 toml = "1.2.3"
 sha2 = "0.11.3"
 hex = "0.4.3"
-base64 = "0.22.1"
+base64 = "0.23.1"
 regex = "1.13.2"
 getrandom = "0.4.4"
 
