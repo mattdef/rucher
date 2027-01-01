@@ -12,9 +12,10 @@ fn format_tokens(count: u64) -> String {
 
 pub(super) fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::Transcript;
+    app.layout.transcript_file_links.clear();
     let mut cache = std::mem::take(&mut app.render_cache);
     let mut stream_cache = std::mem::take(&mut app.stream_render_cache);
-    let transcript = build_transcript_lines(app, &mut cache, &mut stream_cache);
+    let (transcript, transcript_links) = build_transcript_lines(app, &mut cache, &mut stream_cache);
     if cache.len() > 500 {
         cache.clear();
     }
@@ -91,7 +92,11 @@ pub(super) fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let text_width = inner.width.saturating_sub(1).max(1);
     let inner_height = inner.height as usize;
-    let visual_rows = crate::transcript::virtualize_rows(&transcript, text_width as usize);
+    let visual_rows = crate::transcript::virtualize_rows_with_links(
+        &transcript,
+        &transcript_links,
+        text_width as usize,
+    );
     let max_scroll = crate::transcript::max_scroll(visual_rows.len(), inner_height);
     app.transcript.max_scroll = max_scroll;
     let scroll_y = if app.transcript.follow {
@@ -129,6 +134,35 @@ pub(super) fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
         rect: content_rect,
         rows: rendered_rows,
     };
+    // Zones cliquables (`Ctrl+clic`) des lignes visibles uniquement, en
+    // coordonnées écran et clippées à `content_rect`.
+    let mut transcript_file_links = Vec::new();
+    for (row_offset, row) in visual_rows[start..end].iter().enumerate() {
+        for link in &row.file_links {
+            let x = content_rect.x.saturating_add(link.start);
+            if x >= content_rect.right() {
+                continue;
+            }
+            let right = x.saturating_add(link.end.saturating_sub(link.start));
+            let clipped_right = right.min(content_rect.right());
+            let width = clipped_right.saturating_sub(x);
+            if width == 0 {
+                continue;
+            }
+            transcript_file_links.push((
+                Rect {
+                    x,
+                    y: content_rect
+                        .y
+                        .saturating_add(row_offset.min(u16::MAX as usize) as u16),
+                    width,
+                    height: 1,
+                },
+                link.target.clone(),
+            ));
+        }
+    }
+    app.layout.transcript_file_links = transcript_file_links;
     frame.render_widget(Paragraph::new(visible), content_rect);
 
     if max_scroll > 0 {
@@ -212,13 +246,22 @@ fn new_conversation_lines(app: &App) -> Vec<Line<'static>> {
     ]
 }
 
+type MarkdownCache<K> = HashMap<
+    K,
+    (
+        usize,
+        Vec<Line<'static>>,
+        Vec<crate::markdown::FileLinkSpan>,
+    ),
+>;
+
 fn build_transcript_lines(
     app: &App,
-    cache: &mut HashMap<MessageId, (usize, Vec<Line<'static>>)>,
-    stream_cache: &mut HashMap<RunId, (usize, Vec<Line<'static>>)>,
-) -> Vec<Line<'static>> {
+    cache: &mut MarkdownCache<MessageId>,
+    stream_cache: &mut MarkdownCache<RunId>,
+) -> (Vec<Line<'static>>, Vec<crate::markdown::FileLinkSpan>) {
     let Some(detail) = &app.detail else {
-        return no_thread_lines(app);
+        return (no_thread_lines(app), Vec::new());
     };
     let search = app
         .transcript
@@ -232,25 +275,27 @@ fn build_transcript_lines(
         cache,
         stream_cache,
         lines: Vec::new(),
+        file_links: Vec::new(),
     };
-    let mut lines = builder.build();
+    let (mut lines, file_links) = builder.build();
     if lines.is_empty() {
         lines.extend(new_conversation_lines(app));
     }
-    lines
+    (lines, file_links)
 }
 
 struct TranscriptBuilder<'a> {
     app: &'a App,
     detail: &'a ThreadDetail,
     search: Option<&'a str>,
-    cache: &'a mut HashMap<MessageId, (usize, Vec<Line<'static>>)>,
-    stream_cache: &'a mut HashMap<RunId, (usize, Vec<Line<'static>>)>,
+    cache: &'a mut MarkdownCache<MessageId>,
+    stream_cache: &'a mut MarkdownCache<RunId>,
     lines: Vec<Line<'static>>,
+    file_links: Vec<crate::markdown::FileLinkSpan>,
 }
 
 impl<'a> TranscriptBuilder<'a> {
-    fn build(mut self) -> Vec<Line<'static>> {
+    fn build(mut self) -> (Vec<Line<'static>>, Vec<crate::markdown::FileLinkSpan>) {
         let app = self.app;
         let detail = self.detail;
         let known_runs: HashMap<RunId, ()> = detail.runs.iter().map(|run| (run.id, ())).collect();
@@ -363,7 +408,7 @@ impl<'a> TranscriptBuilder<'a> {
         if !app.zen_mode && !orphan_subagents.is_empty() {
             self.push_subagents(&orphan_subagents);
         }
-        self.lines
+        (self.lines, self.file_links)
     }
 
     fn push_blank(&mut self) {
@@ -408,18 +453,34 @@ impl<'a> TranscriptBuilder<'a> {
         self.lines.push(Line::from(header_spans));
 
         if !app.zen_mode || message.role == MessageRole::User {
-            let lines = {
+            let (lines, links) = {
                 let cache = &mut *self.cache;
                 match cache.get(&message.id) {
-                    Some((len, lines)) if *len == message.content.len() => lines.clone(),
+                    Some((len, lines, links)) if *len == message.content.len() => {
+                        (lines.clone(), links.clone())
+                    }
                     _ => {
-                        let lines = markdown::render_markdown(&message.content, theme);
-                        cache.insert(message.id, (message.content.len(), lines.clone()));
-                        lines
+                        let rendered = markdown::render_markdown_document(&message.content, theme);
+                        cache.insert(
+                            message.id,
+                            (
+                                message.content.len(),
+                                rendered.lines.clone(),
+                                rendered.file_links.clone(),
+                            ),
+                        );
+                        (rendered.lines, rendered.file_links)
                     }
                 }
             };
-            append_role_lines(&mut self.lines, lines, message.role, theme);
+            append_role_lines(
+                &mut self.lines,
+                &mut self.file_links,
+                lines,
+                links,
+                message.role,
+                theme,
+            );
         }
         for attachment in &message.attachments {
             self.lines.push(Line::from(vec![
@@ -567,18 +628,34 @@ impl<'a> TranscriptBuilder<'a> {
             ]));
         }
         if let Some(text) = stream_text {
-            let lines = {
+            let (lines, links) = {
                 let stream_cache = &mut *self.stream_cache;
                 match stream_cache.get(&run.id) {
-                    Some((len, lines)) if *len == text.len() => lines.clone(),
+                    Some((len, lines, links)) if *len == text.len() => {
+                        (lines.clone(), links.clone())
+                    }
                     _ => {
-                        let lines = markdown::render_markdown(text, theme);
-                        stream_cache.insert(run.id, (text.len(), lines.clone()));
-                        lines
+                        let rendered = markdown::render_markdown_document(text, theme);
+                        stream_cache.insert(
+                            run.id,
+                            (
+                                text.len(),
+                                rendered.lines.clone(),
+                                rendered.file_links.clone(),
+                            ),
+                        );
+                        (rendered.lines, rendered.file_links)
                     }
                 }
             };
-            append_role_lines(&mut self.lines, lines, MessageRole::Assistant, theme);
+            append_role_lines(
+                &mut self.lines,
+                &mut self.file_links,
+                lines,
+                links,
+                MessageRole::Assistant,
+                theme,
+            );
         }
         if let Some(error) = error {
             self.lines.push(Line::from(vec![
@@ -595,10 +672,23 @@ impl<'a> TranscriptBuilder<'a> {
 
 fn append_role_lines(
     out: &mut Vec<Line<'static>>,
+    out_links: &mut Vec<crate::markdown::FileLinkSpan>,
     lines: Vec<Line<'static>>,
+    links: Vec<crate::markdown::FileLinkSpan>,
     role: MessageRole,
     theme: &crate::theme::Theme,
 ) {
+    // Décalage des zones cliquables : ligne du transcript (base = lignes déjà
+    // présentes avant ce message) et +2 colonnes pour le préfixe de rôle.
+    let base_line = out.len();
+    for link in links {
+        out_links.push(crate::markdown::FileLinkSpan {
+            line: base_line + link.line,
+            start: link.start.saturating_add(2),
+            end: link.end.saturating_add(2),
+            target: link.target,
+        });
+    }
     for line in lines {
         let mut spans = Vec::with_capacity(line.spans.len() + 1);
         match role {

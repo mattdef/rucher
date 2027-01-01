@@ -518,12 +518,12 @@ fn apply_agents(table: &mut toml::Table, params: &ConfigUpdateParams) -> Result<
 /// Valide le document sérialisé et construit le nouveau registre :
 /// sections typées, catalogue d'agents, registre de providers, puis
 /// contrôle que chaque agent du fichier référence un provider enregistré.
-fn build_registry(serialized: &str) -> Result<ProviderRegistry, RpcError> {
+fn build_registry(serialized: &str, base_dir: &Path) -> Result<ProviderRegistry, RpcError> {
     let providers_config = ProvidersConfig::from_toml_str(serialized)
         .map_err(|err| invalid_params(format!("configuration invalide: {err}")))?;
     let agents_config = rucher_providers::AgentsConfig::from_toml_str(serialized)
         .map_err(|err| invalid_params(format!("configuration invalide: {err}")))?;
-    let catalog = AgentCatalog::from_configs(&agents_config.agents)
+    let catalog = AgentCatalog::from_configs(&agents_config.agents, base_dir)
         .map_err(|err| invalid_params(format!("configuration invalide: {err}")))?;
     let mut registry = ProviderRegistry::from_config(&providers_config)
         .map_err(|err| invalid_params(format!("configuration invalide: {err}")))?;
@@ -612,7 +612,11 @@ fn apply_update(state: &AppState, params: &ConfigUpdateParams) -> Result<ConfigS
 
     // Validation complète avant toute écriture : en cas d'échec, le
     // fichier reste inchangé et le registre courant n'est pas remplacé.
-    let new_registry = build_registry(&serialized)?;
+    let base_dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let new_registry = build_registry(&serialized, base_dir)?;
 
     write_atomically(&path, &serialized)?;
     state.registry.replace(std::sync::Arc::new(new_registry));

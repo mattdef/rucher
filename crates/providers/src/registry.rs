@@ -219,10 +219,25 @@ impl ProviderRegistry {
                 Ok(resolved) => resolved.program.clone(),
                 Err(_) => configured.unwrap_or("dsh").to_owned(),
             };
-            let args = if deepseek_config.args.is_empty() {
+            // Mode auto uniquement : normalisation tolérante du `--patch`
+            // (compte Desktop connecté → overlay auto-patché sur
+            // `deepseek-account` ; `--patch` nu/vide réparé ou retiré pour ne
+            // pas planter `dsh`). Commande explicite : comportement inchangé
+            // (args vides → défaut, sinon explicites tels quels).
+            let auto_patch = if configured.is_none() {
+                crate::binary::ensure_deepseek_account_patch()
+            } else {
+                None
+            };
+            let base_args = if deepseek_config.args.is_empty() {
                 vec!["--profile".to_owned(), "acp".to_owned()]
             } else {
                 deepseek_config.args.clone()
+            };
+            let args = if configured.is_none() {
+                crate::binary::normalize_deepseek_args(base_args, auto_patch.as_deref())
+            } else {
+                base_args
             };
             let mut provider = AcpProvider::deepseek(program, args);
             if let Ok(resolved) = resolved {

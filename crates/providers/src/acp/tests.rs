@@ -2330,6 +2330,47 @@ async fn fixture_claude_applies_accept_edits_mode() {
     agent.await.unwrap();
 }
 
+#[test]
+fn deepseek_account_patch_args_remap_official_model() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let exe = dir
+        .path()
+        .join(if cfg!(windows) { "dsh.exe" } else { "dsh" });
+    std::fs::write(&exe, b"stub").unwrap();
+    let program = exe.to_string_lossy().into_owned();
+
+    // Args avec l'overlay compte Desktop : le remap s'applique aux threads
+    // existants sélectionnés sur `deepseek-official`. C'est ce remap que
+    // `AcpProvider::start_session` applique à `params.model_id` avant
+    // `AcpSession::connect`/`apply_acp_config` (le fixture duplex DeepSeek
+    // ci-dessous couvre l'envoi du modèle ainsi remappé).
+    let overlay = dir.path().join(crate::binary::DEEPSEEK_ACCOUNT_PATCH_FILE);
+    let provider = AcpProvider::deepseek(
+        program.clone(),
+        vec![
+            "--profile".to_owned(),
+            "acp".to_owned(),
+            "--patch".to_owned(),
+            overlay.to_string_lossy().into_owned(),
+        ],
+    );
+    assert!(crate::binary::deepseek_uses_account_patch(&provider.args));
+    assert_eq!(
+        crate::binary::remap_deepseek_account_model("[\"deepseek-official\",\"deepseek-flash\"]"),
+        "[\"deepseek-account\",\"deepseek-flash\"]"
+    );
+    assert_eq!(
+        crate::binary::remap_deepseek_account_model(
+            "[\"deepseek-official\",\"deepseek-v4-flash\"]"
+        ),
+        "[\"deepseek-account\",\"deepseek-v4-flash\"]"
+    );
+
+    // Sans overlay compte : pas de remap (comportement actuel inchangé).
+    let plain = AcpProvider::deepseek(program, Vec::new());
+    assert!(!crate::binary::deepseek_uses_account_patch(&plain.args));
+}
+
 fn deepseek_initialize_result() -> Value {
     json!({
         "protocolVersion": 1,
@@ -3235,6 +3276,82 @@ async fn probe_zcode_handshake() {
         .expect("handshake + session/new ZCode");
     assert!(session.resume_id().is_some());
     session.shutdown().await.unwrap();
+}
+
+/// Tour réel complet via le registre Rucher : config `[providers.deepseek]`
+/// en mode auto (args vides → `--profile acp` + auto-patch compte Desktop si
+/// le login `deepseek-account-platform/default` est présent dans
+/// `$DSH_HOME/.credentials.yaml`), démarrage de session, prompt simple.
+/// Valide le chemin complet (registre → résolution Desktop → auto-patch →
+/// session → tour), pas seulement le handshake.
+#[tokio::test]
+#[ignore = "lance réellement dsh --profile acp (DeepSeek authentifié requis)"]
+async fn real_deepseek_simple_turn_via_registry() {
+    let config =
+        crate::registry::ProvidersConfig::from_toml_str("[providers.deepseek]\nenabled = true\n")
+            .expect("config deepseek");
+    let registry =
+        crate::registry::ProviderRegistry::from_config(&config).expect("registre deepseek");
+    let provider = registry
+        .get("deepseek")
+        .expect("provider deepseek dans le registre");
+    assert!(
+        provider.info().available,
+        "dsh introuvable: {:?}",
+        provider.info().detail
+    );
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut session_params = deepseek_params(None);
+    session_params.cwd = dir.path().to_path_buf();
+    session_params.runtime_mode = RuntimeMode::Auto;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session = provider
+        .start_session(session_params, tx)
+        .await
+        .expect("start_session DeepSeek via registre");
+    session
+        .send_turn(TurnPrompt::text("Réponds uniquement par le mot OK."))
+        .await
+        .expect("send_turn DeepSeek");
+    let mut events = Vec::new();
+    let result = timeout(Duration::from_secs(120), async {
+        while let Some(event) = rx.recv().await {
+            eprintln!("deepseek event: {event:?}");
+            match &event {
+                ProviderEvent::PermissionRequested { id, .. } => {
+                    session
+                        .respond_permission(id, PermissionDecision::AllowOnce)
+                        .await
+                        .expect("respond_permission");
+                }
+                ProviderEvent::TurnCompleted { .. } | ProviderEvent::TurnFailed { .. } => {
+                    events.push(event);
+                    break;
+                }
+                _ => events.push(event),
+            }
+        }
+    })
+    .await;
+    let _ = session.shutdown().await;
+    result.expect("timeout DeepSeek ACP (tour réel via registre)");
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::TurnCompleted { .. })),
+        "aucun TurnCompleted DeepSeek: {events:?}"
+    );
+    let text: String = events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::TextDelta(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        text.to_uppercase().contains("OK"),
+        "texte DeepSeek: {text:?}"
+    );
 }
 
 #[test]

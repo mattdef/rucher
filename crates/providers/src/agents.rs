@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use rucher_protocol::{AgentInfo, ORCHESTRATOR_AGENT_ID, RuntimeMode};
 use serde::{Deserialize, Serialize};
@@ -56,6 +57,12 @@ pub struct AgentConfig {
     pub runtime_mode: Option<RuntimeMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "instructions_file"
+    )]
+    pub instructions_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegates: Option<bool>,
 }
@@ -148,7 +155,14 @@ impl AgentCatalog {
     /// Les agents intégrés sont toujours présents (sauf désactivation) ;
     /// les champs fournis les surchargent un par un, et `instructions`
     /// utilisateur est *ajouté* à la suite des instructions intégrées.
-    pub fn from_configs(configs: &BTreeMap<String, AgentConfig>) -> Result<Self, ProviderError> {
+    ///
+    /// `base_dir` est le répertoire de `config.toml` : un `instructions_file`
+    /// relatif y est résolu (absolu utilisé tel quel, `~` non développé),
+    /// et le fichier est relu à la construction du catalogue.
+    pub fn from_configs(
+        configs: &BTreeMap<String, AgentConfig>,
+        base_dir: &Path,
+    ) -> Result<Self, ProviderError> {
         let mut agents = builtin_agents();
         let builtin_ids: Vec<String> = agents.iter().map(|agent| agent.id.clone()).collect();
 
@@ -160,8 +174,12 @@ impl AgentCatalog {
             if config.enabled == Some(false) {
                 continue;
             }
-            let instructions =
-                cleaned(config.instructions.as_deref()).filter(|text| !text.is_empty());
+            let file_instructions =
+                load_instructions_file(id, config.instructions_file.as_deref(), base_dir)?;
+            let instructions = join_instructions(
+                cleaned_non_empty(config.instructions.as_deref()),
+                file_instructions,
+            );
             let Some(instructions) = instructions else {
                 return Err(ProviderError::Config(format!(
                     "agent personnalisé « {id} » : instructions requises et non vides"
@@ -214,7 +232,13 @@ impl AgentCatalog {
             if let Some(value) = config.delegates {
                 agent.delegates = value;
             }
-            if let Some(extra) = cleaned_non_empty(config.instructions.as_deref()) {
+            let agent_id = agent.id.clone();
+            let file_instructions =
+                load_instructions_file(&agent_id, config.instructions_file.as_deref(), base_dir)?;
+            if let Some(extra) = join_instructions(
+                cleaned_non_empty(config.instructions.as_deref()),
+                file_instructions,
+            ) {
                 agent.instructions = format!(
                     "{}\n\n[Consignes personnalisées]\n{extra}",
                     agent.instructions
@@ -415,6 +439,49 @@ fn cleaned_non_empty(value: Option<&str>) -> Option<String> {
 
 fn cleaned_name(value: Option<&str>, fallback_id: &str) -> String {
     cleaned_non_empty(value).unwrap_or_else(|| fallback_id.to_owned())
+}
+
+/// Lit le fichier `instructions_file` d'un agent : valeur vide/absente →
+/// `None` ; chemin relatif résolu contre `base_dir`, absolu utilisé tel
+/// quel (`~` non développé). BOM initial retiré, contenu trimé ; contenu
+/// vide → `None` (même traitement qu'un `instructions` inline vide).
+fn load_instructions_file(
+    id: &str,
+    value: Option<&str>,
+    base_dir: &Path,
+) -> Result<Option<String>, ProviderError> {
+    let Some(raw) = cleaned_non_empty(value) else {
+        return Ok(None);
+    };
+    let relative = Path::new(&raw);
+    let path: PathBuf = if relative.is_absolute() {
+        relative.to_path_buf()
+    } else {
+        base_dir.join(relative)
+    };
+    let content = std::fs::read_to_string(&path).map_err(|err| {
+        ProviderError::Config(format!(
+            "agent « {id} » : fichier d'instructions illisible « {} » : {err}",
+            path.display()
+        ))
+    })?;
+    let content = content.strip_prefix('\u{feff}').unwrap_or(&content).trim();
+    if content.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(content.to_owned()))
+    }
+}
+
+/// Joint le texte inline puis le texte du fichier par `\n\n` (chacun
+/// optionnel) ; `None` si les deux sont absents/vides.
+fn join_instructions(inline: Option<String>, file: Option<String>) -> Option<String> {
+    match (inline, file) {
+        (Some(inline), Some(file)) => Some(format!("{inline}\n\n{file}")),
+        (Some(inline), None) => Some(inline),
+        (None, Some(file)) => Some(file),
+        (None, None) => None,
+    }
 }
 
 fn validate_custom_id(id: &str) -> Result<(), ProviderError> {
@@ -746,20 +813,23 @@ mod tests {
 
     #[test]
     fn overrides_are_applied_field_by_field_and_instructions_are_appended() {
-        let catalog = AgentCatalog::from_configs(&config(vec![(
-            "explorer",
-            AgentConfig {
-                name: Some("Explorateur maison".to_owned()),
-                description: Some("Description maison".to_owned()),
-                provider: Some("codex".to_owned()),
-                model: Some("codex-1".to_owned()),
-                variant: Some("high".to_owned()),
-                runtime_mode: Some(RuntimeMode::Auto),
-                instructions: Some("Toujours citer les tests voisins.".to_owned()),
-                delegates: Some(true),
-                ..AgentConfig::default()
-            },
-        )]))
+        let catalog = AgentCatalog::from_configs(
+            &config(vec![(
+                "explorer",
+                AgentConfig {
+                    name: Some("Explorateur maison".to_owned()),
+                    description: Some("Description maison".to_owned()),
+                    provider: Some("codex".to_owned()),
+                    model: Some("codex-1".to_owned()),
+                    variant: Some("high".to_owned()),
+                    runtime_mode: Some(RuntimeMode::Auto),
+                    instructions: Some("Toujours citer les tests voisins.".to_owned()),
+                    delegates: Some(true),
+                    ..AgentConfig::default()
+                },
+            )]),
+            Path::new("."),
+        )
         .unwrap();
         let explorer = catalog.get("explorer").unwrap();
         assert_eq!(explorer.name, "Explorateur maison");
@@ -785,40 +855,52 @@ mod tests {
 
     #[test]
     fn custom_agent_requires_instructions_and_valid_id() {
-        let missing = AgentCatalog::from_configs(&config(vec![(
-            "mine",
-            AgentConfig {
-                provider: Some("codex".to_owned()),
-                ..AgentConfig::default()
-            },
-        )]));
+        let missing = AgentCatalog::from_configs(
+            &config(vec![(
+                "mine",
+                AgentConfig {
+                    provider: Some("codex".to_owned()),
+                    ..AgentConfig::default()
+                },
+            )]),
+            Path::new("."),
+        );
         assert!(matches!(missing, Err(ProviderError::Config(_))));
 
-        let invalid = AgentCatalog::from_configs(&config(vec![(
-            "Mauvais ID!",
-            AgentConfig {
-                instructions: Some("Fais quelque chose.".to_owned()),
-                ..AgentConfig::default()
-            },
-        )]));
+        let invalid = AgentCatalog::from_configs(
+            &config(vec![(
+                "Mauvais ID!",
+                AgentConfig {
+                    instructions: Some("Fais quelque chose.".to_owned()),
+                    ..AgentConfig::default()
+                },
+            )]),
+            Path::new("."),
+        );
         assert!(matches!(invalid, Err(ProviderError::Config(_))));
 
-        let too_long = AgentCatalog::from_configs(&config(vec![(
-            &"a".repeat(65),
-            AgentConfig {
-                instructions: Some("Fais quelque chose.".to_owned()),
-                ..AgentConfig::default()
-            },
-        )]));
+        let too_long = AgentCatalog::from_configs(
+            &config(vec![(
+                &"a".repeat(65),
+                AgentConfig {
+                    instructions: Some("Fais quelque chose.".to_owned()),
+                    ..AgentConfig::default()
+                },
+            )]),
+            Path::new("."),
+        );
         assert!(matches!(too_long, Err(ProviderError::Config(_))));
 
-        let catalog = AgentCatalog::from_configs(&config(vec![(
-            "agent_maison",
-            AgentConfig {
-                instructions: Some("Consigne maison.".to_owned()),
-                ..AgentConfig::default()
-            },
-        )]))
+        let catalog = AgentCatalog::from_configs(
+            &config(vec![(
+                "agent_maison",
+                AgentConfig {
+                    instructions: Some("Consigne maison.".to_owned()),
+                    ..AgentConfig::default()
+                },
+            )]),
+            Path::new("."),
+        )
         .unwrap();
         let custom = catalog.get("agent_maison").unwrap();
         assert_eq!(custom.instructions, "Consigne maison.");
@@ -833,23 +915,26 @@ mod tests {
 
     #[test]
     fn disabled_agents_are_hidden_from_list_and_get() {
-        let catalog = AgentCatalog::from_configs(&config(vec![
-            (
-                "reviewer",
-                AgentConfig {
-                    enabled: Some(false),
-                    ..AgentConfig::default()
-                },
-            ),
-            (
-                "fantome",
-                AgentConfig {
-                    enabled: Some(false),
-                    instructions: Some("Jamais visible.".to_owned()),
-                    ..AgentConfig::default()
-                },
-            ),
-        ]))
+        let catalog = AgentCatalog::from_configs(
+            &config(vec![
+                (
+                    "reviewer",
+                    AgentConfig {
+                        enabled: Some(false),
+                        ..AgentConfig::default()
+                    },
+                ),
+                (
+                    "fantome",
+                    AgentConfig {
+                        enabled: Some(false),
+                        instructions: Some("Jamais visible.".to_owned()),
+                        ..AgentConfig::default()
+                    },
+                ),
+            ]),
+            Path::new("."),
+        )
         .unwrap();
         assert!(catalog.get("reviewer").is_none());
         assert!(catalog.get("fantome").is_none());
@@ -881,13 +966,16 @@ mod tests {
 
     #[test]
     fn resolve_execution_uses_target_provider_default_model() {
-        let catalog = AgentCatalog::from_configs(&config(vec![(
-            "explorer",
-            AgentConfig {
-                provider: Some("codex".to_owned()),
-                ..AgentConfig::default()
-            },
-        )]))
+        let catalog = AgentCatalog::from_configs(
+            &config(vec![(
+                "explorer",
+                AgentConfig {
+                    provider: Some("codex".to_owned()),
+                    ..AgentConfig::default()
+                },
+            )]),
+            Path::new("."),
+        )
         .unwrap();
         let registry = registry_with_codex();
         let resolved = catalog
@@ -908,13 +996,16 @@ mod tests {
 
     #[test]
     fn resolve_execution_drops_variant_when_model_changes() {
-        let catalog = AgentCatalog::from_configs(&config(vec![(
-            "coder",
-            AgentConfig {
-                model: Some("fake-fast".to_owned()),
-                ..AgentConfig::default()
-            },
-        )]))
+        let catalog = AgentCatalog::from_configs(
+            &config(vec![(
+                "coder",
+                AgentConfig {
+                    model: Some("fake-fast".to_owned()),
+                    ..AgentConfig::default()
+                },
+            )]),
+            Path::new("."),
+        )
         .unwrap();
         let registry = registry_with_codex();
         let resolved = catalog
@@ -933,40 +1024,43 @@ mod tests {
 
     #[test]
     fn resolve_execution_keeps_explicit_variant_and_rejects_bad_mode_or_provider() {
-        let catalog = AgentCatalog::from_configs(&config(vec![
-            (
-                "coder",
-                AgentConfig {
-                    variant: Some("low".to_owned()),
-                    ..AgentConfig::default()
-                },
-            ),
-            (
-                "inconnu",
-                AgentConfig {
-                    provider: Some("nope".to_owned()),
-                    instructions: Some("Consigne.".to_owned()),
-                    ..AgentConfig::default()
-                },
-            ),
-            (
-                "indispo",
-                AgentConfig {
-                    provider: Some("down".to_owned()),
-                    instructions: Some("Consigne.".to_owned()),
-                    ..AgentConfig::default()
-                },
-            ),
-            (
-                "plein",
-                AgentConfig {
-                    provider: Some("codex".to_owned()),
-                    runtime_mode: Some(RuntimeMode::FullAccess),
-                    instructions: Some("Consigne.".to_owned()),
-                    ..AgentConfig::default()
-                },
-            ),
-        ]))
+        let catalog = AgentCatalog::from_configs(
+            &config(vec![
+                (
+                    "coder",
+                    AgentConfig {
+                        variant: Some("low".to_owned()),
+                        ..AgentConfig::default()
+                    },
+                ),
+                (
+                    "inconnu",
+                    AgentConfig {
+                        provider: Some("nope".to_owned()),
+                        instructions: Some("Consigne.".to_owned()),
+                        ..AgentConfig::default()
+                    },
+                ),
+                (
+                    "indispo",
+                    AgentConfig {
+                        provider: Some("down".to_owned()),
+                        instructions: Some("Consigne.".to_owned()),
+                        ..AgentConfig::default()
+                    },
+                ),
+                (
+                    "plein",
+                    AgentConfig {
+                        provider: Some("codex".to_owned()),
+                        runtime_mode: Some(RuntimeMode::FullAccess),
+                        instructions: Some("Consigne.".to_owned()),
+                        ..AgentConfig::default()
+                    },
+                ),
+            ]),
+            Path::new("."),
+        )
         .unwrap();
         let mut registry = registry_with_codex();
         registry.register(Arc::new(stub_provider(
@@ -1120,6 +1214,212 @@ mod tests {
     }
 
     #[test]
+    fn instructions_file_supplies_custom_agent_relative_to_base_dir() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("consignes.md");
+        std::fs::write(&file, "\u{feff}  Consigne fichier.\n").unwrap();
+
+        // Chemin relatif : résolu contre `base_dir`, BOM retiré, contenu trimé.
+        let catalog = AgentCatalog::from_configs(
+            &config(vec![(
+                "agent_fichier",
+                AgentConfig {
+                    instructions_file: Some("consignes.md".to_owned()),
+                    ..AgentConfig::default()
+                },
+            )]),
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(
+            catalog.get("agent_fichier").unwrap().instructions,
+            "Consigne fichier."
+        );
+
+        // Chemin absolu utilisé tel quel ; inline puis fichier, joints par `\n\n`.
+        let absolute = file.to_string_lossy().into_owned();
+        let catalog = AgentCatalog::from_configs(
+            &config(vec![(
+                "agent_fichier",
+                AgentConfig {
+                    instructions: Some("Consigne inline.".to_owned()),
+                    instructions_file: Some(absolute),
+                    ..AgentConfig::default()
+                },
+            )]),
+            Path::new("."),
+        )
+        .unwrap();
+        assert_eq!(
+            catalog.get("agent_fichier").unwrap().instructions,
+            "Consigne inline.\n\nConsigne fichier."
+        );
+    }
+
+    #[test]
+    fn instructions_file_appends_to_builtin_after_inline_in_single_block() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("coder.md"), "Consigne fichier coder.\n").unwrap();
+        let catalog = AgentCatalog::from_configs(
+            &config(vec![(
+                "coder",
+                AgentConfig {
+                    instructions: Some("Consigne inline.".to_owned()),
+                    instructions_file: Some("coder.md".to_owned()),
+                    ..AgentConfig::default()
+                },
+            )]),
+            dir.path(),
+        )
+        .unwrap();
+        let coder = catalog.get("coder").unwrap();
+        assert!(
+            coder
+                .instructions
+                .contains("agent d'implémentation de code")
+        );
+        assert!(
+            coder.instructions.contains(
+                "[Consignes personnalisées]\nConsigne inline.\n\nConsigne fichier coder."
+            )
+        );
+        assert_eq!(
+            coder
+                .instructions
+                .matches("[Consignes personnalisées]")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn instructions_file_missing_or_non_utf8_names_agent_and_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing = AgentCatalog::from_configs(
+            &config(vec![(
+                "coder",
+                AgentConfig {
+                    instructions_file: Some("absent.md".to_owned()),
+                    ..AgentConfig::default()
+                },
+            )]),
+            dir.path(),
+        )
+        .unwrap_err();
+        match missing {
+            ProviderError::Config(message) => {
+                assert!(message.contains("coder"), "{message}");
+                assert!(message.contains("absent.md"), "{message}");
+            }
+            other => panic!("erreur de configuration attendue, obtenu : {other:?}"),
+        }
+
+        std::fs::write(dir.path().join("bad.md"), [0xff, 0xfe]).unwrap();
+        let invalid = AgentCatalog::from_configs(
+            &config(vec![(
+                "agent_bad",
+                AgentConfig {
+                    instructions_file: Some("bad.md".to_owned()),
+                    ..AgentConfig::default()
+                },
+            )]),
+            dir.path(),
+        )
+        .unwrap_err();
+        match invalid {
+            ProviderError::Config(message) => {
+                assert!(message.contains("agent_bad"), "{message}");
+                assert!(message.contains("bad.md"), "{message}");
+            }
+            other => panic!("erreur de configuration attendue, obtenu : {other:?}"),
+        }
+    }
+
+    #[test]
+    fn instructions_file_empty_is_treated_as_absent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("vide.md"), "  \n\t ").unwrap();
+
+        let catalog = AgentCatalog::from_configs(
+            &config(vec![
+                (
+                    "coder",
+                    AgentConfig {
+                        instructions_file: Some("vide.md".to_owned()),
+                        ..AgentConfig::default()
+                    },
+                ),
+                (
+                    "explorer",
+                    AgentConfig {
+                        instructions_file: Some("   ".to_owned()),
+                        ..AgentConfig::default()
+                    },
+                ),
+            ]),
+            dir.path(),
+        )
+        .unwrap();
+        let builtin = AgentCatalog::builtin();
+        assert_eq!(
+            catalog.get("coder").unwrap().instructions,
+            builtin.get("coder").unwrap().instructions
+        );
+        assert_eq!(
+            catalog.get("explorer").unwrap().instructions,
+            builtin.get("explorer").unwrap().instructions
+        );
+
+        let custom = AgentCatalog::from_configs(
+            &config(vec![(
+                "agent_vide",
+                AgentConfig {
+                    instructions_file: Some("vide.md".to_owned()),
+                    ..AgentConfig::default()
+                },
+            )]),
+            dir.path(),
+        )
+        .unwrap_err();
+        match custom {
+            ProviderError::Config(message) => {
+                assert!(
+                    message.contains("instructions requises et non vides"),
+                    "{message}"
+                );
+            }
+            other => panic!("erreur de configuration attendue, obtenu : {other:?}"),
+        }
+    }
+
+    #[test]
+    fn toml_parsing_accepts_instructions_file_and_camel_case() {
+        let parsed = AgentsConfig::from_toml_str(
+            "[agents.coder]\ninstructions_file = \"coder.md\"\n\n\
+             [agents.explorer]\ninstructionsFile = \"explorer.md\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed
+                .agents
+                .get("coder")
+                .unwrap()
+                .instructions_file
+                .as_deref(),
+            Some("coder.md")
+        );
+        assert_eq!(
+            parsed
+                .agents
+                .get("explorer")
+                .unwrap()
+                .instructions_file
+                .as_deref(),
+            Some("explorer.md")
+        );
+    }
+
+    #[test]
     fn toml_parsing_supports_camel_and_snake_keys() {
         let parsed = AgentsConfig::from_toml_str(
             "[agents.explorer]\nprovider = \"codex\"\nmodel = \"codex-1\"\nvariant = \"high\"\nruntime_mode = \"readOnly\"\n\n[agents.coder]\nproviderId = \"fake\"\nmodelId = \"fake-fast\"\nmodelVariant = \"low\"\nruntimeMode = \"auto\"\n",
@@ -1136,7 +1436,7 @@ mod tests {
         assert_eq!(coder.variant.as_deref(), Some("low"));
         assert_eq!(coder.runtime_mode, Some(RuntimeMode::Auto));
 
-        let catalog = AgentCatalog::from_configs(&parsed.agents).unwrap();
+        let catalog = AgentCatalog::from_configs(&parsed.agents, Path::new(".")).unwrap();
         assert_eq!(
             catalog.get("explorer").unwrap().provider_id.as_deref(),
             Some("codex")

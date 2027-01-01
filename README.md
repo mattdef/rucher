@@ -83,6 +83,7 @@ Prérequis : Rust stable `1.99.1` (épinglé par `rust-toolchain.toml` et lu par
 
 ## État / limites connues
 
+- Version `0.4.3` : références de fichiers cliquables dans le transcript (`Ctrl+clic gauche` → panneau Fichiers), option `instructions_file` pour les agents spécialisés et correctif compte Desktop DeepSeek Harness (auto-patch `deepseek-account`).
 - Version `0.4.2` : détection du CLI bundlé DeepSeek Harness Desktop
   (`dsh.cmd` sous Windows, source `desktop`) et provider Z.ai ZCode via le
   pont communautaire `zcode-acp-server`.

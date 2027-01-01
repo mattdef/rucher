@@ -4,6 +4,8 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
+use crate::markdown::{FileLinkSpan, FileLinkTarget};
+
 fn char_width(ch: char) -> usize {
     if ch == '\t' {
         4
@@ -121,6 +123,15 @@ pub fn wrap_ranges(
     rows
 }
 
+/// Plage cliquable d'une référence de fichier sur une ligne visuelle
+/// (colonnes `[start, end)` dans la ligne affichée).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowFileLink {
+    pub start: u16,
+    pub end: u16,
+    pub target: FileLinkTarget,
+}
+
 /// Ligne visuelle produite par [`virtualize_rows`], avec les métadonnées
 /// nécessaires à la sélection et à la copie de texte.
 #[derive(Debug, Clone)]
@@ -131,6 +142,8 @@ pub struct VirtualRow {
     /// Texte à réinsérer avant cette ligne lors d'une copie multi-ligne :
     /// `"\n"` entre lignes logiques, espace(s) supprimé(s) à un retour à la ligne.
     pub separator_before: String,
+    /// Références de fichiers couvrant cette ligne visuelle (vide par défaut).
+    pub file_links: Vec<RowFileLink>,
 }
 
 fn line_separator(rows_empty: bool) -> String {
@@ -145,10 +158,29 @@ fn line_separator(rows_empty: bool) -> String {
 ///
 /// Préserve les styles, remplace les tabulations par 4 espaces et conserve une
 /// indentation (ou un filet latéral `│`/`▎`) sur les lignes de continuation.
+#[allow(dead_code)] // API historique conservée (tests et appelants sans liens).
 pub fn virtualize_rows(lines: &[Line<'static>], width: usize) -> Vec<VirtualRow> {
+    virtualize_rows_with_links(lines, &[], width)
+}
+
+/// Comme [`virtualize_rows`], en propageant les [`FileLinkSpan`] du transcript
+/// sur les lignes visuelles : une plage wrappée est découpée par ligne
+/// visuelle et décalée de l'indentation de continuation (`cont_hang`).
+pub fn virtualize_rows_with_links(
+    lines: &[Line<'static>],
+    links: &[FileLinkSpan],
+    width: usize,
+) -> Vec<VirtualRow> {
     let width = width.max(1);
+    let mut links_by_line: Vec<Vec<&FileLinkSpan>> = vec![Vec::new(); lines.len()];
+    for link in links {
+        if let Some(bucket) = links_by_line.get_mut(link.line) {
+            bucket.push(link);
+        }
+    }
     let mut rows: Vec<VirtualRow> = Vec::with_capacity(lines.len());
-    for line in lines {
+    for (line_index, line) in lines.iter().enumerate() {
+        let line_links = &links_by_line[line_index];
         let mut chars: Vec<(char, Style)> = Vec::new();
         for span in &line.spans {
             for ch in span.content.chars() {
@@ -158,10 +190,23 @@ pub fn virtualize_rows(lines: &[Line<'static>], width: usize) -> Vec<VirtualRow>
         let widths: Vec<usize> = chars.iter().map(|(ch, _)| char_width(*ch)).collect();
         let total: usize = widths.iter().sum();
         if total <= width && !line.spans.iter().any(|s| s.content.contains('\t')) {
+            let file_links = line_links
+                .iter()
+                .filter_map(|link| {
+                    let start = usize::from(link.start).min(width);
+                    let end = usize::from(link.end).min(width);
+                    (end > start).then_some(RowFileLink {
+                        start: start.min(usize::from(u16::MAX)) as u16,
+                        end: end.min(usize::from(u16::MAX)) as u16,
+                        target: link.target.clone(),
+                    })
+                })
+                .collect();
             rows.push(VirtualRow {
                 line: line.clone(),
                 prefix_cols: 0,
                 separator_before: line_separator(rows.is_empty()),
+                file_links,
             });
             continue;
         }
@@ -170,6 +215,7 @@ pub fn virtualize_rows(lines: &[Line<'static>], width: usize) -> Vec<VirtualRow>
                 line: Line::default(),
                 prefix_cols: 0,
                 separator_before: line_separator(rows.is_empty()),
+                file_links: Vec::new(),
             });
             continue;
         }
@@ -208,6 +254,15 @@ pub fn virtualize_rows(lines: &[Line<'static>], width: usize) -> Vec<VirtualRow>
         }
 
         let cont_indent: usize = cont_hang.iter().map(|(ch, _)| char_width(*ch)).sum();
+        // Colonne de début de chaque caractère dans la ligne logique (les
+        // tabulations y sont déjà expansées en 4 espaces).
+        let mut col_starts: Vec<usize> = Vec::with_capacity(widths.len() + 1);
+        let mut acc = 0usize;
+        for w in &widths {
+            col_starts.push(acc);
+            acc += *w;
+        }
+        col_starts.push(acc);
         let mut previous_end: Option<usize> = None;
         for (index, (start, end)) in wrap_ranges(&widths, &is_space, width, cont_indent)
             .into_iter()
@@ -225,6 +280,26 @@ pub fn virtualize_rows(lines: &[Line<'static>], width: usize) -> Vec<VirtualRow>
                 chars[gap_start..start].iter().map(|(ch, _)| *ch).collect()
             };
             previous_end = Some(end);
+            let hang = if index > 0 { cont_indent } else { 0 };
+            let seg_start_col = col_starts[start];
+            let seg_end_col = col_starts[end];
+            let file_links = line_links
+                .iter()
+                .filter_map(|link| {
+                    let overlap_start = usize::from(link.start).max(seg_start_col);
+                    let overlap_end = usize::from(link.end).min(seg_end_col);
+                    if overlap_end <= overlap_start {
+                        return None;
+                    }
+                    let visual_start = (overlap_start - seg_start_col + hang).min(width);
+                    let visual_end = (overlap_end - seg_start_col + hang).min(width);
+                    (visual_end > visual_start).then_some(RowFileLink {
+                        start: visual_start.min(usize::from(u16::MAX)) as u16,
+                        end: visual_end.min(usize::from(u16::MAX)) as u16,
+                        target: link.target.clone(),
+                    })
+                })
+                .collect();
             rows.push(VirtualRow {
                 line: Line::from(coalesce(&row_chars)),
                 prefix_cols: if index > 0 {
@@ -233,6 +308,7 @@ pub fn virtualize_rows(lines: &[Line<'static>], width: usize) -> Vec<VirtualRow>
                     0
                 },
                 separator_before,
+                file_links,
             });
         }
     }
@@ -357,6 +433,46 @@ mod tests {
         with_next.push(Line::from("ligne suivante"));
         let rows = virtualize_rows(&with_next, 24);
         assert_eq!(rows.last().expect("ligne suivante").separator_before, "\n");
+    }
+
+    #[test]
+    fn virtualize_rows_with_links_splits_span_across_visual_rows() {
+        use crate::markdown::{FileLinkSpan, FileLinkTarget};
+
+        let text = "  abcdefghij src/lib.rs:12 fin";
+        let start = text.find("src/lib.rs").expect("chemin dans le texte");
+        let link = FileLinkSpan {
+            line: 0,
+            start: start as u16,
+            end: (start + "src/lib.rs:12".len()) as u16,
+            target: FileLinkTarget {
+                path: "src/lib.rs".to_owned(),
+                line: Some(12),
+            },
+        };
+        let rows = virtualize_rows_with_links(&[Line::from(text)], &[link], 12);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows[0].file_links.is_empty(), "{rows:?}");
+        // Ligne de continuation : indentation de 2 colonnes ajoutée à la plage.
+        assert_eq!(rows[1].prefix_cols, 2);
+        assert_eq!(rows[1].file_links.len(), 1, "{rows:?}");
+        assert_eq!(rows[1].file_links[0].start, 2);
+        assert_eq!(rows[1].file_links[0].end, 12);
+        assert_eq!(rows[1].file_links[0].target.path, "src/lib.rs");
+        assert_eq!(rows[1].file_links[0].target.line, Some(12));
+        assert_eq!(rows[2].file_links.len(), 1, "{rows:?}");
+        assert_eq!(rows[2].file_links[0].start, 2);
+        assert_eq!(rows[2].file_links[0].end, 5);
+        let covered = |row: &VirtualRow| {
+            let plain = row.line.to_string();
+            plain
+                .chars()
+                .skip(usize::from(row.file_links[0].start))
+                .take(usize::from(row.file_links[0].end - row.file_links[0].start))
+                .collect::<String>()
+        };
+        assert_eq!(covered(&rows[1]), "src/lib.rs");
+        assert_eq!(covered(&rows[2]), ":12");
     }
 
     #[test]

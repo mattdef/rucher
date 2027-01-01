@@ -12,6 +12,7 @@ use rucher_protocol::{
 };
 
 use crate::keymap::Keymap;
+use crate::markdown::FileLinkSpan;
 use crate::notify::NotificationPrefs;
 use crate::selection::{RenderedTextArea, SelectionArea, TextSelection, selection_text};
 use crate::theme::Theme;
@@ -1103,6 +1104,9 @@ pub struct LayoutState {
     pub panel_targets: Vec<(Rect, PanelTarget)>,
     /// Contenu affiché du transcript, utilisé pour la sélection et la copie.
     pub transcript_text: RenderedTextArea,
+    /// Références de fichiers cliquables (`Ctrl+clic`) du transcript visible,
+    /// en coordonnées écran comme `panel_targets`.
+    pub transcript_file_links: Vec<(Rect, crate::markdown::FileLinkTarget)>,
     /// Contenu affiché du composer, utilisé pour la sélection et la copie.
     pub composer_text: RenderedTextArea,
 }
@@ -1138,6 +1142,18 @@ impl LayoutState {
             .find(|(rect, _)| Self::rect_contains(*rect, column, row))
             .map(|(_, target)| *target)
     }
+
+    /// Référence de fichier du transcript sous `(column, row)`, s'il y en a une.
+    pub fn transcript_file_link_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<crate::markdown::FileLinkTarget> {
+        self.transcript_file_links
+            .iter()
+            .find(|(rect, _)| Self::rect_contains(*rect, column, row))
+            .map(|(_, target)| target.clone())
+    }
 }
 
 /// État de l'application TUI (sans I/O pour le rendu).
@@ -1164,8 +1180,9 @@ pub struct App {
     /// Deltas reçus entre deux ticks : bufferisés pour éviter un re-rendu par delta.
     pub pending_streaming: HashMap<RunId, String>,
     pub pending_thinking: HashMap<RunId, String>,
-    /// Cache de rendu Markdown du message en cours par run (longueur, lignes).
-    pub stream_render_cache: HashMap<RunId, (usize, Vec<Line<'static>>)>,
+    /// Cache de rendu Markdown du message en cours par run
+    /// (longueur, lignes, références de fichiers).
+    pub stream_render_cache: HashMap<RunId, (usize, Vec<Line<'static>>, Vec<FileLinkSpan>)>,
     pub pending_permission: Option<PermissionRequest>,
     pub overlay: Overlay,
     pub overlay_scroll: u16,
@@ -1216,7 +1233,8 @@ pub struct App {
     pub show_tool_calls: bool,
     pub show_thinking: bool,
     pub spinner_tick: usize,
-    pub render_cache: HashMap<rucher_protocol::MessageId, (usize, Vec<Line<'static>>)>,
+    pub render_cache:
+        HashMap<rucher_protocol::MessageId, (usize, Vec<Line<'static>>, Vec<FileLinkSpan>)>,
     pub selection: Option<TextSelection>,
     pub layout: LayoutState,
 }

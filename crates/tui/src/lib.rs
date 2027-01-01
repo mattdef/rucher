@@ -28,7 +28,7 @@ use crate::state::{App, CatalogFetch};
 use crate::update::{Action, reduce};
 
 // Ré-exports utilisés par les benchmarks (`benches/markdown.rs`).
-pub use crate::markdown::render_markdown;
+pub use crate::markdown::{FileLinkSpan, FileLinkTarget, MarkdownRender, render_markdown};
 pub use crate::theme::Theme;
 
 /// Lance la TUI connectée à un serveur (bloque jusqu'à la commande `/exit`).

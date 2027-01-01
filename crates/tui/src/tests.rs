@@ -2390,7 +2390,7 @@ fn streaming_deltas_are_batched_until_tick_and_cached() {
         .draw(|frame| render::draw(frame, &mut app))
         .unwrap();
     assert_eq!(
-        app.stream_render_cache.get(&run_id).map(|(len, _)| *len),
+        app.stream_render_cache.get(&run_id).map(|(len, ..)| *len),
         Some("Bonjour".len())
     );
     terminal
@@ -2409,7 +2409,7 @@ fn streaming_deltas_are_batched_until_tick_and_cached() {
         .draw(|frame| render::draw(frame, &mut app))
         .unwrap();
     assert_eq!(
-        app.stream_render_cache.get(&run_id).map(|(len, _)| *len),
+        app.stream_render_cache.get(&run_id).map(|(len, ..)| *len),
         Some("Bonjour !".len())
     );
     assert!(rendered_text(&terminal).contains("Bonjour !"));
@@ -2750,4 +2750,100 @@ fn activity_state_caps_entries_and_keeps_the_newest() {
     );
     assert_eq!(state.entries.len(), MAX_ACTIVITY_ENTRIES);
     assert_eq!(state.entries.first().unwrap().message, "chargée-7");
+}
+
+#[test]
+fn transcript_exposes_clickable_file_references() {
+    use rucher_protocol::{Message, MessageId, MessageRole};
+
+    let mut app = sample_app();
+    let thread_id = app.threads[0].id;
+    app.detail.as_mut().unwrap().messages.push(Message {
+        id: MessageId::new(),
+        thread_id,
+        run_id: None,
+        role: MessageRole::Assistant,
+        content: "Voir [src/lib.rs](src/lib.rs) et docs/tui.md puis https://example.com/x.rs"
+            .to_owned(),
+        usage: None,
+        attachments: Vec::new(),
+        created_at: 0,
+    });
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    terminal
+        .draw(|frame| render::draw(frame, &mut app))
+        .unwrap();
+
+    let links = &app.layout.transcript_file_links;
+    assert!(!links.is_empty(), "aucune référence cliquable rendue");
+    let paths: Vec<&str> = links
+        .iter()
+        .map(|(_, target)| target.path.as_str())
+        .collect();
+    assert!(paths.contains(&"src/lib.rs"), "{paths:?}");
+    assert!(paths.contains(&"docs/tui.md"), "{paths:?}");
+    assert!(
+        !paths.iter().any(|path| path.contains("example.com")),
+        "{paths:?}"
+    );
+    for (rect, target) in links.clone() {
+        assert_eq!(
+            app.layout.transcript_file_link_at(rect.x, rect.y),
+            Some(target),
+            "rect appliqué : {rect:?}"
+        );
+    }
+}
+
+#[test]
+fn resolve_file_link_path_handles_relative_and_workspace_absolute_paths() {
+    use crate::markdown::FileLinkTarget;
+
+    // `sample_app` : projet `D:\demo`, racine du workspace via le détail.
+    let app = sample_app();
+    let target = |path: &str| FileLinkTarget {
+        path: path.to_owned(),
+        line: None,
+    };
+    assert_eq!(
+        effects::resolve_file_link_path(&app, &target("src/lib.rs")).as_deref(),
+        Some("src/lib.rs")
+    );
+    assert_eq!(
+        effects::resolve_file_link_path(&app, &target("./src/lib.rs")).as_deref(),
+        Some("src/lib.rs")
+    );
+    assert_eq!(
+        effects::resolve_file_link_path(&app, &target("src/../lib.rs")).as_deref(),
+        Some("lib.rs")
+    );
+    assert_eq!(
+        effects::resolve_file_link_path(&app, &target("../outside.rs")),
+        None
+    );
+    assert_eq!(
+        effects::resolve_file_link_path(&app, &target("src/../../outside.rs")),
+        None
+    );
+    assert_eq!(
+        effects::resolve_file_link_path(&app, &target("D:/demo/src/lib.rs")).as_deref(),
+        Some("src/lib.rs")
+    );
+    assert_eq!(
+        effects::resolve_file_link_path(&app, &target(r"D:\demo\src\lib.rs")).as_deref(),
+        Some("src/lib.rs")
+    );
+    assert_eq!(
+        effects::resolve_file_link_path(&app, &target("d:/DEMO/src/lib.rs")).as_deref(),
+        Some("src/lib.rs")
+    );
+    assert_eq!(
+        effects::resolve_file_link_path(&app, &target("D:/autre/src/lib.rs")),
+        None
+    );
+    assert_eq!(
+        effects::resolve_file_link_path(&app, &target("D:/demo")),
+        None
+    );
 }

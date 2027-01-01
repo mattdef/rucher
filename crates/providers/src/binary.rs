@@ -459,6 +459,302 @@ pub fn resolve_deepseek_command(configured: Option<&str>) -> Result<ResolvedComm
     ))
 }
 
+/// Indentation (espaces) d'une ligne YAML.
+fn yaml_indent(line: &str) -> usize {
+    line.chars().take_while(|ch| *ch == ' ').count()
+}
+
+/// Vrai si un `.credentials.yaml` DeepSeek contient un login compte Desktop
+/// exploitable : enregistrement `deepseek-account-platform/default:` avec
+/// une ligne `token:` non vide sous son payload.
+///
+/// Parse ligne à ligne par indentation (pas de dépendance YAML) ; la valeur
+/// du token n'est examinée que pour son caractère non vide — jamais copiée
+/// ni journalisée.
+pub(crate) fn deepseek_has_desktop_account_login(credentials_yaml: &str) -> bool {
+    let mut in_record = false;
+    let mut record_indent = 0usize;
+    for line in credentials_yaml.lines() {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let indent = yaml_indent(line);
+        let trimmed = line.trim();
+        if in_record && indent <= record_indent {
+            in_record = false;
+        }
+        if !in_record && trimmed == "deepseek-account-platform/default:" {
+            in_record = true;
+            record_indent = indent;
+            continue;
+        }
+        if in_record && let Some(value) = trimmed.strip_prefix("token:") {
+            let value = value.trim().trim_matches(['"', '\'']);
+            if !value.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Extrait la valeur `model:` du bloc `- id: agent-default-model` d'un patch
+/// desktop (`profiles/desktop/cordis.patch.yml`) : trim, guillemets
+/// éventuels retirés, commentaires et valeurs `!!js` ignorés. `None` si absent.
+pub(crate) fn deepseek_desktop_patch_model(desktop_patch_yaml: &str) -> Option<String> {
+    let mut in_block = false;
+    for line in desktop_patch_yaml.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with("- id:") {
+            let id = trimmed
+                .strip_prefix("- id:")
+                .map(str::trim)
+                .unwrap_or_default()
+                .split(" #")
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .trim_matches(['"', '\'']);
+            in_block = id == "agent-default-model";
+            continue;
+        }
+        if trimmed.starts_with('-') && !in_block {
+            continue;
+        }
+        if in_block && let Some(value) = trimmed.strip_prefix("model:") {
+            let value = value.trim();
+            if value.is_empty() || value.starts_with("!!") || value.starts_with('#') {
+                continue;
+            }
+            let value = if let Some(rest) = value.strip_prefix('"') {
+                rest.split('"').next().unwrap_or_default()
+            } else if let Some(rest) = value.strip_prefix('\'') {
+                rest.split('\'').next().unwrap_or_default()
+            } else {
+                value.split(" #").next().unwrap_or_default().trim()
+            };
+            let value = value.trim();
+            if !value.is_empty() && !value.starts_with("!!") {
+                return Some(value.to_owned());
+            }
+        }
+        // Fin du bloc au prochain item de liste de même niveau ou supérieur
+        // (toute ligne `- ` hors bloc courant termine le bloc).
+        if in_block && trimmed.starts_with('-') {
+            in_block = false;
+        }
+    }
+    None
+}
+
+/// Overlay YAML (sans secret) qui bascule les profils `agent-default-model`
+/// et `acp` de DeepSeek Harness sur le provider compte Desktop
+/// `deepseek-account` avec le modèle donné (celui du profil desktop), et
+/// **désactive le provider API key `llm-deepseek`** (`deepseek-official`) :
+/// ses modèles ne sont alors plus exposés dans le catalogue ACP, ce qui
+/// évite de retomber sur une clé `DEEPSEEK_API_KEY` invalide.
+pub(crate) fn deepseek_account_patch_yaml(model: &str) -> String {
+    format!(
+        "- id: agent-default-model\n  config:\n    provider: deepseek-account\n    model: {model}\n- id: acp\n  config:\n    provider: deepseek-account\n    model: {model}\n- id: llm-deepseek\n  disabled: true\n"
+    )
+}
+
+/// Vrai si `args` contient `--patch <chemin>` (ou `--patch=<chemin>`) dont le
+/// nom de fichier est l'overlay compte Desktop généré par Rucher
+/// ([`DEEPSEEK_ACCOUNT_PATCH_FILE`]).
+pub(crate) fn deepseek_uses_account_patch(args: &[String]) -> bool {
+    let is_overlay_path = |value: &str| {
+        Path::new(value.trim().trim_matches(['"', '\'']))
+            .file_name()
+            .is_some_and(|name| name == DEEPSEEK_ACCOUNT_PATCH_FILE)
+    };
+    args.iter().enumerate().any(|(index, arg)| {
+        if arg == "--patch" {
+            args.get(index + 1)
+                .is_some_and(|next| is_overlay_path(next))
+        } else if let Some(value) = arg.strip_prefix("--patch=") {
+            is_overlay_path(value)
+        } else {
+            false
+        }
+    })
+}
+
+/// Vrai si `model_id` est une valeur opaque DeepSeek
+/// `["deepseek-official", ...]` (chaîne JSON array, espaces tolérés).
+pub(crate) fn is_deepseek_official_model_id(model_id: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(model_id).is_ok_and(|value| {
+        value
+            .as_array()
+            .and_then(|items| items.first())
+            .and_then(serde_json::Value::as_str)
+            == Some("deepseek-official")
+    })
+}
+
+/// Remappe un modèle `["deepseek-official", X]` existant vers le compte
+/// Desktop : `["deepseek-account", X]` (re-sérialisé compact). Tout autre
+/// `model_id` est retourné tel quel.
+pub(crate) fn remap_deepseek_account_model(model_id: &str) -> String {
+    if !is_deepseek_official_model_id(model_id) {
+        return model_id.to_owned();
+    }
+    match serde_json::from_str::<serde_json::Value>(model_id) {
+        Ok(serde_json::Value::Array(mut items)) if !items.is_empty() => {
+            items[0] = serde_json::Value::String("deepseek-account".to_owned());
+            serde_json::to_string(&serde_json::Value::Array(items))
+                .unwrap_or_else(|_| model_id.to_owned())
+        }
+        _ => model_id.to_owned(),
+    }
+}
+
+/// Modèle repli si le profil desktop n'en déclare pas.
+pub(crate) const DEEPSEEK_ACCOUNT_FALLBACK_MODEL: &str = "deepseek-flash";
+
+/// Fichier overlay écrit sous `$DSH_HOME` par [`ensure_deepseek_account_patch_in`].
+pub(crate) const DEEPSEEK_ACCOUNT_PATCH_FILE: &str = "rucher-acp-account.patch.yml";
+
+/// Si `$DSH_HOME/.credentials.yaml` contient un login compte Desktop
+/// (`deepseek-account-platform/default` avec token), écrit (ou met à jour)
+/// l'overlay `$DSH_HOME/rucher-acp-account.patch.yml` basculant les profils
+/// `agent-default-model` et `acp` sur `provider: deepseek-account` avec le
+/// modèle du profil desktop (`profiles/desktop/cordis.patch.yml`, repli
+/// `deepseek-flash`), et retourne son chemin.
+///
+/// Sans login compte, en cas d'erreur de lecture/écriture, ou si le modèle
+/// lu est inexploitable : `None` (repli sur le comportement actuel, args par
+/// défaut sans `--patch`). Aucun secret n'est écrit dans l'overlay et les
+/// profils/config DSH existants ne sont jamais modifiés.
+pub(crate) fn ensure_deepseek_account_patch_in(dsh_home: &Path) -> Option<PathBuf> {
+    let credentials = std::fs::read_to_string(dsh_home.join(".credentials.yaml")).ok()?;
+    if !deepseek_has_desktop_account_login(&credentials) {
+        return None;
+    }
+    let model = std::fs::read_to_string(
+        dsh_home
+            .join("profiles")
+            .join("desktop")
+            .join("cordis.patch.yml"),
+    )
+    .ok()
+    .and_then(|content| deepseek_desktop_patch_model(&content))
+    .filter(|model| {
+        !model.is_empty()
+            && !model.starts_with('!')
+            && !model
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch == '"' || ch == '\'')
+    })
+    .unwrap_or_else(|| DEEPSEEK_ACCOUNT_FALLBACK_MODEL.to_owned());
+    let content = deepseek_account_patch_yaml(&model);
+    let target = dsh_home.join(DEEPSEEK_ACCOUNT_PATCH_FILE);
+    if std::fs::read_to_string(&target).ok().as_deref() == Some(content.as_str()) {
+        return Some(target);
+    }
+    std::fs::write(&target, content).ok()?;
+    Some(target)
+}
+
+/// Variante environnement de [`ensure_deepseek_account_patch_in`] :
+/// `$DSH_HOME` si défini non vide, sinon `~/.dsh`.
+pub(crate) fn ensure_deepseek_account_patch() -> Option<PathBuf> {
+    let dsh_home =
+        env_non_empty_path("DSH_HOME").or_else(|| home_dir().map(|home| home.join(".dsh")))?;
+    ensure_deepseek_account_patch_in(&dsh_home)
+}
+
+/// Normalise les args DeepSeek autour du `--patch` de l'overlay compte
+/// Desktop (pur, testé).
+///
+/// Un `--patch` sans valeur (`--patch` en dernier token, suivi d'un token
+/// vide ou d'un autre flag `-…`, ou `--patch=` vide) fait échouer `dsh` au
+/// démarrage (« option '--patch <path>' argument missing ») : il est
+/// **réparé** quand un auto-patch est disponible (le chemin généré est
+/// inséré) et **retiré** sinon. Règles :
+/// - args vides (ou ne reste que des `--patch` invalides) → défaut
+///   `["--profile", "acp"]` (+ patch si disponible) ;
+/// - args exactement `["--profile", "acp"]` (espaces nettoyés) sans aucun
+///   `--patch` valide → `--patch <auto_patch>` ajouté si disponible ;
+/// - `--patch` invalide présent → chemin inséré à sa place si disponible,
+///   token retiré sinon ;
+/// - `--patch <chemin>` ou `--patch=<chemin>` valide déjà présent → inchangé
+///   (respect de l'utilisateur, aucun second patch ajouté) ;
+/// - autres args sans `--patch` → inchangés.
+pub(crate) fn normalize_deepseek_args(args: Vec<String>, auto_patch: Option<&Path>) -> Vec<String> {
+    let tokens: Vec<String> = args
+        .into_iter()
+        .map(|arg| arg.trim().to_owned())
+        .filter(|arg| !arg.is_empty())
+        .collect();
+    fn patch_eq_value(token: &str) -> Option<&str> {
+        token.strip_prefix("--patch=").map(str::trim)
+    }
+    let is_valid_patch_at = |index: usize| -> bool {
+        if tokens[index] == "--patch" {
+            tokens
+                .get(index + 1)
+                .is_some_and(|next| !next.starts_with('-'))
+        } else {
+            patch_eq_value(&tokens[index]).is_some_and(|value| !value.is_empty())
+        }
+    };
+    let is_patch_token = |token: &str| token == "--patch" || patch_eq_value(token).is_some();
+    let has_valid_patch = tokens
+        .iter()
+        .enumerate()
+        .any(|(index, _)| is_valid_patch_at(index));
+    if has_valid_patch {
+        // Conserver tel quel, en retirant d'éventuels --patch invalides.
+        return tokens
+            .iter()
+            .enumerate()
+            .filter(|(index, token)| !is_patch_token(token) || is_valid_patch_at(*index))
+            .map(|(_, token)| token.clone())
+            .collect();
+    }
+    let Some(auto_patch) = auto_patch else {
+        // Sans auto-patch disponible : retirer les --patch invalides (sinon
+        // `dsh` plante au démarrage), garder le reste / le défaut.
+        let cleaned: Vec<String> = tokens
+            .iter()
+            .filter(|token| !is_patch_token(token))
+            .cloned()
+            .collect();
+        if cleaned.is_empty() {
+            return vec!["--profile".to_owned(), "acp".to_owned()];
+        }
+        return cleaned;
+    };
+    let patch_path = auto_patch.to_string_lossy().into_owned();
+    let mut output: Vec<String> = Vec::new();
+    let mut inserted = false;
+    for token in &tokens {
+        if is_patch_token(token) {
+            if !inserted {
+                output.push("--patch".to_owned());
+                output.push(patch_path.clone());
+                inserted = true;
+            }
+            continue;
+        }
+        output.push(token.clone());
+    }
+    if inserted {
+        return output;
+    }
+    if output.is_empty() || output == ["--profile", "acp"] {
+        let mut default = vec!["--profile".to_owned(), "acp".to_owned()];
+        default.push("--patch".to_owned());
+        default.push(patch_path);
+        return default;
+    }
+    output
+}
+
 /// Résolution d'une commande explicite (chemin existant ou nom dans le
 /// `PATH`) ; `Some(Err(…))` si explicite mais introuvable, `None` si
 /// l'auto-détection s'applique (`None`/vide/`"auto"`).
@@ -1580,6 +1876,306 @@ mod tests {
             );
         }
         assert!(zcode_bridge_candidates(None, None).is_empty());
+    }
+
+    const CREDENTIALS_WITH_DESKTOP_LOGIN: &str = "version: 1\nrecords:\n  deepseek-account-platform/device:\n    kind: grant\n    payload:\n      id: abc\n  deepseek-account-platform/default:\n    kind: grant\n    payload:\n      version: 1\n      token: un-token-non-vide\n      issuer: https://platform.deepseek.com\n  client-remote-connection/browser-session:\n    kind: grant\n    payload:\n      secret: autre\nrefs:\n  DEEPSEEK_API_KEY: \"****0000\"\n";
+
+    #[test]
+    fn deepseek_desktop_login_detection_covers_records() {
+        assert!(deepseek_has_desktop_account_login(
+            CREDENTIALS_WITH_DESKTOP_LOGIN
+        ));
+        // Token vide sous le record compte : pas de login exploitable.
+        let empty_token = CREDENTIALS_WITH_DESKTOP_LOGIN.replace("un-token-non-vide", "\"\"");
+        assert!(!deepseek_has_desktop_account_login(&empty_token));
+        let blank_token = CREDENTIALS_WITH_DESKTOP_LOGIN.replace("un-token-non-vide", " ");
+        assert!(!deepseek_has_desktop_account_login(&blank_token));
+        // Token sous un autre record seulement.
+        assert!(!deepseek_has_desktop_account_login(
+            "records:\n  autre/record:\n    payload:\n      token: abc\n"
+        ));
+        // Record compte sans token.
+        assert!(!deepseek_has_desktop_account_login(
+            "records:\n  deepseek-account-platform/default:\n    kind: grant\n    payload:\n      version: 1\n"
+        ));
+        // Token après la fin du record compte (record suivant).
+        assert!(!deepseek_has_desktop_account_login(
+            "records:\n  deepseek-account-platform/default:\n    payload:\n      version: 1\n  autre/record:\n    payload:\n      token: abc\n"
+        ));
+        assert!(!deepseek_has_desktop_account_login(""));
+        assert!(!deepseek_has_desktop_account_login("pas du yaml"));
+    }
+
+    #[test]
+    fn deepseek_desktop_patch_model_extraction() {
+        let patch = "- id: agent-default-model\n  config:\n    provider: deepseek-account\n    model: deepseek-flash\n    reasoningEffort: max\n- id: acp\n  config:\n    model: autre-modele\n";
+        assert_eq!(
+            deepseek_desktop_patch_model(patch).as_deref(),
+            Some("deepseek-flash")
+        );
+        // Guillemets retirés, commentaire ignoré.
+        let quoted =
+            "- id: agent-default-model\n  config:\n    model: \"deepseek-pro\" # commentaire\n";
+        assert_eq!(
+            deepseek_desktop_patch_model(quoted).as_deref(),
+            Some("deepseek-pro")
+        );
+        // Absent / autre bloc seulement.
+        assert_eq!(
+            deepseek_desktop_patch_model("- id: acp\n  config:\n    model: x\n"),
+            None
+        );
+        assert_eq!(deepseek_desktop_patch_model(""), None);
+        // Valeur !!js ignorée.
+        assert_eq!(
+            deepseek_desktop_patch_model(
+                "- id: agent-default-model\n  config:\n    model: !!js/function process.env.X\n"
+            ),
+            None
+        );
+        // Commentaires avant le modèle ignorés.
+        assert_eq!(
+            deepseek_desktop_patch_model(
+                "# commentaire\n- id: agent-default-model # bloc\n  config:\n    # model: pas-celui-ci\n    model: deepseek-flash\n"
+            )
+            .as_deref(),
+            Some("deepseek-flash")
+        );
+    }
+
+    #[test]
+    fn deepseek_account_patch_yaml_content() {
+        assert_eq!(
+            deepseek_account_patch_yaml("deepseek-flash"),
+            "- id: agent-default-model\n  config:\n    provider: deepseek-account\n    model: deepseek-flash\n- id: acp\n  config:\n    provider: deepseek-account\n    model: deepseek-flash\n- id: llm-deepseek\n  disabled: true\n"
+        );
+    }
+
+    #[test]
+    fn ensure_deepseek_account_patch_in_creates_and_updates_overlay() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        // Sans login compte : rien n'est créé.
+        std::fs::write(home.join(".credentials.yaml"), "version: 1\nrecords: {}\n").unwrap();
+        assert_eq!(ensure_deepseek_account_patch_in(home), None);
+        assert!(!home.join(DEEPSEEK_ACCOUNT_PATCH_FILE).exists());
+
+        // Avec login compte + profil desktop déclarant un modèle.
+        std::fs::write(
+            home.join(".credentials.yaml"),
+            CREDENTIALS_WITH_DESKTOP_LOGIN,
+        )
+        .unwrap();
+        let desktop_dir = home.join("profiles").join("desktop");
+        std::fs::create_dir_all(&desktop_dir).unwrap();
+        std::fs::write(
+            desktop_dir.join("cordis.patch.yml"),
+            "- id: agent-default-model\n  config:\n    provider: deepseek-account\n    model: deepseek-pro\n",
+        )
+        .unwrap();
+        let target = ensure_deepseek_account_patch_in(home).expect("overlay créé");
+        assert_eq!(target, home.join(DEEPSEEK_ACCOUNT_PATCH_FILE));
+        let content = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(content, deepseek_account_patch_yaml("deepseek-pro"));
+        assert!(!content.contains("token"), "aucun secret dans l'overlay");
+
+        // Réexécution sans changement : même chemin, contenu inchangé.
+        assert_eq!(ensure_deepseek_account_patch_in(home), Some(target.clone()));
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            deepseek_account_patch_yaml("deepseek-pro")
+        );
+
+        // Le modèle du profil desktop change : l'overlay est réécrit.
+        std::fs::write(
+            desktop_dir.join("cordis.patch.yml"),
+            "- id: agent-default-model\n  config:\n    model: deepseek-flash\n",
+        )
+        .unwrap();
+        assert_eq!(ensure_deepseek_account_patch_in(home), Some(target.clone()));
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            deepseek_account_patch_yaml("deepseek-flash")
+        );
+
+        // Sans profil desktop : repli deepseek-flash.
+        std::fs::remove_file(desktop_dir.join("cordis.patch.yml")).unwrap();
+        std::fs::write(
+            desktop_dir.join("cordis.patch.yml"),
+            "- id: agent-default-model\n  config:\n    model: deepseek-pro\n",
+        )
+        .unwrap();
+        assert_eq!(ensure_deepseek_account_patch_in(home), Some(target));
+    }
+
+    #[test]
+    fn ensure_deepseek_account_patch_in_fallback_model_without_desktop_patch() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join(".credentials.yaml"),
+            CREDENTIALS_WITH_DESKTOP_LOGIN,
+        )
+        .unwrap();
+        let target = ensure_deepseek_account_patch_in(dir.path()).expect("overlay créé");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            deepseek_account_patch_yaml(DEEPSEEK_ACCOUNT_FALLBACK_MODEL)
+        );
+    }
+
+    #[test]
+    fn normalize_deepseek_args_repairs_or_strips_bare_patch() {
+        let patch = Path::new("/home/test/.dsh/rucher-acp-account.patch.yml");
+        let patch_str = patch.to_string_lossy().into_owned();
+        let strings = |values: &[&str]| -> Vec<String> {
+            values.iter().map(|value| (*value).to_owned()).collect()
+        };
+
+        // Vide + patch -> défaut + patch.
+        assert_eq!(
+            normalize_deepseek_args(vec![], Some(patch)),
+            strings(&["--profile", "acp", "--patch", &patch_str])
+        );
+        // Défaut + patch -> ajout.
+        assert_eq!(
+            normalize_deepseek_args(strings(&["--profile", "acp"]), Some(patch)),
+            strings(&["--profile", "acp", "--patch", &patch_str])
+        );
+        // Défaut avec espaces nettoyés -> ajout.
+        assert_eq!(
+            normalize_deepseek_args(strings(&[" --profile ", " acp"]), Some(patch)),
+            strings(&["--profile", "acp", "--patch", &patch_str])
+        );
+        // --patch nu en fin de liste + patch -> chemin ajouté.
+        assert_eq!(
+            normalize_deepseek_args(strings(&["--profile", "acp", "--patch"]), Some(patch)),
+            strings(&["--profile", "acp", "--patch", &patch_str])
+        );
+        // --patch nu sans patch dispo -> retiré, défaut conservé.
+        assert_eq!(
+            normalize_deepseek_args(strings(&["--profile", "acp", "--patch"]), None),
+            strings(&["--profile", "acp"])
+        );
+        // --patch suivi d'un autre flag + patch -> chemin inséré avant.
+        assert_eq!(
+            normalize_deepseek_args(
+                strings(&["--profile", "acp", "--patch", "--foo"]),
+                Some(patch)
+            ),
+            strings(&["--profile", "acp", "--patch", &patch_str, "--foo"])
+        );
+        // --patch= vide + patch -> réparé ; sans patch -> retiré.
+        assert_eq!(
+            normalize_deepseek_args(strings(&["--profile", "acp", "--patch="]), Some(patch)),
+            strings(&["--profile", "acp", "--patch", &patch_str])
+        );
+        assert_eq!(
+            normalize_deepseek_args(strings(&["--profile", "acp", "--patch="]), None),
+            strings(&["--profile", "acp"])
+        );
+        // --patch vide suivi d'un flag, sans patch -> --patch retiré.
+        assert_eq!(
+            normalize_deepseek_args(strings(&["--profile", "acp", "--patch", "", "--foo"]), None),
+            strings(&["--profile", "acp", "--foo"])
+        );
+        // Patch valide existant -> inchangé (avec ou sans auto-patch dispo).
+        let valid = strings(&["--profile", "acp", "--patch", "mon-chemin.yml"]);
+        assert_eq!(normalize_deepseek_args(valid.clone(), Some(patch)), valid);
+        assert_eq!(normalize_deepseek_args(valid.clone(), None), valid);
+        let valid_eq = strings(&["--profile", "acp", "--patch=mon-chemin.yml"]);
+        assert_eq!(
+            normalize_deepseek_args(valid_eq.clone(), Some(patch)),
+            valid_eq
+        );
+        // Args sans --patch respectés (hors défaut exact).
+        assert_eq!(
+            normalize_deepseek_args(strings(&["acp"]), Some(patch)),
+            strings(&["acp"])
+        );
+        assert_eq!(
+            normalize_deepseek_args(strings(&["--profile", "acp", "--foo"]), Some(patch)),
+            strings(&["--profile", "acp", "--foo"])
+        );
+        assert_eq!(
+            normalize_deepseek_args(strings(&["--profile", "acp"]), None),
+            strings(&["--profile", "acp"])
+        );
+        // Vide sans patch -> défaut seul.
+        assert_eq!(
+            normalize_deepseek_args(vec![], None),
+            strings(&["--profile", "acp"])
+        );
+    }
+
+    #[test]
+    fn deepseek_uses_account_patch_detects_overlay_arg() {
+        let overlay = "/home/test/.dsh/rucher-acp-account.patch.yml";
+        assert!(deepseek_uses_account_patch(&[
+            "--profile".to_owned(),
+            "acp".to_owned(),
+            "--patch".to_owned(),
+            overlay.to_owned()
+        ]));
+        assert!(deepseek_uses_account_patch(&[format!("--patch={overlay}")]));
+        if cfg!(windows) {
+            assert!(deepseek_uses_account_patch(&[
+                "--patch".to_owned(),
+                "C:\\Users\\test\\.dsh\\rucher-acp-account.patch.yml".to_owned()
+            ]));
+        }
+        assert!(!deepseek_uses_account_patch(&[
+            "--profile".to_owned(),
+            "acp".to_owned()
+        ]));
+        assert!(!deepseek_uses_account_patch(&[
+            "--patch".to_owned(),
+            "autre-overlay.yml".to_owned()
+        ]));
+        assert!(!deepseek_uses_account_patch(&["--patch".to_owned()]));
+        assert!(!deepseek_uses_account_patch(&["--patch=".to_owned()]));
+        assert!(!deepseek_uses_account_patch(&[]));
+    }
+
+    #[test]
+    fn deepseek_official_model_remap_to_account() {
+        assert!(is_deepseek_official_model_id(
+            "[\"deepseek-official\",\"deepseek-flash\"]"
+        ));
+        assert!(is_deepseek_official_model_id(
+            "[ \"deepseek-official\" , \"deepseek-v4-flash\" ]"
+        ));
+        assert!(!is_deepseek_official_model_id(
+            "[\"deepseek-account\",\"deepseek-flash\"]"
+        ));
+        assert!(!is_deepseek_official_model_id("deepseek-default"));
+        assert!(!is_deepseek_official_model_id("deepseek-flash"));
+        assert!(!is_deepseek_official_model_id("[\"autre\",\"x\"]"));
+        assert!(!is_deepseek_official_model_id("pas du json"));
+        assert!(!is_deepseek_official_model_id(
+            "[{\"deepseek-official\": 1}]"
+        ));
+
+        assert_eq!(
+            remap_deepseek_account_model("[\"deepseek-official\",\"deepseek-flash\"]"),
+            "[\"deepseek-account\",\"deepseek-flash\"]"
+        );
+        assert_eq!(
+            remap_deepseek_account_model("[ \"deepseek-official\" , \"deepseek-v4-flash\" ]"),
+            "[\"deepseek-account\",\"deepseek-v4-flash\"]"
+        );
+        // Déjà compte / non-JSONarray : inchangé.
+        assert_eq!(
+            remap_deepseek_account_model("[\"deepseek-account\",\"deepseek-flash\"]"),
+            "[\"deepseek-account\",\"deepseek-flash\"]"
+        );
+        assert_eq!(
+            remap_deepseek_account_model("deepseek-default"),
+            "deepseek-default"
+        );
+        assert_eq!(
+            remap_deepseek_account_model("deepseek-flash"),
+            "deepseek-flash"
+        );
     }
 
     #[test]

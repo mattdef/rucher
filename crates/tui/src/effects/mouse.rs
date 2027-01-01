@@ -5,7 +5,7 @@ use crate::state::PanelTarget;
 
 use super::panels::{
     activate_activity_entry, activate_file_entry, cycle_diff_scope, move_activity_selection,
-    normalize_activity_selection,
+    normalize_activity_selection, resolve_file_link_path,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +187,36 @@ pub async fn handle_mouse(app: &mut App, mouse: MouseEvent, client: &Client) {
             app.clear_selection();
             if region != MouseRegion::Panel {
                 app.terminals.input_focus = false;
+            }
+            // `Ctrl+clic gauche` sur une référence de fichier du transcript :
+            // ouvre le fichier dans le panneau Fichiers, sans démarrer de
+            // sélection. En cas d'échec (hors workspace ou lecture impossible),
+            // le toast d'erreur s'affiche et le panneau ne bascule pas.
+            if mouse.modifiers.contains(KeyModifiers::CONTROL)
+                && region == MouseRegion::Transcript
+                && let Some(target) = app.layout.transcript_file_link_at(mouse.column, mouse.row)
+            {
+                match resolve_file_link_path(app, &target) {
+                    Some(path) => {
+                        let line = target.line;
+                        if open_file(app, client, path).await {
+                            app.panel = Panel::Files;
+                            app.focus = Focus::Panel;
+                            app.composer.focused = false;
+                            app.files.search_active = false;
+                            app.files.search_editing = false;
+                            app.files.search_results.clear();
+                            app.files.search_selected = 0;
+                            if let Some(line) = line {
+                                app.files.scroll = line.saturating_sub(1).min(500) as u16;
+                            }
+                        }
+                    }
+                    None => {
+                        app.error(format!("Fichier hors du workspace : {}", target.path));
+                    }
+                }
+                return;
             }
             match region {
                 MouseRegion::Sidebar => {

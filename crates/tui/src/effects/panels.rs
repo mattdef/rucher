@@ -1,6 +1,7 @@
 use super::*;
 
 use super::composer::{execute_command, is_image_path};
+use crate::markdown::FileLinkTarget;
 
 pub(super) async fn handle_sidebar_key(app: &mut App, key: KeyEvent, client: &Client) {
     match key.code {
@@ -697,7 +698,7 @@ pub(super) async fn run_file_search(app: &mut App, client: &Client) {
     }
 }
 
-fn file_workspace_root(app: &App) -> Option<std::path::PathBuf> {
+pub(super) fn file_workspace_root(app: &App) -> Option<std::path::PathBuf> {
     let detail = app.detail.as_ref()?;
     if let Some(worktree) = &detail.summary.worktree {
         return Some(std::path::PathBuf::from(&worktree.path));
@@ -706,6 +707,94 @@ fn file_workspace_root(app: &App) -> Option<std::path::PathBuf> {
         .iter()
         .find(|project| project.id == detail.summary.project_id)
         .map(|project| std::path::PathBuf::from(&project.path))
+}
+
+fn is_windows_drive(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Normalise un chemin en `/` : résout `.`/`..` sans jamais remonter au-delà
+/// de la racine (absolue) ou du départ (relatif). `None` si la traversée sort
+/// du périmètre ou si le résultat est vide.
+fn normalize_link_path(path: &str) -> Option<String> {
+    let normalized = path.replace('\\', "/");
+    let (prefix, rest, absolute) = if is_windows_drive(&normalized) {
+        // `C:/…` absolu ; `C:…` relatif à un lecteur : refusé.
+        if normalized.len() > 2 && !normalized[2..].starts_with('/') {
+            return None;
+        }
+        (normalized[..2].to_owned(), &normalized[2..], true)
+    } else if let Some(stripped) = normalized.strip_prefix('/') {
+        (String::new(), stripped, true)
+    } else {
+        (String::new(), normalized.as_str(), false)
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in rest.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(segment),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join("/");
+    if is_windows_drive(&prefix) {
+        Some(format!("{prefix}/{joined}"))
+    } else if absolute {
+        Some(format!("/{joined}"))
+    } else {
+        Some(joined)
+    }
+}
+
+/// Résout la cible d'une référence de fichier du transcript en chemin relatif
+/// au workspace du thread courant. Les chemins absolus (y compris issus d'un
+/// `file://` déjà réduit par le parser Markdown) ne sont acceptés que sous la
+/// racine du workspace ; les relatifs ne doivent jamais en sortir via `..`.
+pub(super) fn resolve_file_link_path(app: &App, target: &FileLinkTarget) -> Option<String> {
+    let raw = target.path.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let normalized = raw.replace('\\', "/");
+    let is_absolute = normalized.starts_with('/') || is_windows_drive(&normalized);
+    if !is_absolute {
+        return normalize_link_path(&normalized);
+    }
+    let candidate = normalize_link_path(&normalized)?;
+    let root_path = file_workspace_root(app)?;
+    let root_text = root_path.to_string_lossy().replace('\\', "/");
+    let root = normalize_link_path(root_text.trim_end_matches('/'))?;
+    let insensitive = cfg!(windows) || is_windows_drive(&candidate) || is_windows_drive(&root);
+    let candidate_segments: Vec<&str> = candidate
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let root_segments: Vec<&str> = root.split('/').filter(|part| !part.is_empty()).collect();
+    if candidate_segments.len() <= root_segments.len() {
+        return None;
+    }
+    let under_root =
+        root_segments
+            .iter()
+            .zip(candidate_segments.iter())
+            .all(|(expected, actual)| {
+                if insensitive {
+                    expected.eq_ignore_ascii_case(actual)
+                } else {
+                    expected == actual
+                }
+            });
+    if !under_root {
+        return None;
+    }
+    Some(candidate_segments[root_segments.len()..].join("/"))
 }
 
 pub(crate) fn safe_join(

@@ -336,8 +336,13 @@ enabled = true
 #           ~/.local/bin/dsh et ~/Applications/DeepSeek Harness.app/.../dsh (Unix)
 #           /usr/local/bin/dsh et /Applications/DeepSeek Harness.app/.../dsh (macOS)
 # command = "dsh"
-# args omis = ["--profile", "acp"] ; un args explicite remplace le défaut
+# args omis = ["--profile", "acp"] (+ "--patch <overlay>" auto si compte
+# Desktop connecté, voir Authentification) ; un args explicite remplace tout
 # args = ["--profile", "acp"]
+# Un `--patch` sans chemin (saisi par erreur dans /setup) est réparé en mode
+# auto : le chemin de l'overlay y est inséré si le compte Desktop est
+# connecté, sinon le token `--patch` nu est retiré (sinon `dsh` échoue au
+# démarrage : "option '--patch <path>' argument missing").
 ```
 
 - **Installation** : `npm install -g @deepseek-ai/dsh` (prérequis :
@@ -364,6 +369,31 @@ enabled = true
     actionnable (`DEEPSEEK_API_KEY`, `~/.dsh/.env`, `dsh web` Settings →
     Models) ; Rucher ne tente aucun `authenticate` inventé (`authMethods`
     est vide).
+  - **Compte Desktop connecté** : si `$DSH_HOME/.credentials.yaml` contient
+    un enregistrement `deepseek-account-platform/default` avec token (le
+    login compte de l'app Desktop), le profil `acp` par défaut — qui vise
+    `deepseek-official` avec une clé API possiblement invalide — ferait
+    échouer les tours (« Authentication Fails, Your api key ... is invalid »).
+    En mode auto uniquement (`command` absent/`"auto"` **et** `args` omis),
+    Rucher ajoute alors automatiquement
+    `--patch $DSH_HOME/rucher-acp-account.patch.yml` : un overlay sans
+    secret basculant `agent-default-model` **et** `acp` sur
+    `provider: deepseek-account` avec le modèle du profil desktop
+    (`profiles/desktop/cordis.patch.yml`, repli `deepseek-flash`).
+    L'overlay désactive aussi le provider API key `llm-deepseek`
+    (`- id: llm-deepseek, disabled: true`) : ses modèles `deepseek-official`
+    ne sont plus exposés. Les threads existants ayant sélectionné un modèle
+    explicite `["deepseek-official", X]` sont remappés automatiquement au
+    démarrage de session vers `["deepseek-account", X]` (et le catalogue ne
+    liste plus les modèles officiels), pour ne pas rebasculer sur la clé
+    invalide malgré le patch. L'overlay est (ré)écrit seulement si son
+    contenu change ; les profils
+    et la configuration DSH existants ne sont jamais modifiés. L'auto-patch
+    n'ajoute `--patch <fichier>` que si aucun patch valide n'est fourni ;
+    des `args` explicites valides restent respectés. Un `--patch` incomplet
+    (sans chemin, ou `--patch=` vide — par erreur de saisie dans `/setup`)
+    est réparé/injecté en mode auto, ou retiré si aucun overlay n'est
+    disponible, pour éviter l'échec au démarrage de `dsh`.
 - **Modèles & variants** : `deepseek-default` côté Rucher conserve le
   modèle actif configuré côté DSH. Le catalogue `provider.models` est
   dynamique (`configOptions` de `session/new`, cache court) : l'option
@@ -730,7 +760,7 @@ un mode d'exécution par défaut et, pour `orchestrator`, la capacité à délé
 sous-tâches à d'autres agents pendant le run.
 
 `rucher doctor` (texte et `--json`) valide aussi la section `[agents.*]` — syntaxe TOML,
-catalogue et agents personnalisés (id/instructions), provider référencé disponible et
+catalogue et agents personnalisés (id/instructions ou `instructions_file`), provider référencé disponible et
 mode supporté — indépendamment de `[providers]` ; le rapport JSON expose
 `config.agentsError` et `agents[].warnings` (les modèles/variants ne sont pas validés,
 leurs catalogues étant dynamiques et non sondés par doctor).
@@ -759,6 +789,7 @@ model = "..."               # alias : model_id / modelId
 variant = "low"             # alias : model_variant / modelVariant
 runtime_mode = "readOnly"   # alias : runtimeMode ; valeurs readOnly/autoAcceptEdits/auto/fullAccess
 instructions = "Consignes supplémentaires propres à mon dépôt…"
+instructions_file = "consignes/explorer.md"  # alias : instructionsFile ; voir ci-dessous
 # name = "Explorer maison"  # surcharges possibles : name, description
 # description = "…"
 # delegates = false         # autorise/interdit la délégation (défaut selon l'agent)
@@ -767,7 +798,21 @@ instructions = "Consignes supplémentaires propres à mon dépôt…"
 
 - Les `instructions` utilisateur sont **ajoutées** à la suite des instructions intégrées
   de l'agent (bloc « Consignes personnalisées »), jamais en remplacement.
-- Un agent **personnalisé** (id hors catalogue intégré) exige des `instructions` non vides ;
+- `instructions_file` désigne un fichier texte dont le contenu est **ajouté de la même
+  façon** : après les instructions intégrées, puis après `instructions` inline si les deux
+  sont renseignés (un seul bloc « Consignes personnalisées », inline puis contenu du
+  fichier, joints par une ligne vide). Un chemin **relatif** est résolu par rapport au
+  répertoire contenant `config.toml` ; un chemin **absolu** est accepté tel quel (`~` n'est
+  pas développé). Le fichier est relu à chaque construction du catalogue — au démarrage
+  du serveur et lors d'un rechargement à chaud via `/setup` (`config.update`) —, son BOM
+  UTF-8 éventuel et ses espaces de bord sont retirés, et un contenu vide est traité comme
+  absent. Un fichier manquant, illisible ou non UTF-8 produit une erreur de configuration
+  explicite nommant l'agent et le chemin. En TOML sous Windows, préférez une chaîne
+  littérale à quotes simples, ex. `instructions_file = 'D:\mon\chemin\coder.md'`, ou des
+  barres obliques (`D:/mon/chemin/coder.md`) : une chaîne basique entre quotes doubles y
+  exigerait `\\` pour chaque antislash.
+- Un agent **personnalisé** (id hors catalogue intégré) exige des `instructions` non vides
+  **ou** un `instructions_file` au contenu non vide ;
   son id doit respecter `[a-z0-9][a-z0-9_-]*` (64 caractères maximum), son `name` vaut
   l'id par défaut et `delegates = false` par défaut :
 

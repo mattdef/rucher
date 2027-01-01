@@ -528,6 +528,17 @@ impl Provider for AcpProvider {
         params: StartSessionParams,
         events: mpsc::UnboundedSender<ProviderEvent>,
     ) -> ProviderFuture<'_, Result<Box<dyn ProviderSession>, ProviderError>> {
+        // Thread existant avec un modèle explicite `deepseek-official`
+        // sélectionné avant le patch compte Desktop : le remapper vers
+        // `deepseek-account` quand l'args contient notre overlay, sinon
+        // `apply_acp_config` rebascule sur le provider API key (clé possiblement
+        // invalide) malgré `--patch`.
+        let mut params = params;
+        if self.flavor == AcpFlavor::DeepSeek
+            && crate::binary::deepseek_uses_account_patch(&self.args)
+        {
+            params.model_id = crate::binary::remap_deepseek_account_model(&params.model_id);
+        }
         let command = self.command.clone();
         let args = self.args.clone();
         let info = self.info.clone();
@@ -613,7 +624,7 @@ impl Provider for AcpProvider {
                 AcpFlavor::Antigravity => ANTIGRAVITY_CATALOG_PROBE_TIMEOUT,
                 _ => CATALOG_PROBE_TIMEOUT,
             };
-            let probed = match tokio::time::timeout(
+            let mut probed = match tokio::time::timeout(
                 probe_timeout,
                 probe_catalog(
                     &command,
@@ -635,6 +646,17 @@ impl Provider for AcpProvider {
                     )));
                 }
             };
+            // Défense en profondeur avec le patch compte Desktop (qui
+            // désactive déjà `llm-deepseek`) : ne jamais exposer les modèles
+            // `deepseek-official` (provider API key) dans le catalogue.
+            if flavor == AcpFlavor::DeepSeek && crate::binary::deepseek_uses_account_patch(&args) {
+                probed.retain(|model| !crate::binary::is_deepseek_official_model_id(&model.id));
+                if probed.is_empty() {
+                    let mut models = info.capabilities.models.clone();
+                    apply_image_capability(&mut models, *crate::lock_mutex(&image_capability));
+                    return Ok(models);
+                }
+            }
             if probed.is_empty() {
                 return Err(ProviderError::Protocol(format!(
                     "aucun modèle exposé par le provider {}",

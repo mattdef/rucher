@@ -115,6 +115,7 @@ pub(super) async fn cmd_doctor(args: DoctorArgs) -> Result<(), Box<dyn Error>> {
 pub(super) fn validate_agents_config(
     text: &str,
     registry: Option<&ProviderRegistry>,
+    base_dir: &Path,
 ) -> (Option<String>, Vec<AgentReport>, Vec<String>) {
     let agents_config = match AgentsConfig::from_toml_str(text) {
         Ok(config) => config,
@@ -126,14 +127,14 @@ pub(super) fn validate_agents_config(
             );
         }
     };
-    let catalog = match AgentCatalog::from_configs(&agents_config.agents) {
+    let catalog = match AgentCatalog::from_configs(&agents_config.agents, base_dir) {
         Ok(catalog) => catalog,
         Err(err) => {
             return (
                 Some(err.to_string()),
                 Vec::new(),
                 vec![
-                    "Corriger la section [agents] de config.toml (agents personnalisés : id et instructions obligatoires)."
+                    "Corriger la section [agents] de config.toml (agents personnalisés : id et instructions obligatoires, ou instructions_file non vide)."
                         .to_owned(),
                 ],
             );
@@ -319,8 +320,12 @@ async fn build_doctor_report(config_path: &Path) -> Result<DoctorReport, Box<dyn
                 // Validation `[agents.*]` indépendante de `[providers]` :
                 // faite dès que le fichier a pu être lu, avec le registre
                 // seulement s'il a été construit avec succès.
+                let base_dir = config_path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
                 let (agents_error, agent_reports, agent_suggestions) =
-                    validate_agents_config(&text, agents_registry.as_ref());
+                    validate_agents_config(&text, agents_registry.as_ref(), base_dir);
                 config_report.agents_error = agents_error;
                 agents = agent_reports;
                 suggestions.extend(agent_suggestions);

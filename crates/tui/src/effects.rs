@@ -80,6 +80,15 @@ use panels::{
 };
 #[cfg(test)]
 use panels::{extract_path_from_activity, first_changed_line};
+/// Accès test au résolveur de références de fichiers (défini `pub(super)`
+/// dans `panels`), pour les tests du transcript situés hors `effects`.
+#[cfg(test)]
+pub fn resolve_file_link_path(
+    app: &App,
+    target: &crate::markdown::FileLinkTarget,
+) -> Option<String> {
+    panels::resolve_file_link_path(app, target)
+}
 use setup::{handle_setup_key, open_setup};
 use terminal_keys::key_to_terminal_bytes;
 

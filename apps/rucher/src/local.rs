@@ -89,7 +89,11 @@ async fn start_local_server(
             NotificationsConfig::default(),
         )
     };
-    let agent_catalog = AgentCatalog::from_configs(&agents_config.agents)?;
+    let base_dir = config_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let agent_catalog = AgentCatalog::from_configs(&agents_config.agents, base_dir)?;
     let mut registry = ProviderRegistry::from_config(&providers_config)?;
     registry.set_agents(agent_catalog);
     let registry = Arc::new(registry);

@@ -36,7 +36,7 @@ caractère revient en édition.
 | `y` (transcript) | Copier la dernière réponse de l'assistant dans le presse-papiers |
 | `Échap` | En édition → navigation · En navigation → effacer le statut / fermer overlay |
 | `F4` puis `↑` / `↓`, `Entrée` | Choisir un thread dans la liste puis ouvrir le composer (`Ctrl+K` permet aussi de chercher un thread) |
-| Souris | Clic sur un thread pour l'ouvrir, clic sur une zone pour lui donner le focus, glisser dans le transcript ou le composer pour sélectionner et copier du texte, molette pour défiler le transcript ou la liste des threads. Panneaux Diff, Fichiers et Activité : clic sur un fichier, le périmètre de diff, une entrée ou un onglet de filtre ; molette pour défiler le diff / le fichier ouvert ou déplacer la sélection |
+| Souris | Clic sur un thread pour l'ouvrir, clic sur une zone pour lui donner le focus, glisser dans le transcript ou le composer pour sélectionner et copier du texte, molette pour défiler le transcript ou la liste des threads. Panneaux Diff, Fichiers et Activité : clic sur un fichier, le périmètre de diff, une entrée ou un onglet de filtre ; molette pour défiler le diff / le fichier ouvert ou déplacer la sélection ; `Ctrl+clic gauche` sur une référence de fichier du transcript (lien Markdown, code inline ou chemin nu) ouvre ce fichier dans le panneau Fichiers |
 | `Ctrl+N` | Nouveau thread (projet courant par défaut, agent spécialisé, provider, modèle, variant, mode ReadOnly/AutoAcceptEdits/Auto/FullAccess selon le provider, worktree si dépôt Git) ; l'agent préremplit provider/modèle/variant/mode selon sa configuration |
 | `Ctrl+P` | Ajouter un projet (chemin d'un dépôt Git ou d'un répertoire local), depuis la TUI principale ou `Ctrl+N` |
 | `Ctrl+E` | Changer de projet courant (sélecteur de projets) |
@@ -126,6 +126,13 @@ par défaut** pour garder la conversation lisible ; on peut les afficher à la d
 `F9` / `F10`, les commandes de la palette (`Ctrl+K`, `toggle-tools` / `toggle-thinking`),
 ou `/tools` / `/thinking` (ou `/réflexion`) dans le composer. Lorsqu'ils sont affichés,
 les appels d'outils sont regroupés dans le run auquel ils appartiennent.
+
+Les références de fichiers détectées dans les messages (lien Markdown, code inline ou
+chemin nu comme `src/app.rs:12`) sont soulignées : `Ctrl+clic gauche` dessus ouvre le
+fichier dans le panneau Fichiers. Le chemin est résolu relativement au workspace du
+thread (`file://` et chemins absolus sous le workspace acceptés) ; un suffixe `:ligne`
+ou `#L12` positionne le défilement à cette ligne. Si le fichier est introuvable ou hors
+du workspace, un toast d'erreur s'affiche et le panneau ne bascule pas.
 
 ### Copie de texte
 

@@ -88,7 +88,8 @@ du README pour le garder lisible.
 - Agents spécialisés natifs : catalogue de 10 agents intégrés (`agent.list`, sélection
   `Ctrl+N`/`Ctrl+M`, affichés dans l'en-tête), configuration `[agents.<id>]` de
   `config.toml` relue au démarrage du serveur (surcharges provider/modèle/mode,
-  instructions ajoutées aux instructions intégrées, agents personnalisés), orchestration
+  instructions (inline ou `instructions_file`) ajoutées aux instructions intégrées,
+  agents personnalisés), orchestration
   par blocs `<rucher-delegation>` du superviseur multi-tours (sous-agents séquentiels,
   4 tours/run, 12 au total, profondeur 1), sous-agents visibles dans le panneau Sous-agents avec
   permissions routées vers le run parent. Limite : rollback conversationnel natif
@@ -236,7 +237,17 @@ du README pour le garder lisible.
   `session/close` au shutdown ; authentification gérée par le harnais
   (`DEEPSEEK_API_KEY`, `$DSH_HOME/.env`, `$DSH_HOME/.credentials.yaml`
   écrit par `dsh web` Settings → Models ; `authMethods: []`, aucun
-  `authenticate` inventé). Fixtures duplex et tests unitaires fournis
+  `authenticate` inventé). **Compte Desktop** : quand
+  `$DSH_HOME/.credentials.yaml` contient le login compte
+  (`deepseek-account-platform/default`, token présent), Rucher ajoute
+  automatiquement en mode auto `--patch $DSH_HOME/rucher-acp-account.patch.yml`
+  (overlay sans secret : profils `agent-default-model` et `acp` sur
+  `provider: deepseek-account`, modèle du profil desktop, et provider API
+  key `llm-deepseek` désactivé), ce qui évite le
+  `deepseek-official`+clé invalide du profil `acp` par défaut ; les threads
+  existants sur `["deepseek-official", X]` sont remappés en
+  `["deepseek-account", X]` au démarrage ; des `args`
+  explicites désactivent l'auto-patch. Fixtures duplex et tests unitaires fournis
   (capacités, args par défaut/explicites, payload DSH réaliste, absence
   de `clientCapabilities.subagents`, modèle + `reasoning_effort`, prompt,
   `session/close`), sonde réelle `#[ignore]` `probe_deepseek_handshake`
@@ -247,7 +258,15 @@ du README pour le garder lisible.
   automatiquement (source `desktop`) ; vérifié sur la machine :
   `dsh --version` → `0.4.0-rc.2`, `dsh --profile acp --help` OK, et sonde
   réelle `probe_deepseek_handshake` OK (handshake + `session/new` via
-  `dsh --profile acp`, sans tour LLM).
+  `dsh --profile acp`, sans tour LLM). Le cas compte Desktop y est réel
+  (enregistrement OAuth `deepseek-account-platform/default` **et**
+  `refs: DEEPSEEK_API_KEY` invalide dans `.credentials.yaml`) : sans
+  correctif, les tours échouaient (« Authentication Fails, Your api key ...
+  is invalid ») ; avec le `--patch` auto-patché
+  (`provider: deepseek-account`, `model: deepseek-flash`), un prompt réel
+  « Réponds uniquement par le mot OK. » répond `OK` avec
+  `stopReason: end_turn` (validé manuellement via
+  `dsh --profile acp --patch <overlay>` sur ce poste).
 
 - **Grok Build** : provider `grok` via `grok agent stdio` (arguments par
   défaut `["agent", "stdio"]` ; un `args` explicite remplace tout le

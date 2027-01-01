@@ -168,6 +168,7 @@ mod tests {
     use rucher_providers::{ProviderRegistry, ProvidersConfig};
     use rucher_server::{ServerInfo, write_server_info};
     use serde_json::json;
+    use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -881,7 +882,8 @@ mod tests {
     fn validate_agents_accepts_valid_config_without_warnings() {
         let registry = fake_registry();
         let text = "[agents.explorer]\nprovider = \"fake\"\nmodel = \"fake-fast\"\nvariant = \"x\"\nruntime_mode = \"readOnly\"\ninstructions = \"Consigne de test.\"\n";
-        let (error, agents, suggestions) = validate_agents_config(text, Some(&registry));
+        let (error, agents, suggestions) =
+            validate_agents_config(text, Some(&registry), Path::new("."));
         assert_eq!(error, None);
         assert_eq!(agents.len(), 10);
         assert!(suggestions.is_empty(), "{suggestions:?}");
@@ -896,8 +898,11 @@ mod tests {
     #[test]
     fn validate_agents_warns_on_unknown_provider() {
         let registry = fake_registry();
-        let (error, agents, suggestions) =
-            validate_agents_config("[agents.coder]\nprovider = \"nope\"\n", Some(&registry));
+        let (error, agents, suggestions) = validate_agents_config(
+            "[agents.coder]\nprovider = \"nope\"\n",
+            Some(&registry),
+            Path::new("."),
+        );
         assert_eq!(error, None);
         let coder = agent_report(&agents, "coder");
         assert_eq!(coder.warnings, vec!["provider inconnu: nope"]);
@@ -914,7 +919,8 @@ mod tests {
         // Le provider fake déclare ReadOnly/Auto/FullAccess, pas AutoAcceptEdits.
         let registry = fake_registry();
         let text = "[agents.coder]\nprovider = \"fake\"\nruntime_mode = \"autoAcceptEdits\"\n";
-        let (error, agents, suggestions) = validate_agents_config(text, Some(&registry));
+        let (error, agents, suggestions) =
+            validate_agents_config(text, Some(&registry), Path::new("."));
         assert_eq!(error, None);
         let coder = agent_report(&agents, "coder");
         assert_eq!(
@@ -935,6 +941,7 @@ mod tests {
         let (error, agents, suggestions) = validate_agents_config(
             "[agents.rust-expert]\nprovider = \"fake\"\n",
             Some(&registry),
+            Path::new("."),
         );
         assert!(error.is_some(), "{error:?}");
         assert!(agents.is_empty());
@@ -948,8 +955,11 @@ mod tests {
 
     #[test]
     fn validate_agents_rejects_invalid_runtime_mode_value() {
-        let (error, agents, suggestions) =
-            validate_agents_config("[agents.explorer]\nruntime_mode = \"bogus\"\n", None);
+        let (error, agents, suggestions) = validate_agents_config(
+            "[agents.explorer]\nruntime_mode = \"bogus\"\n",
+            None,
+            Path::new("."),
+        );
         assert!(error.is_some(), "{error:?}");
         assert!(agents.is_empty());
         assert_eq!(
@@ -959,9 +969,50 @@ mod tests {
     }
 
     #[test]
+    fn validate_agents_accepts_instructions_file() {
+        let instructions_path = temp_path();
+        std::fs::write(&instructions_path, "Consigne fichier doctor.\n").unwrap();
+        let base_dir = instructions_path.parent().unwrap();
+        let file_name = instructions_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let registry = fake_registry();
+        let text =
+            format!("[agents.coder]\nprovider = \"fake\"\ninstructions_file = \"{file_name}\"\n");
+        let (error, agents, suggestions) = validate_agents_config(&text, Some(&registry), base_dir);
+        let _ = std::fs::remove_file(&instructions_path);
+        assert_eq!(error, None);
+        assert_eq!(agents.len(), 10);
+        assert!(suggestions.is_empty(), "{suggestions:?}");
+        assert!(agent_report(&agents, "coder").warnings.is_empty());
+    }
+
+    #[test]
+    fn validate_agents_rejects_missing_instructions_file() {
+        let (error, agents, suggestions) = validate_agents_config(
+            "[agents.coder]\ninstructions_file = \"inexistant-doctor.md\"\n",
+            None,
+            Path::new("."),
+        );
+        let error = error.expect("agents_error attendu pour un fichier manquant");
+        assert!(error.contains("coder"), "{error}");
+        assert!(error.contains("inexistant-doctor.md"), "{error}");
+        assert!(agents.is_empty());
+        assert!(
+            suggestions.iter().any(|s| s.contains("[agents]")),
+            "{suggestions:?}"
+        );
+    }
+
+    #[test]
     fn validate_agents_without_registry_skips_provider_checks() {
-        let (error, agents, suggestions) =
-            validate_agents_config("[agents.coder]\nprovider = \"fake\"\n", None);
+        let (error, agents, suggestions) = validate_agents_config(
+            "[agents.coder]\nprovider = \"fake\"\n",
+            None,
+            Path::new("."),
+        );
         assert_eq!(error, None);
         assert_eq!(agents.len(), 10);
         assert!(suggestions.is_empty(), "{suggestions:?}");

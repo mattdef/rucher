@@ -258,9 +258,11 @@ pub(super) async fn load_files(app: &mut App, client: &Client, path: Option<Stri
     }
 }
 
-pub(super) async fn open_file(app: &mut App, client: &Client, path: String) {
+/// Ouvre un fichier du workspace ; retourne `true` en cas de succès (l'erreur
+/// est affichée en toast sinon, sans modifier le fichier ouvert).
+pub(super) async fn open_file(app: &mut App, client: &Client, path: String) -> bool {
     let Some(thread) = app.selected_thread() else {
-        return;
+        return false;
     };
     let params = FsReadParams {
         thread_id: thread.id,
@@ -275,10 +277,17 @@ pub(super) async fn open_file(app: &mut App, client: &Client, path: String) {
                 app.files.dirty = false;
                 app.files.editing = false;
                 app.files.scroll = 0;
+                true
             }
-            Err(err) => app.error(format!("Fichier invalide: {err}")),
+            Err(err) => {
+                app.error(format!("Fichier invalide: {err}"));
+                false
+            }
         },
-        Err(err) => app.error(format!("Lecture impossible: {err}")),
+        Err(err) => {
+            app.error(format!("Lecture impossible: {err}"));
+            false
+        }
     }
 }
 

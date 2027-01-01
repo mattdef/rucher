@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.4.3 - 2027-01-01 - Liens fichiers cliquables, instructions_file et compte DeepSeek Desktop
+
+- Agents spécialisés : nouvelle option `instructions_file` pointant vers un
+  fichier texte dont le contenu est ajouté aux instructions de l'agent,
+  après les instructions intégrées et après `instructions` inline si présent,
+  dans un seul bloc « Consignes personnalisées ». Un chemin relatif est
+  résolu par rapport au répertoire de `config.toml`, un chemin absolu est
+  accepté ; BOM et espaces de bord sont retirés et un contenu vide est traité
+  comme absent. Un agent personnalisé peut fournir `instructions`,
+  `instructions_file`, ou les deux. Le fichier est relu au démarrage et au
+  rechargement à chaud via `/setup` (`config.update`) ; un fichier manquant,
+  illisible ou non UTF-8 est une erreur explicite nommant l'agent et le
+  chemin. `rucher doctor` (texte et `--json`) valide aussi
+  `instructions_file`.
+- TUI : références de fichiers cliquables dans le transcript — liens
+  Markdown, code inline et chemins nus (`src/app.rs`, `src/app.rs:12`,
+  `README.md`, suffixes `#L12`, `file://`) sont soulignés ; `Ctrl+clic
+  gauche` dessus ouvre le fichier directement dans le panneau Fichiers du
+  workspace du thread (chemin relatif, ou absolu sous le workspace),
+  avec défilement à la ligne indiquée. Si le fichier est introuvable ou
+  hors du workspace, un toast d'erreur s'affiche sans basculer le panneau.
+  Les zones cliquables suivent le wrapping et le défilement du transcript.
+- Correctif compte Desktop DeepSeek : quand l'utilisateur est connecté au
+  compte DeepSeek via l'app Desktop mais que le profil `acp` par défaut vise
+  `deepseek-official` avec une clé API invalide (« Authentication Fails »),
+  Rucher détecte le login compte dans `$DSH_HOME/.credentials.yaml`
+  (`deepseek-account-platform/default`, présence de token seulement, valeur
+  jamais lue/journalisée) et ajoute automatiquement, en mode auto
+  uniquement, `--patch $DSH_HOME/rucher-acp-account.patch.yml` : overlay
+  sans secret basculant `agent-default-model` et `acp` sur
+  `provider: deepseek-account` avec le modèle du profil desktop
+  (`deepseek-flash` par défaut). Des `args` explicites désactivent
+  l'auto-patch ; les profils DSH existants ne sont jamais modifiés.
+  Validé sur un poste Windows réel (prompt → `OK`, `stopReason: end_turn`).
+  L'overlay désactive aussi le provider API key `llm-deepseek` et les
+  threads existants en `["deepseek-official", X]` sont remappés en
+  `["deepseek-account", X]` au démarrage (catalogue filtré en défense en
+  profondeur), pour ne pas rebasculer sur la clé invalide.
+  Tolérance `--patch` incomplet : un `args = ["--profile", "acp", "--patch"]`
+  sans chemin (erreur de saisie `/setup`) ne plante plus `dsh` au démarrage
+  — en mode auto, le token `--patch` nu/vide est réparé avec le chemin de
+  l'overlay quand il est disponible, retiré sinon ; un patch valide
+  existant et les autres `args` explicites valides restent inchangés.
+
 ## 0.4.2 - 2026-12-31 - DeepSeek Harness Desktop et Z.ai ZCode
 
 - Détection du CLI bundlé **DeepSeek Harness Desktop** : en mode `auto`,

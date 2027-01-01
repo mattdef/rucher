@@ -91,6 +91,16 @@ TLS intégré, OAuth/MCP, multi-utilisateur, isolation sandbox des agents, chiff
   (`~/.dsh/.env` par défaut — seule la clé booléenne est examinée), ou
   `$DSH_HOME/.credentials.yaml` non vide (`metadata.len() > 0` uniquement,
   contenu jamais lu ni journalisé).
+- **Auto-patch compte Desktop** : au démarrage du registre (mode auto
+  uniquement), Rucher lit `.credentials.yaml` **structurellement**
+  (ligne à ligne, par indentation) pour détecter la présence d'un token
+  sous `deepseek-account-platform/default` — la valeur du token n'est
+  examinée que pour son caractère non vide, jamais copiée ni journalisée.
+  Si le login compte Desktop est présent, il écrit l'overlay **sans
+  secret** `$DSH_HOME/rucher-acp-account.patch.yml` (`provider:
+  deepseek-account` + modèle du profil desktop) et lance
+  `dsh --profile acp --patch <overlay>` ; les profils/config DSH existants
+  ne sont jamais modifiés. Des `args` explicites désactivent cet auto-patch.
 - **Modes** : DSH n'expose aucun mode ACP ; seul `Auto` est annoncé et les
   approbations passent par `session/request_permission`. La variable
   `DSH_PERMISSION_MODE` du harnais (défaut `workspace-write`) reste hors de

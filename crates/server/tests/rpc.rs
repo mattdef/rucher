@@ -982,6 +982,49 @@ async fn config_update_preserves_other_sections_and_reloads_registry() {
 }
 
 #[tokio::test]
+async fn config_update_preserves_instructions_file_entry() {
+    let config_dir = TempDir::new().unwrap();
+    let config_path = config_dir.path().join("config.toml");
+    std::fs::write(
+        config_dir.path().join("coder.md"),
+        "Consignes coder depuis un fichier.\n",
+    )
+    .unwrap();
+    let initial =
+        "[providers.fake]\nenabled = true\n\n[agents.coder]\ninstructions_file = 'coder.md'\n";
+    std::fs::write(&config_path, initial).unwrap();
+    let server =
+        start_server_with_config(ProviderRegistry::with_fake_echo(), config_path.clone()).await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
+        .await
+        .unwrap();
+
+    ws.call(
+        "config.update",
+        json!({
+            "providers": [],
+            "agents": [
+                { "id": "coder", "providerId": "fake", "modelId": "fake-fast" }
+            ]
+        }),
+    )
+    .await
+    .unwrap();
+
+    // `instructions_file` survit au round-trip TOML de `config.update`
+    // (qui ne touche que provider/model/variant) et le fichier est relu
+    // contre le répertoire de `config.toml` lors de la reconstruction.
+    let written = std::fs::read_to_string(&config_path).unwrap();
+    assert!(
+        written.contains("instructions_file"),
+        "instructions_file perdu:\n{written}"
+    );
+    assert!(written.contains("coder.md"), "fichier réécrit:\n{written}");
+    assert!(written.contains("fake-fast"), "fichier réécrit:\n{written}");
+}
+
+#[tokio::test]
 async fn config_update_rejects_unknown_agent_provider_without_writing() {
     let config_dir = TempDir::new().unwrap();
     let config_path = config_dir.path().join("config.toml");
