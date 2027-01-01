@@ -6,9 +6,12 @@
 mod acp;
 mod agents;
 mod binary;
+pub(crate) mod catalog_cache;
 mod codex;
+mod descriptor;
 mod error;
 mod fake;
+pub(crate) mod jsonrpc_session;
 mod jsonrpc_stdio;
 mod registry;
 mod supervise;
@@ -30,6 +33,7 @@ pub use binary::{
     resolve_zcode_command, zcode_bridge_candidates,
 };
 pub use codex::CodexProvider;
+pub use descriptor::{PROVIDER_DESCRIPTORS, ProviderDescriptor, provider_descriptor};
 pub use error::ProviderError;
 pub use fake::{FakeProvider, FakeScenario, FakeStep, FakeTurn, fake_provider_info};
 pub use jsonrpc_stdio::{Incoming, JsonRpcError, RpcClient, RpcConnection, spawn_jsonrpc};

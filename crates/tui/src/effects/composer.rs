@@ -31,7 +31,11 @@ pub(super) async fn load_mention_files(app: &mut App, client: &Client, thread_id
         path: None,
         limit: Some(5000),
     };
-    match fetch_json::<FsListResult>(client, Method::FsList, params_value(&params)).await {
+    let result = match params_value(&params) {
+        Ok(value) => fetch_json::<FsListResult>(client, Method::FsList, Some(value)).await,
+        Err(err) => Err(err),
+    };
+    match result {
         Ok(list) => {
             app.mention_files.thread_id = Some(thread_id);
             app.mention_files.files = mention_file_paths(&list.entries);
@@ -65,7 +69,7 @@ async fn send_composer(app: &mut App, client: &Client) {
     if content.trim().is_empty() && app.composer.chips.is_empty() {
         return;
     }
-    if let Some(run_id) = app.queue_edit_run.take() {
+    if let Some(run_id) = app.queue_state.edit_run.take() {
         let Some(thread) = app.selected_thread() else {
             app.composer.set_text(content);
             return;
@@ -75,13 +79,10 @@ async fn send_composer(app: &mut App, client: &Client) {
             run_id,
             content,
         };
-        match client
-            .call(Method::ThreadQueueEdit, params_value(&params))
-            .await
-        {
+        match call_with_params(app, client, Method::ThreadQueueEdit, &params).await {
             Ok(value) => {
                 if let Ok(result) = serde_json::from_value::<ThreadQueueResult>(value) {
-                    app.queue = result.turns;
+                    app.queue_state.turns = result.turns;
                 }
                 app.success("Message en file modifié");
             }
@@ -126,7 +127,7 @@ async fn send_thread_message(
     content: String,
     restore_on_error: String,
 ) -> bool {
-    let Some(thread) = app.selected_thread() else {
+    let Some(thread_id) = app.selected_thread().map(|thread| thread.id) else {
         app.composer.set_text(restore_on_error);
         app.error("Aucun thread sélectionné");
         return false;
@@ -144,17 +145,17 @@ async fn send_thread_message(
         })
         .unwrap_or_default();
     let params = ThreadSendParams {
-        thread_id: thread.id,
+        thread_id,
         content,
         mode,
         attachments,
     };
-    match client.call(Method::ThreadSend, params_value(&params)).await {
+    match call_with_params(app, client, Method::ThreadSend, &params).await {
         Ok(value) => {
             let queued = value["queued"].as_bool().unwrap_or(false);
             // Recharge immédiatement le thread pour que le message envoyé apparaisse
             // tout de suite en bas du transcript (sans attendre `run.started`).
-            load_thread(app, client, thread.id).await;
+            load_thread(app, client, thread_id).await;
             app.transcript.follow = true;
             app.success(if queued {
                 "Message mis en file"
@@ -212,15 +213,14 @@ async fn resolve_file_mentions(
     if mentions.is_empty() {
         return;
     }
-    let files = match app.selected_thread() {
-        Some(thread) => {
+    let files = match app.selected_thread().map(|thread| thread.id) {
+        Some(thread_id) => {
             let params = FsListParams {
-                thread_id: thread.id,
+                thread_id,
                 path: None,
                 limit: None,
             };
-            client
-                .call(Method::FsList, params_value(&params))
+            call_with_params(app, client, Method::FsList, &params)
                 .await
                 .ok()
                 .and_then(|value| serde_json::from_value::<FsListResult>(value).ok())
@@ -333,6 +333,7 @@ async fn execute_slash_command(app: &mut App, content: &str, client: &Client) {
                     mode: PaletteMode::Search,
                     query: argument.to_owned(),
                     selected: 0,
+                    ..Default::default()
                 };
                 app.search_result = None;
             }
@@ -412,14 +413,17 @@ async fn export_current_thread(app: &mut App, client: &Client, format: ExportFor
         thread_id: thread.id,
         format,
     };
-    let result: ThreadExportResult =
-        match fetch_json(client, Method::ThreadExport, params_value(&params)).await {
-            Ok(result) => result,
-            Err(err) => {
-                app.error(format!("Export échoué: {err}"));
-                return;
-            }
-        };
+    let fetched = match params_value(&params) {
+        Ok(value) => fetch_json(client, Method::ThreadExport, Some(value)).await,
+        Err(err) => Err(err),
+    };
+    let result: ThreadExportResult = match fetched {
+        Ok(result) => result,
+        Err(err) => {
+            app.error(format!("Export échoué: {err}"));
+            return;
+        }
+    };
     let Some(dir) = export_dir() else {
         app.error("Répertoire d'export introuvable");
         return;
@@ -450,7 +454,7 @@ pub(super) async fn execute_command(app: &mut App, command: &str, client: &Clien
         "thread-settings" => open_thread_settings(app, client),
         "queue" => {
             app.overlay = Overlay::Queue;
-            app.queue_selected = 0;
+            app.queue_state.selected = 0;
         }
         "message-actions" => {
             app.overlay = Overlay::MessageActions;
@@ -469,7 +473,7 @@ pub(super) async fn execute_command(app: &mut App, command: &str, client: &Clien
                 title: None,
                 use_worktree: false,
             };
-            match client.call(Method::ThreadFork, params_value(&params)).await {
+            match call_with_params(app, client, Method::ThreadFork, &params).await {
                 Ok(value) => match serde_json::from_value::<ThreadDetail>(value) {
                     Ok(detail) => {
                         app.threads.push(detail.summary.clone());
@@ -584,10 +588,7 @@ pub(super) async fn execute_command(app: &mut App, command: &str, client: &Clien
                 let params = rucher_protocol::AgentRestartSessionParams {
                     thread_id: thread.id,
                 };
-                match client
-                    .call(Method::AgentRestartSession, params_value(&params))
-                    .await
-                {
+                match call_with_params(app, client, Method::AgentRestartSession, &params).await {
                     Ok(_) => app.success("Session agent redémarrée"),
                     Err(err) => app.error(format!("Redémarrage session échoué: {err}")),
                 }
@@ -642,16 +643,17 @@ pub(super) async fn execute_command(app: &mut App, command: &str, client: &Clien
                 mode: PaletteMode::Search,
                 query: String::new(),
                 selected: 0,
+                ..Default::default()
             };
             app.search_result = None;
         }
         "search-transcript" => {
-            app.transcript_search_input = app.transcript.search.clone().unwrap_or_default();
+            app.transcript.search_input = app.transcript.search.clone().unwrap_or_default();
             app.overlay = Overlay::TranscriptSearch;
         }
         "rename" => {
             if let Some(thread) = app.selected_thread() {
-                app.rename.input = thread.title;
+                app.rename.input = thread.title.clone();
                 app.overlay = Overlay::Rename;
             }
         }
@@ -696,16 +698,19 @@ pub(super) async fn execute_command(app: &mut App, command: &str, client: &Clien
                     message: format!("Archiver {} thread(s) marqué(s) ?", thread_ids.len()),
                     action: ConfirmAction::ArchiveMany { thread_ids },
                 });
-            } else if let Some(thread) = app.selected_thread() {
+            } else if let Some((thread_id, title)) = app
+                .selected_thread()
+                .map(|thread| (thread.id, thread.title.clone()))
+            {
                 app.overlay = Overlay::Confirm;
                 app.confirm = Some(ConfirmState {
                     title: "Archiver le thread".to_owned(),
                     message: format!(
                         "Archiver « {} » ? Le worktree sera supprimé s'il est propre.",
-                        thread.title
+                        title
                     ),
                     action: ConfirmAction::Archive {
-                        thread_id: thread.id,
+                        thread_id,
                         force: false,
                     },
                 });
@@ -716,10 +721,7 @@ pub(super) async fn execute_command(app: &mut App, command: &str, client: &Clien
                 let params = rucher_protocol::ThreadUnarchiveParams {
                     thread_id: thread.id,
                 };
-                match client
-                    .call(Method::ThreadUnarchive, params_value(&params))
-                    .await
-                {
+                match call_with_params(app, client, Method::ThreadUnarchive, &params).await {
                     Ok(value) => {
                         if let Ok(summary) = serde_json::from_value::<ThreadSummary>(value) {
                             upsert_thread(app, summary);
@@ -733,10 +735,7 @@ pub(super) async fn execute_command(app: &mut App, command: &str, client: &Clien
         "undo" => match app.undo.take() {
             Some(UndoAction::Archive(thread_id)) => {
                 let params = rucher_protocol::ThreadUnarchiveParams { thread_id };
-                match client
-                    .call(Method::ThreadUnarchive, params_value(&params))
-                    .await
-                {
+                match call_with_params(app, client, Method::ThreadUnarchive, &params).await {
                     Ok(value) => {
                         if let Ok(summary) = serde_json::from_value::<ThreadSummary>(value) {
                             upsert_thread(app, summary);
@@ -751,8 +750,7 @@ pub(super) async fn execute_command(app: &mut App, command: &str, client: &Clien
                 let mut restored = 0usize;
                 for thread_id in thread_ids {
                     let params = rucher_protocol::ThreadUnarchiveParams { thread_id };
-                    if client
-                        .call(Method::ThreadUnarchive, params_value(&params))
+                    if call_with_params(app, client, Method::ThreadUnarchive, &params)
                         .await
                         .is_ok()
                     {
@@ -769,7 +767,7 @@ pub(super) async fn execute_command(app: &mut App, command: &str, client: &Clien
                     mode: SendMode::Queue,
                     attachments: Vec::new(),
                 };
-                match client.call(Method::ThreadSend, params_value(&params)).await {
+                match call_with_params(app, client, Method::ThreadSend, &params).await {
                     Ok(_) => app.success("Message remis en file"),
                     Err(err) => app.error(format!("Annulation échouée: {err}")),
                 }
@@ -851,13 +849,16 @@ async fn organize_current<F>(app: &mut App, client: &Client, mutate: F)
 where
     F: Fn(&mut ThreadOrganizeParams, &ThreadSummary),
 {
-    let targets: Vec<ThreadSummary> = if app.marked.is_empty() {
-        app.selected_thread().into_iter().collect()
+    let targets: Vec<rucher_protocol::ThreadId> = if app.marked.is_empty() {
+        app.selected_thread()
+            .map(|thread| thread.id)
+            .into_iter()
+            .collect()
     } else {
         app.threads
             .iter()
             .filter(|thread| app.marked.contains(&thread.id))
-            .cloned()
+            .map(|thread| thread.id)
             .collect()
     };
     if targets.is_empty() {
@@ -865,16 +866,16 @@ where
         return;
     }
     let mut updated = 0usize;
-    for thread in &targets {
+    for thread_id in targets {
+        let Some(thread) = app.threads.iter().find(|thread| thread.id == thread_id) else {
+            continue;
+        };
         let mut params = ThreadOrganizeParams {
-            thread_id: thread.id,
+            thread_id,
             ..Default::default()
         };
         mutate(&mut params, thread);
-        match client
-            .call(Method::ThreadOrganize, params_value(&params))
-            .await
-        {
+        match call_with_params(app, client, Method::ThreadOrganize, &params).await {
             Ok(value) => {
                 if let Ok(summary) = serde_json::from_value::<ThreadSummary>(value) {
                     upsert_thread(app, summary);

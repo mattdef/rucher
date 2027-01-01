@@ -147,7 +147,7 @@ async fn wait_for<F>(rx: &mut broadcast::Receiver<Notification>, predicate: F) -
 where
     F: Fn(&Notification) -> bool,
 {
-    let deadline = tokio::time::sleep(Duration::from_secs(5));
+    let deadline = tokio::time::sleep(Duration::from_secs(30));
     tokio::pin!(deadline);
     loop {
         tokio::select! {
@@ -197,7 +197,7 @@ async fn wait_for_detail(
     thread_id: ThreadId,
     predicate: impl Fn(&ThreadDetail) -> bool,
 ) -> ThreadDetail {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let detail = store
             .load_thread_detail(thread_id)

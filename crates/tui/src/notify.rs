@@ -3,10 +3,14 @@
 //! messages et envoi natif non bloquant (PowerShell/WinForms sous Windows,
 //! `osascript` sous macOS, `notify-send` sous Linux).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use rucher_protocol::{Run, RunStatus};
+use rucher_protocol::{
+    NotificationsConfig, Run, RunStatus, format_duration_ms, run_duration_ms, run_status_label,
+    truncate_chars,
+};
 
 /// Préférences de notification bureau (section `[notifications]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,46 +30,48 @@ impl Default for NotificationPrefs {
     }
 }
 
-/// Section `[notifications]` du fichier de configuration : chaque champ est
-/// optionnel pour ne surcharger que les valeurs présentes.
-#[derive(Debug, Default, serde::Deserialize)]
-struct NotificationsSection {
-    #[serde(default)]
-    desktop: Option<bool>,
-    #[serde(default)]
-    long_run_seconds: Option<u64>,
-    #[serde(default)]
-    notify_permission: Option<bool>,
+impl NotificationPrefs {
+    /// Convertit la section `[notifications]` partagée (`rucher-protocol`)
+    /// en préférences bureau de la TUI. Conversion pure : la surcharge
+    /// `RUCHER_TUI_DESKTOP` n'est pas appliquée ici.
+    pub fn from_config(config: &NotificationsConfig) -> Self {
+        Self {
+            desktop: config.desktop,
+            long_run_seconds: config.long_run_seconds,
+            notify_permission: config.notify_permission,
+        }
+    }
+
+    /// Applique la surcharge `RUCHER_TUI_DESKTOP` décrite par `value`
+    /// (`"0"`/`"false"` désactive, `"1"`/`"true"` active, autre valeur ou
+    /// absence : inchangé). Fonction pure, testable sans environnement.
+    pub fn with_desktop_override(mut self, value: Option<&str>) -> Self {
+        if let Some(enabled) = desktop_enabled_by_env(value) {
+            self.desktop = enabled;
+        }
+        self
+    }
+
+    /// [`Self::from_config`] + surcharge `RUCHER_TUI_DESKTOP` lue dans
+    /// l'environnement courant.
+    pub fn from_config_with_env_override(config: &NotificationsConfig) -> Self {
+        let value = std::env::var("RUCHER_TUI_DESKTOP").ok();
+        Self::from_config(config).with_desktop_override(value.as_deref())
+    }
 }
 
-/// Wrapper de désérialisation : seule la section `[notifications]` est lue,
-/// les autres sections du fichier sont ignorées par serde.
-#[derive(Debug, Default, serde::Deserialize)]
-struct FileConfig {
-    #[serde(default)]
-    notifications: Option<NotificationsSection>,
-}
-
-/// Charge les préférences depuis le fichier de configuration résolu
-/// (`RUCHER_CONFIG` si défini non vide, sinon
-/// `crate::keymap::config_dir()/config.toml`), avec surcharge par la variable
-/// d'environnement `RUCHER_TUI_DESKTOP`. Fichier absent ou invalide → défauts.
+/// Charge les préférences depuis le fichier de configuration résolu par
+/// `rucher_protocol::config` (`RUCHER_CONFIG`, sinon `RUCHER_CONFIG_DIR`,
+/// sinon `~/.config/rucher/config.toml` avec repli légué plateforme), avec
+/// surcharge par la variable d'environnement `RUCHER_TUI_DESKTOP`.
+/// Fichier absent ou invalide → défauts.
 pub fn load() -> NotificationPrefs {
-    let path = config_path();
-    let mut prefs = load_from_path(path.as_deref());
-    if let Some(enabled) = env_desktop_override() {
-        prefs.desktop = enabled;
-    }
-    prefs
+    let path = rucher_protocol::config::resolve_config_path().ok();
+    load_from_path(path.as_deref()).with_desktop_override(env_desktop_value().as_deref())
 }
 
-fn config_path() -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os("RUCHER_CONFIG")
-        && !value.is_empty()
-    {
-        return Some(PathBuf::from(value));
-    }
-    crate::keymap::config_dir().map(|dir| dir.join("config.toml"))
+fn env_desktop_value() -> Option<String> {
+    std::env::var("RUCHER_TUI_DESKTOP").ok()
 }
 
 /// Charge les préférences depuis un fichier de configuration explicite
@@ -81,26 +87,14 @@ pub fn load_from_path(path: Option<&Path>) -> NotificationPrefs {
     }
 }
 
-/// Parse la section `[notifications]` d'un contenu TOML et la fusionne avec
-/// les défauts. Contenu invalide → défauts. Fonction pure (aucune lecture
+/// Parse la section `[notifications]` d'un contenu TOML via le schéma
+/// partagé `rucher_protocol::NotificationsConfig` (défauts intégrés).
+/// Contenu invalide → défauts. Fonction pure (aucune lecture
 /// d'environnement ni de fichier), donc directement testable.
 pub fn load_from_str(source: &str) -> NotificationPrefs {
-    let parsed: FileConfig = match toml::from_str(source) {
-        Ok(parsed) => parsed,
-        Err(_) => return NotificationPrefs::default(),
-    };
-    let defaults = NotificationPrefs::default();
-    let Some(section) = parsed.notifications else {
-        return defaults;
-    };
-    NotificationPrefs {
-        desktop: section.desktop.unwrap_or(defaults.desktop),
-        long_run_seconds: section
-            .long_run_seconds
-            .unwrap_or(defaults.long_run_seconds),
-        notify_permission: section
-            .notify_permission
-            .unwrap_or(defaults.notify_permission),
+    match NotificationsConfig::from_toml_str(source) {
+        Ok(config) => NotificationPrefs::from_config(&config),
+        Err(_) => NotificationPrefs::default(),
     }
 }
 
@@ -118,42 +112,21 @@ pub fn desktop_enabled_by_env(value: Option<&str>) -> Option<bool> {
 }
 
 fn env_desktop_override() -> Option<bool> {
-    let value = std::env::var("RUCHER_TUI_DESKTOP").ok()?;
+    let value = env_desktop_value()?;
     desktop_enabled_by_env(Some(&value))
 }
 
-/// Durée d'un run en millisecondes : `finished_at - started_at`, avec repli
-/// sur `created_at` pour le début (et sur le début si `finished_at` est absent),
-/// bornée à 0.
-pub fn run_duration_ms(run: &Run) -> i64 {
-    let start = run.started_at.unwrap_or(run.created_at);
-    let end = run.finished_at.unwrap_or(start);
-    (end - start).max(0)
-}
-
-/// Formate une durée en millisecondes : `"45 s"`, `"1 min 30 s"`,
-/// `"2 h 05 min"` (arrondi à la seconde ; moins d'une demi-seconde → `"0 s"`).
-pub fn format_duration_ms(ms: i64) -> String {
-    let total_seconds = u64::try_from((i128::from(ms.max(0)) + 500) / 1_000).unwrap_or(u64::MAX);
-    if total_seconds < 60 {
-        format!("{total_seconds} s")
-    } else if total_seconds < 3_600 {
-        let minutes = total_seconds / 60;
-        let seconds = total_seconds % 60;
-        if seconds == 0 {
-            format!("{minutes} min")
-        } else {
-            format!("{minutes} min {seconds} s")
-        }
-    } else {
-        let hours = total_seconds / 3_600;
-        let minutes = (total_seconds % 3_600) / 60;
-        format!("{hours} h {minutes:02} min")
-    }
+/// Horodatage courant en millisecondes, pour `rucher_protocol::run_duration_ms`.
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
 }
 
 /// Vrai si la fin d'un run doit déclencher une notification bureau : bureau
-/// activé et durée au moins égale au seuil (`0` = tous les runs).
+/// activé et durée au moins égale au seuil (`0` = tous les runs). La durée
+/// vient de `rucher_protocol::run_duration_ms` (fin absente → maintenant).
 pub fn should_notify_desktop_run(prefs: &NotificationPrefs, run: &Run) -> bool {
     if !prefs.desktop {
         return false;
@@ -161,22 +134,8 @@ pub fn should_notify_desktop_run(prefs: &NotificationPrefs, run: &Run) -> bool {
     if prefs.long_run_seconds == 0 {
         return true;
     }
-    i128::from(run_duration_ms(run)) >= i128::from(prefs.long_run_seconds).saturating_mul(1_000)
-}
-
-fn run_status_label(status: RunStatus) -> String {
-    match status {
-        RunStatus::Completed => "terminé".to_owned(),
-        RunStatus::Failed => "échoué".to_owned(),
-        RunStatus::Cancelled => "annulé".to_owned(),
-        RunStatus::Interrupted => "interrompu".to_owned(),
-        other => format!("{other:?}"),
-    }
-}
-
-/// Tronque à `max` caractères (frontières unicode respectées).
-fn truncate_chars(text: &str, max: usize) -> String {
-    text.chars().take(max).collect()
+    i128::from(run_duration_ms(run, now_ms()))
+        >= i128::from(prefs.long_run_seconds).saturating_mul(1_000)
 }
 
 /// Titre et corps de la notification de fin de run. En échec, l'erreur du run
@@ -186,7 +145,7 @@ pub fn format_run_notification(thread_title: &str, run: &Run) -> (String, String
     let mut body = format!(
         "{thread_title} — {} ({})",
         run_status_label(run.status),
-        format_duration_ms(run_duration_ms(run))
+        format_duration_ms(run_duration_ms(run, now_ms()))
     );
     if run.status == RunStatus::Failed
         && let Some(error) = run.error.as_deref()
@@ -435,24 +394,65 @@ mod tests {
 
     #[test]
     fn run_duration_ms_fallbacks_and_bounds() {
+        // Helper partagé du protocole : `now_ms` explicite pour les runs
+        // sans `finished_at` (repli sur `now_ms`, début sur `created_at`).
         let completed = test_run(RunStatus::Completed, 0, Some(1_000), Some(46_000), None);
-        assert_eq!(run_duration_ms(&completed), 45_000);
+        assert_eq!(run_duration_ms(&completed, 999_000), 45_000);
 
         // started_at absent → created_at.
         let no_start = test_run(RunStatus::Completed, 10_000, None, Some(70_000), None);
-        assert_eq!(run_duration_ms(&no_start), 60_000);
+        assert_eq!(run_duration_ms(&no_start, 999_000), 60_000);
 
-        // finished_at absent → repli sur le début : durée nulle.
+        // finished_at absent → now_ms fourni.
         let running = test_run(RunStatus::Running, 10_000, Some(20_000), None, None);
-        assert_eq!(run_duration_ms(&running), 0);
+        assert_eq!(run_duration_ms(&running, 80_000), 60_000);
 
-        // Ni started_at ni finished_at : created_at des deux côtés.
+        // Ni started_at ni finished_at : created_at → now_ms.
         let queued = test_run(RunStatus::Queued, 10_000, None, None, None);
-        assert_eq!(run_duration_ms(&queued), 0);
+        assert_eq!(run_duration_ms(&queued, 10_000), 0);
 
         // Durée négative bornée à 0.
         let backwards = test_run(RunStatus::Completed, 0, Some(5_000), Some(1_000), None);
-        assert_eq!(run_duration_ms(&backwards), 0);
+        assert_eq!(run_duration_ms(&backwards, 0), 0);
+    }
+
+    #[test]
+    fn prefs_from_config_and_env_override() {
+        let config = NotificationsConfig {
+            desktop: false,
+            long_run_seconds: 12,
+            notify_permission: false,
+            ..NotificationsConfig::default()
+        };
+        // Conversion pure depuis le schéma partagé.
+        assert_eq!(
+            NotificationPrefs::from_config(&config),
+            NotificationPrefs {
+                desktop: false,
+                long_run_seconds: 12,
+                notify_permission: false,
+            }
+        );
+        // Surcharge d'environnement : désactive/active, autre valeur = inchangé.
+        assert!(
+            !NotificationPrefs::from_config(&NotificationsConfig::default())
+                .with_desktop_override(Some("0"))
+                .desktop
+        );
+        assert!(
+            NotificationPrefs::from_config(&config)
+                .with_desktop_override(Some("true"))
+                .desktop
+        );
+        assert!(
+            !NotificationPrefs::from_config(&config)
+                .with_desktop_override(Some("yes"))
+                .desktop
+        );
+        assert_eq!(
+            NotificationPrefs::from_config(&config).with_desktop_override(None),
+            NotificationPrefs::from_config(&config)
+        );
     }
 
     #[test]
@@ -499,10 +499,10 @@ mod tests {
         let (_, body) = format_run_notification("Titre", &interrupted);
         assert_eq!(body, "Titre — interrompu (2 h 05 min)");
 
-        // Statuts non terminaux : libellé debug.
+        // Statuts non terminaux : libellé partagé du protocole.
         let running = test_run(RunStatus::Running, 0, Some(0), Some(5_000), None);
         let (_, body) = format_run_notification("Titre", &running);
-        assert_eq!(body, "Titre — Running (5 s)");
+        assert_eq!(body, "Titre — en cours (5 s)");
     }
 
     #[test]

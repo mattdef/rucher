@@ -10,16 +10,18 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::catalog_cache::CatalogCache;
+
 use rucher_protocol::{
     ModelInfo, PermissionDecision, ProviderCapabilities, ProviderInfo, RuntimeMode,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 
 use crate::binary::{ResolvedCommand, resolve_codex_command};
 use crate::error::ProviderError;
-use crate::jsonrpc_stdio::{Incoming, JsonRpcError, RpcClient, RpcConnection, spawn_jsonrpc};
+use crate::jsonrpc_session::{JsonRpcSessionCore, id_key, rpc_error};
+use crate::jsonrpc_stdio::{Incoming, RpcClient, RpcConnection, spawn_jsonrpc};
 use crate::registry::ProviderConfig;
 use crate::supervise::{ChildPipes, SupervisedChild};
 use crate::traits::{
@@ -34,12 +36,6 @@ struct CodexCache {
     resolved: Option<ResolvedCommand>,
     detail: String,
     last_attempt: Instant,
-}
-
-#[derive(Default)]
-struct CatalogCache {
-    fetched_at: Option<Instant>,
-    models: Vec<ModelInfo>,
 }
 
 fn codex_info(available: bool, detail: Option<String>) -> ProviderInfo {
@@ -147,12 +143,7 @@ impl CodexProvider {
     /// Construit depuis `[providers.codex]` ; `command` absent ou `"auto"` →
     /// auto-détection, sinon commande explicite.
     pub fn from_config(config: &ProviderConfig) -> Self {
-        let configured = config
-            .command
-            .as_deref()
-            .map(str::trim)
-            .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"))
-            .map(str::to_owned);
+        let configured = crate::registry::configured_command(config).map(str::to_owned);
         let mut args = config.args.clone();
         if args.is_empty() {
             args.push("app-server".to_owned());
@@ -217,12 +208,12 @@ impl CodexProvider {
                 client
                     .request(wire::INITIALIZE, wire::initialize_params())
                     .await
-                    .map_err(|err| rpc_error("initialize", err))?;
+                    .map_err(|err| rpc_error("Codex", "initialize", err))?;
                 let _ = client.notify(wire::INITIALIZED, json!({}));
                 let readiness = client
                     .request(wire::WINDOWS_SANDBOX_READINESS, json!({}))
                     .await
-                    .map_err(|err| rpc_error("windowsSandbox/readiness", err))?;
+                    .map_err(|err| rpc_error("Codex", "windowsSandbox/readiness", err))?;
                 Ok(wire::windows_sandbox_readiness(&readiness).map(str::to_owned))
             }
             .await;
@@ -286,12 +277,8 @@ impl Provider for CodexProvider {
         let cwd = cwd.to_path_buf();
         Box::pin(async move {
             let mut guard = catalog.lock().await;
-            if guard
-                .fetched_at
-                .is_some_and(|at| at.elapsed() < CATALOG_TTL)
-                && !guard.models.is_empty()
-            {
-                return Ok(guard.models.clone());
+            if let Some(models) = guard.get(&cwd, CATALOG_TTL) {
+                return Ok(models);
             }
             let resolved = update_cache(&cache, resolve_codex_command(configured.as_deref()))
                 .map_err(ProviderError::Unavailable)?;
@@ -320,8 +307,7 @@ impl Provider for CodexProvider {
                     models.push(model);
                 }
             }
-            guard.fetched_at = Some(Instant::now());
-            guard.models = models.clone();
+            guard.put(cwd.clone(), models.clone());
             Ok(models)
         })
     }
@@ -366,7 +352,7 @@ async fn rollback_thread(
     client
         .request(wire::INITIALIZE, wire::initialize_params())
         .await
-        .map_err(|err| rpc_error("initialize", err))?;
+        .map_err(|err| rpc_error("Codex", "initialize", err))?;
     let _ = client.notify(wire::INITIALIZED, json!({}));
     let limit = u32::try_from(turns).unwrap_or(u32::MAX).clamp(1, 100);
     let listed = client
@@ -382,7 +368,7 @@ async fn rollback_thread(
             if message.contains("not materialized") || message.contains("no rollout found") {
                 return Ok(());
             }
-            return Err(rpc_error("thread/turns/list", err));
+            return Err(rpc_error("Codex", "thread/turns/list", err));
         }
     };
     let turn_ids = wire::parse_turn_ids(&response);
@@ -397,7 +383,7 @@ async fn rollback_thread(
             wire::thread_revert_params(thread_id, before_turn_id),
         )
         .await
-        .map_err(|err| rpc_error("thread/revert", err))?;
+        .map_err(|err| rpc_error("Codex", "thread/revert", err))?;
     Ok(())
 }
 
@@ -411,12 +397,8 @@ struct CodexState {
 
 /// Session Codex app-server active (un thread Codex par run, reprise via `resume_id`).
 pub struct CodexSession {
-    client: RpcClient,
-    events: mpsc::UnboundedSender<ProviderEvent>,
+    core: JsonRpcSessionCore,
     state: Arc<Mutex<CodexState>>,
-    resume_id: String,
-    supervisor: tokio::sync::Mutex<Option<SupervisedChild>>,
-    event_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
 }
 
 impl CodexSession {
@@ -452,7 +434,7 @@ impl CodexSession {
         client
             .request(wire::INITIALIZE, wire::initialize_params())
             .await
-            .map_err(|err| rpc_error("initialize", err))?;
+            .map_err(|err| rpc_error("Codex", "initialize", err))?;
         let _ = client.notify(wire::INITIALIZED, serde_json::json!({}));
 
         if check_windows_sandbox
@@ -464,7 +446,7 @@ impl CodexSession {
             let readiness = client
                 .request(wire::WINDOWS_SANDBOX_READINESS, json!({}))
                 .await
-                .map_err(|err| rpc_error("windowsSandbox/readiness", err))?;
+                .map_err(|err| rpc_error("Codex", "windowsSandbox/readiness", err))?;
             let status = wire::windows_sandbox_readiness(&readiness).unwrap_or("unknown");
             if status != "ready" {
                 return Err(ProviderError::Unavailable(
@@ -486,7 +468,7 @@ impl CodexSession {
                     ),
                 )
                 .await
-                .map_err(|err| rpc_error("thread/resume", err))?;
+                .map_err(|err| rpc_error("Codex", "thread/resume", err))?;
             wire::extract_thread_id(&result).unwrap_or(resume_id)
         } else {
             let result = client
@@ -500,7 +482,7 @@ impl CodexSession {
                     ),
                 )
                 .await
-                .map_err(|err| rpc_error("thread/start", err))?;
+                .map_err(|err| rpc_error("Codex", "thread/start", err))?;
             wire::extract_thread_id(&result).ok_or_else(|| {
                 ProviderError::Protocol("Codex thread/start sans identifiant de thread".to_owned())
             })?
@@ -520,25 +502,20 @@ impl CodexSession {
             codex_event_loop(incoming, task_client, task_events, task_state).await;
         });
 
-        Ok(Self {
-            client,
-            events,
-            state,
-            resume_id: thread_id,
-            supervisor: tokio::sync::Mutex::new(supervisor),
-            event_task: tokio::sync::Mutex::new(Some(handle)),
-        })
+        let core = JsonRpcSessionCore::new(client, events, thread_id, supervisor);
+        core.set_event_task(handle).await;
+        Ok(Self { core, state })
     }
 }
 
 impl ProviderSession for CodexSession {
     fn resume_id(&self) -> Option<String> {
-        Some(self.resume_id.clone())
+        Some(self.core.resume_id_owned())
     }
 
     fn send_turn(&self, prompt: TurnPrompt) -> ProviderFuture<'_, Result<(), ProviderError>> {
-        let client = self.client.clone();
-        let events = self.events.clone();
+        let client = self.core.client().clone();
+        let events = self.core.events().clone();
         let state = Arc::clone(&self.state);
         Box::pin(async move {
             let thread_id = {
@@ -593,7 +570,7 @@ impl ProviderSession for CodexSession {
         request_id: &str,
         decision: PermissionDecision,
     ) -> ProviderFuture<'_, Result<(), ProviderError>> {
-        let client = self.client.clone();
+        let client = self.core.client().clone();
         let state = Arc::clone(&self.state);
         let request_id = request_id.to_owned();
         Box::pin(async move {
@@ -603,12 +580,12 @@ impl ProviderSession for CodexSession {
                 .ok_or_else(|| ProviderError::UnknownPermission(request_id.clone()))?;
             client
                 .respond(rpc_id, wire::approval_response(decision))
-                .map_err(|err| rpc_error("respond_permission", err))
+                .map_err(|err| rpc_error("Codex", "respond_permission", err))
         })
     }
 
     fn cancel(&self) -> ProviderFuture<'_, Result<(), ProviderError>> {
-        let client = self.client.clone();
+        let client = self.core.client().clone();
         let state = Arc::clone(&self.state);
         Box::pin(async move {
             let (thread_id, turn_id) = {
@@ -635,12 +612,7 @@ impl ProviderSession for CodexSession {
                 guard.cancelled = true;
                 guard.pending_permissions.clear();
             }
-            if let Some(handle) = self.event_task.lock().await.take() {
-                handle.abort();
-            }
-            if let Some(supervisor) = self.supervisor.lock().await.take() {
-                let _ = supervisor.shutdown(Duration::from_secs(2)).await;
-            }
+            self.core.shutdown(Duration::from_secs(2)).await;
             Ok(())
         })
     }
@@ -667,7 +639,7 @@ async fn probe_catalog_session(client: &RpcClient) -> Result<Vec<ModelInfo>, Pro
     client
         .request(wire::INITIALIZE, wire::initialize_params())
         .await
-        .map_err(|err| rpc_error("initialize", err))?;
+        .map_err(|err| rpc_error("Codex", "initialize", err))?;
     let _ = client.notify(wire::INITIALIZED, json!({}));
     let mut models: Vec<ModelInfo> = Vec::new();
     let mut cursor: Option<String> = None;
@@ -675,7 +647,7 @@ async fn probe_catalog_session(client: &RpcClient) -> Result<Vec<ModelInfo>, Pro
         let response = client
             .request(wire::MODEL_LIST, wire::model_list_params(cursor.as_deref()))
             .await
-            .map_err(|err| rpc_error("model/list", err))?;
+            .map_err(|err| rpc_error("Codex", "model/list", err))?;
         let (page, next_cursor) = wire::parse_models_response(&response);
         for model in page {
             if !models.iter().any(|existing| existing.id == model.id) {
@@ -688,17 +660,6 @@ async fn probe_catalog_session(client: &RpcClient) -> Result<Vec<ModelInfo>, Pro
         }
     }
     Ok(models)
-}
-
-fn rpc_error(what: &str, err: JsonRpcError) -> ProviderError {
-    ProviderError::Protocol(format!("Codex {what}: {err}"))
-}
-
-fn id_key(id: &Value) -> String {
-    match id {
-        Value::String(value) => value.clone(),
-        other => other.to_string(),
-    }
 }
 
 async fn codex_event_loop(

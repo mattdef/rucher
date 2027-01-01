@@ -15,15 +15,7 @@ pub(super) fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
     app.layout.transcript_file_links.clear();
     let mut cache = std::mem::take(&mut app.render_cache);
     let mut stream_cache = std::mem::take(&mut app.stream_render_cache);
-    let (transcript, transcript_links) = build_transcript_lines(app, &mut cache, &mut stream_cache);
-    if cache.len() > 500 {
-        cache.clear();
-    }
-    if stream_cache.len() > 64 {
-        stream_cache.clear();
-    }
-    app.render_cache = cache;
-    app.stream_render_cache = stream_cache;
+    let mut heights = std::mem::take(&mut app.transcript_heights);
 
     let title_text = app
         .detail
@@ -87,38 +79,288 @@ pub(super) fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
+        app.render_cache = cache;
+        app.stream_render_cache = stream_cache;
+        app.transcript_heights = heights;
         return;
     }
 
     let text_width = inner.width.saturating_sub(1).max(1);
     let inner_height = inner.height as usize;
-    let visual_rows = crate::transcript::virtualize_rows_with_links(
-        &transcript,
-        &transcript_links,
-        text_width as usize,
-    );
-    let max_scroll = crate::transcript::max_scroll(visual_rows.len(), inner_height);
-    app.transcript.max_scroll = max_scroll;
-    let scroll_y = if app.transcript.follow {
-        max_scroll
-    } else {
-        app.transcript.scroll.min(max_scroll)
+    let width = text_width as usize;
+
+    // Fenêtrage par blocs : les hauteurs (mises en cache par empreinte
+    // contenu/thème/largeur) donnent le défilement total sans matérialiser
+    // tout le transcript ; seules les lignes visuelles de la fenêtre sont
+    // ensuite construites, bloc par bloc.
+    let (visual_rows, max_scroll, scroll_y, cache, stream_cache, heights) = {
+        let search_owned = app
+            .transcript
+            .search
+            .as_ref()
+            .map(|query| query.to_lowercase());
+        let search = search_owned.as_deref();
+        let mut messages_by_run: HashMap<RunId, Vec<&Message>> = HashMap::new();
+        let mut standalone_messages: Vec<&Message> = Vec::new();
+        let mut subagents_by_run: HashMap<RunId, Vec<&SubagentInfo>> = HashMap::new();
+        let mut orphan_subagents: Vec<&SubagentInfo> = Vec::new();
+        let mut tools_by_run: HashMap<RunId, Vec<&ActivityEntry>> = HashMap::new();
+        let mut orphan_tools: Vec<&ActivityEntry> = Vec::new();
+        let mut descs: Vec<BlockDesc<'_>> = Vec::new();
+        if let Some(detail) = app.detail.as_ref() {
+            let known_runs: HashMap<RunId, ()> =
+                detail.runs.iter().map(|run| (run.id, ())).collect();
+            for message in &detail.messages {
+                if let Some(run_id) = message.run_id
+                    && known_runs.contains_key(&run_id)
+                {
+                    messages_by_run.entry(run_id).or_default().push(message);
+                } else {
+                    standalone_messages.push(message);
+                }
+            }
+            for subagent in &detail.subagents {
+                match subagent.parent_run_id {
+                    Some(run_id) if known_runs.contains_key(&run_id) => {
+                        subagents_by_run.entry(run_id).or_default().push(subagent);
+                    }
+                    _ => orphan_subagents.push(subagent),
+                }
+            }
+            for entry in &app.activity.entries {
+                if entry.kind != ActivityKind::Tool {
+                    continue;
+                }
+                if entry.thread_id.is_some_and(|id| id != detail.summary.id) {
+                    continue;
+                }
+                match entry.run_id {
+                    Some(run_id) if known_runs.contains_key(&run_id) => {
+                        tools_by_run.entry(run_id).or_default().push(entry);
+                    }
+                    _ => {
+                        orphan_tools.push(entry);
+                    }
+                }
+            }
+
+            enum BlockRef<'a> {
+                Run(&'a Run),
+                Message(&'a Message),
+            }
+            let mut blocks: Vec<(i64, u8, usize, BlockRef<'_>)> = Vec::new();
+            for (index, message) in standalone_messages.iter().enumerate() {
+                blocks.push((message.created_at, 0, index, BlockRef::Message(message)));
+            }
+            for (index, run) in detail.runs.iter().enumerate() {
+                blocks.push((run.created_at, 1, index, BlockRef::Run(run)));
+            }
+            blocks.sort_by_key(|(created_at, kind, index, _)| (*created_at, *kind, *index));
+
+            for (_, _, _, block) in blocks {
+                match block {
+                    BlockRef::Message(message) => descs.push(BlockDesc::Message(message)),
+                    BlockRef::Run(run) => {
+                        let messages = messages_by_run
+                            .get(&run.id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let tools: &[&ActivityEntry] = if app.show_tool_calls && !app.zen_mode {
+                            tools_by_run.get(&run.id).map(Vec::as_slice).unwrap_or(&[])
+                        } else {
+                            &[]
+                        };
+                        let subagents: &[&SubagentInfo] = if !app.zen_mode {
+                            subagents_by_run
+                                .get(&run.id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[])
+                        } else {
+                            &[]
+                        };
+                        let mut tools_pending = !tools.is_empty();
+                        let mut subagents_pending = !subagents.is_empty();
+                        for message in messages {
+                            if message.role != MessageRole::User {
+                                if tools_pending {
+                                    descs.push(BlockDesc::Tools(tools));
+                                    tools_pending = false;
+                                }
+                                if subagents_pending {
+                                    descs.push(BlockDesc::Subagents(subagents));
+                                    subagents_pending = false;
+                                }
+                            }
+                            descs.push(BlockDesc::Message(message));
+                        }
+                        if tools_pending {
+                            descs.push(BlockDesc::Tools(tools));
+                        }
+                        if subagents_pending {
+                            descs.push(BlockDesc::Subagents(subagents));
+                        }
+                        descs.push(BlockDesc::RunActivity(run));
+                    }
+                }
+            }
+            if app.show_tool_calls && !app.zen_mode && !orphan_tools.is_empty() {
+                descs.push(BlockDesc::Tools(&orphan_tools));
+            }
+            if !app.zen_mode && !orphan_subagents.is_empty() {
+                descs.push(BlockDesc::Subagents(&orphan_subagents));
+            }
+        } else {
+            descs.push(BlockDesc::Static(no_thread_lines(app)));
+        }
+
+        // Hauteurs des blocs et positions (visuelles et logiques).
+        let mut infos: Vec<BlockInfo> = Vec::with_capacity(descs.len());
+        let mut total_visual = 0usize;
+        let mut total_logical = 0usize;
+        for (desc_index, desc) in descs.iter().enumerate() {
+            if !desc.emits(app) {
+                infos.push(BlockInfo {
+                    desc_index,
+                    separator: 0,
+                    logical_start: total_logical,
+                    visual_start: total_visual,
+                    visual_height: 0,
+                    logical_height: 0,
+                });
+                continue;
+            }
+            let separator = if total_logical > 0 { 1 } else { 0 };
+            let logical_start = total_logical + separator;
+            let visual_start = total_visual + separator;
+            let (visual_height, logical_height) = block_height(BlockHeightParams {
+                desc,
+                app,
+                search,
+                cache: &mut cache,
+                stream_cache: &mut stream_cache,
+                heights: &mut heights,
+                width,
+            });
+            infos.push(BlockInfo {
+                desc_index,
+                separator,
+                logical_start,
+                visual_start,
+                visual_height,
+                logical_height,
+            });
+            total_logical = logical_start + logical_height;
+            total_visual = visual_start + visual_height;
+        }
+        if total_logical == 0 {
+            descs.clear();
+            descs.push(BlockDesc::Static(new_conversation_lines(app)));
+            let (visual_height, logical_height) = block_height(BlockHeightParams {
+                desc: &descs[0],
+                app,
+                search,
+                cache: &mut cache,
+                stream_cache: &mut stream_cache,
+                heights: &mut heights,
+                width,
+            });
+            infos.clear();
+            infos.push(BlockInfo {
+                desc_index: 0,
+                separator: 0,
+                logical_start: 0,
+                visual_start: 0,
+                visual_height,
+                logical_height,
+            });
+            total_visual = visual_height;
+        }
+
+        let max_scroll = crate::transcript::max_scroll(total_visual, inner_height);
+        let scroll_y = if app.transcript.follow {
+            max_scroll
+        } else {
+            app.transcript.scroll.min(max_scroll)
+        };
+        let visible_start = scroll_y as usize;
+        let visible_end = (visible_start + inner_height).min(total_visual);
+        let mut visual_rows: Vec<crate::transcript::VirtualRow> =
+            Vec::with_capacity(visible_end.saturating_sub(visible_start));
+        for info in &infos {
+            if info.visual_height == 0 && info.logical_height == 0 {
+                continue;
+            }
+            if info.separator == 1 && info.visual_start > 0 {
+                let sep_pos = info.visual_start - 1;
+                if sep_pos >= visible_start && sep_pos < visible_end {
+                    visual_rows.push(crate::transcript::VirtualRow {
+                        line: Line::default(),
+                        prefix_cols: 0,
+                        separator_before: "\n".to_owned(),
+                        file_links: Vec::new(),
+                    });
+                }
+            }
+            let block_end = info.visual_start + info.visual_height;
+            if block_end <= visible_start || info.visual_start >= visible_end {
+                continue;
+            }
+            let local_skip = visible_start.saturating_sub(info.visual_start);
+            let local_take = (visible_end - visible_start).saturating_sub(visual_rows.len());
+            let (lines, links) = generate_block_lines(
+                &descs[info.desc_index],
+                app,
+                search,
+                &mut cache,
+                &mut stream_cache,
+                info.logical_start,
+            );
+            let local_links: Vec<crate::markdown::FileLinkSpan> = links
+                .iter()
+                .map(|link| crate::markdown::FileLinkSpan {
+                    line: link.line - info.logical_start,
+                    start: link.start,
+                    end: link.end,
+                    target: link.target.clone(),
+                })
+                .collect();
+            let rows = crate::transcript::virtualize_rows_window(
+                &lines,
+                &local_links,
+                width,
+                local_skip,
+                local_take,
+                info.logical_start == 0,
+            );
+            visual_rows.extend(rows);
+        }
+        (
+            visual_rows,
+            max_scroll,
+            scroll_y,
+            cache,
+            stream_cache,
+            heights,
+        )
     };
+    app.render_cache = cache;
+    app.stream_render_cache = stream_cache;
+    app.transcript_heights = heights;
+    app.transcript.max_scroll = max_scroll;
+
     let content_rect = Rect {
         x: inner.x,
         y: inner.y,
         width: text_width,
         height: inner.height,
     };
-    let start = (scroll_y as usize).min(visual_rows.len());
-    let end = (start + inner_height).min(visual_rows.len());
     let selection = app.selection.filter(|selection| {
         selection.area == crate::selection::SelectionArea::Transcript && !selection.is_click()
     });
     let selection_style = app.theme.selection_style();
-    let mut visible = Vec::with_capacity(end.saturating_sub(start));
-    let mut rendered_rows = Vec::with_capacity(end.saturating_sub(start));
-    for (row_index, row) in visual_rows[start..end].iter().enumerate() {
+    let mut visible = Vec::with_capacity(visual_rows.len());
+    let mut rendered_rows = Vec::with_capacity(visual_rows.len());
+    for (row_index, row) in visual_rows.iter().enumerate() {
         rendered_rows.push(crate::selection::RenderedRow::from_line(
             &row.line,
             row.prefix_cols,
@@ -137,7 +379,7 @@ pub(super) fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
     // Zones cliquables (`Ctrl+clic`) des lignes visibles uniquement, en
     // coordonnées écran et clippées à `content_rect`.
     let mut transcript_file_links = Vec::new();
-    for (row_offset, row) in visual_rows[start..end].iter().enumerate() {
+    for (row_offset, row) in visual_rows.iter().enumerate() {
         for link in &row.file_links {
             let x = content_rect.x.saturating_add(link.start);
             if x >= content_rect.right() {
@@ -246,171 +488,283 @@ fn new_conversation_lines(app: &App) -> Vec<Line<'static>> {
     ]
 }
 
-type MarkdownCache<K> = HashMap<
-    K,
-    (
-        usize,
-        Vec<Line<'static>>,
-        Vec<crate::markdown::FileLinkSpan>,
-    ),
->;
+/// Un bloc du transcript : plus petite unité de génération des lignes
+/// logiques et de mesure de hauteur pour le fenêtrage.
+enum BlockDesc<'a> {
+    Message(&'a Message),
+    Tools(&'a [&'a ActivityEntry]),
+    Subagents(&'a [&'a SubagentInfo]),
+    RunActivity(&'a Run),
+    Static(Vec<Line<'static>>),
+}
 
-fn build_transcript_lines(
+impl BlockDesc<'_> {
+    /// Vrai si le bloc produit au moins une ligne logique (donc une ligne
+    /// vide de séparation quand il n'est pas le premier bloc émis).
+    fn emits(&self, app: &App) -> bool {
+        match self {
+            BlockDesc::Message(_) => true,
+            BlockDesc::Tools(entries) => !entries.is_empty(),
+            BlockDesc::Subagents(subagents) => !subagents.is_empty(),
+            BlockDesc::RunActivity(run) => {
+                app.streaming
+                    .get(&run.id)
+                    .is_some_and(|text| !text.is_empty())
+                    || app
+                        .thinking
+                        .get(&run.id)
+                        .is_some_and(|text| !text.is_empty())
+                    || run.error.is_some()
+            }
+            BlockDesc::Static(lines) => !lines.is_empty(),
+        }
+    }
+}
+
+/// Position et hauteur d'un bloc dans le transcript complet.
+struct BlockInfo {
+    desc_index: usize,
+    separator: usize,
+    logical_start: usize,
+    visual_start: usize,
+    visual_height: usize,
+    logical_height: usize,
+}
+
+type RenderCache = crate::state::LruCache<MessageId, crate::state::CachedMarkdown>;
+type StreamRenderCache = crate::state::LruCache<RunId, crate::state::CachedStreamMarkdown>;
+type HeightCache = crate::state::LruCache<u64, (usize, usize)>;
+
+/// Génère les lignes logiques d'un seul bloc (sans la ligne vide de
+/// séparation, comptée par l'appelant) ; `link_base` décale les zones de
+/// fichiers vers leur ligne globale dans le transcript.
+fn generate_block_lines(
+    desc: &BlockDesc<'_>,
     app: &App,
-    cache: &mut MarkdownCache<MessageId>,
-    stream_cache: &mut MarkdownCache<RunId>,
+    search: Option<&str>,
+    cache: &mut RenderCache,
+    stream_cache: &mut StreamRenderCache,
+    link_base: usize,
 ) -> (Vec<Line<'static>>, Vec<crate::markdown::FileLinkSpan>) {
-    let Some(detail) = &app.detail else {
-        return (no_thread_lines(app), Vec::new());
-    };
-    let search = app
-        .transcript
-        .search
-        .as_ref()
-        .map(|query| query.to_lowercase());
-    let builder = TranscriptBuilder {
+    if let BlockDesc::Static(lines) = desc {
+        return (lines.clone(), Vec::new());
+    }
+    let mut builder = TranscriptBuilder {
         app,
-        detail,
-        search: search.as_deref(),
+        search,
         cache,
         stream_cache,
         lines: Vec::new(),
         file_links: Vec::new(),
     };
-    let (mut lines, file_links) = builder.build();
-    if lines.is_empty() {
-        lines.extend(new_conversation_lines(app));
+    match desc {
+        BlockDesc::Message(message) => builder.push_message(message),
+        BlockDesc::Tools(entries) => builder.push_tools(entries),
+        BlockDesc::Subagents(subagents) => builder.push_subagents(subagents),
+        BlockDesc::RunActivity(run) => builder.push_run_activity(run),
+        BlockDesc::Static(_) => unreachable!("repli statique traité plus haut"),
     }
-    (lines, file_links)
+    let (lines, mut links) = (builder.lines, builder.file_links);
+    if link_base > 0 {
+        for link in &mut links {
+            link.line += link_base;
+        }
+    }
+    (lines, links)
+}
+
+fn height_seed(kind: u64) -> u64 {
+    crate::state::fingerprint_u64(0xcbf2_9ce4_8422_2325, kind)
+}
+
+fn mix_id(seed: u64, id: impl std::hash::Hash) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&id, &mut hasher);
+    crate::state::fingerprint_u64(seed, std::hash::Hasher::finish(&hasher))
+}
+
+/// Hauteur (visuelle, logique) d'un bloc à la largeur donnée, servie par le
+/// cache de hauteurs quand le contenu/thème/largeur n'ont pas changé : les
+/// blocs hors écran ne sont alors ni re-rendus ni re-mesurés.
+struct BlockHeightParams<'a> {
+    desc: &'a BlockDesc<'a>,
+    app: &'a App,
+    search: Option<&'a str>,
+    cache: &'a mut RenderCache,
+    stream_cache: &'a mut StreamRenderCache,
+    heights: &'a mut HeightCache,
+    width: usize,
+}
+
+fn block_height(params: BlockHeightParams<'_>) -> (usize, usize) {
+    let BlockHeightParams {
+        desc,
+        app,
+        search,
+        cache,
+        stream_cache,
+        heights,
+        width,
+    } = params;
+    let theme_key = crate::state::theme_fingerprint(&app.theme);
+    let measured =
+        |lines: &[Line<'static>]| (crate::transcript::virtual_height(lines, width), lines.len());
+    match desc {
+        BlockDesc::Static(lines) => measured(lines),
+        BlockDesc::Message(message) => {
+            let mut seed = height_seed(1);
+            seed = mix_id(seed, message.id);
+            seed = crate::state::fingerprint_u64(
+                seed,
+                crate::state::content_fingerprint(&message.content),
+            );
+            seed = crate::state::fingerprint_u64(seed, theme_key);
+            seed = crate::state::fingerprint_u64(seed, width as u64);
+            seed = crate::state::fingerprint_u64(seed, u64::from(app.zen_mode));
+            seed = crate::state::fingerprint_u64(
+                seed,
+                match message.role {
+                    MessageRole::User => 1,
+                    MessageRole::Assistant => 2,
+                    MessageRole::System => 3,
+                },
+            );
+            seed = crate::state::fingerprint_u64(
+                seed,
+                match message.usage {
+                    Some(usage) => (usage.input_tokens ^ usage.output_tokens.rotate_left(32)) | 1,
+                    None => 0,
+                },
+            );
+            for attachment in &message.attachments {
+                seed = crate::state::fingerprint_bytes(seed, format!("{attachment:?}").as_bytes());
+            }
+            if let Some(cached) = heights.get_mut(&seed) {
+                return *cached;
+            }
+            let (lines, _) = generate_block_lines(desc, app, search, cache, stream_cache, 0);
+            let value = measured(&lines);
+            heights.insert(seed, value);
+            value
+        }
+        BlockDesc::RunActivity(run) => {
+            let mut seed = height_seed(2);
+            seed = mix_id(seed, run.id);
+            match app.streaming.get(&run.id).filter(|text| !text.is_empty()) {
+                Some(text) => {
+                    seed = crate::state::fingerprint_u64(seed, 1);
+                    seed = crate::state::fingerprint_u64(
+                        seed,
+                        crate::state::content_fingerprint(text),
+                    );
+                }
+                None => seed = crate::state::fingerprint_u64(seed, 0),
+            }
+            let thought_displayed = app.show_thinking && !app.zen_mode;
+            match app.thinking.get(&run.id).filter(|text| !text.is_empty()) {
+                Some(text) => {
+                    seed = crate::state::fingerprint_u64(seed, 2);
+                    if thought_displayed {
+                        seed = crate::state::fingerprint_u64(
+                            seed,
+                            crate::state::content_fingerprint(text),
+                        );
+                    }
+                }
+                None => seed = crate::state::fingerprint_u64(seed, 0),
+            }
+            match &run.error {
+                Some(error) => {
+                    seed = crate::state::fingerprint_u64(seed, 3);
+                    seed = crate::state::fingerprint_u64(
+                        seed,
+                        crate::state::content_fingerprint(error),
+                    );
+                }
+                None => seed = crate::state::fingerprint_u64(seed, 0),
+            }
+            seed = crate::state::fingerprint_u64(seed, u64::from(thought_displayed));
+            seed = crate::state::fingerprint_u64(seed, u64::from(app.zen_mode));
+            seed = crate::state::fingerprint_u64(seed, theme_key);
+            seed = crate::state::fingerprint_u64(seed, width as u64);
+            if let Some(cached) = heights.get_mut(&seed) {
+                return *cached;
+            }
+            let (lines, _) = generate_block_lines(desc, app, search, cache, stream_cache, 0);
+            let value = measured(&lines);
+            heights.insert(seed, value);
+            value
+        }
+        BlockDesc::Tools(entries) => {
+            let mut seed = height_seed(3);
+            seed = crate::state::fingerprint_u64(seed, entries.len() as u64);
+            const MAX_TOOL_ENTRIES: usize = 30;
+            for entry in entries
+                .iter()
+                .skip(entries.len().saturating_sub(MAX_TOOL_ENTRIES))
+            {
+                seed = crate::state::fingerprint_bytes(seed, entry.message.as_bytes());
+                seed =
+                    crate::state::fingerprint_bytes(seed, format!("{:?}", entry.kind).as_bytes());
+            }
+            seed = crate::state::fingerprint_u64(seed, theme_key);
+            seed = crate::state::fingerprint_u64(seed, width as u64);
+            if let Some(cached) = heights.get_mut(&seed) {
+                return *cached;
+            }
+            let (lines, _) = generate_block_lines(desc, app, search, cache, stream_cache, 0);
+            let value = measured(&lines);
+            heights.insert(seed, value);
+            value
+        }
+        BlockDesc::Subagents(subagents) => {
+            // Toutes les frames du spinner ont la même largeur : la hauteur
+            // n'en dépend pas, inutile d'invalider le cache à chaque tick.
+            let mut seed = height_seed(4);
+            seed = crate::state::fingerprint_u64(seed, subagents.len() as u64);
+            const MAX_SUBAGENTS: usize = 30;
+            for subagent in subagents
+                .iter()
+                .skip(subagents.len().saturating_sub(MAX_SUBAGENTS))
+            {
+                seed = crate::state::fingerprint_bytes(seed, subagent.name.as_bytes());
+                seed = crate::state::fingerprint_bytes(
+                    seed,
+                    subagent.summary.as_deref().unwrap_or("").as_bytes(),
+                );
+                seed = crate::state::fingerprint_u64(
+                    seed,
+                    match subagent.status {
+                        SubagentStatus::Running => 1,
+                        SubagentStatus::Completed => 2,
+                        SubagentStatus::Failed => 3,
+                        SubagentStatus::Cancelled => 4,
+                    },
+                );
+            }
+            seed = crate::state::fingerprint_u64(seed, theme_key);
+            seed = crate::state::fingerprint_u64(seed, width as u64);
+            if let Some(cached) = heights.get_mut(&seed) {
+                return *cached;
+            }
+            let (lines, _) = generate_block_lines(desc, app, search, cache, stream_cache, 0);
+            let value = measured(&lines);
+            heights.insert(seed, value);
+            value
+        }
+    }
 }
 
 struct TranscriptBuilder<'a> {
     app: &'a App,
-    detail: &'a ThreadDetail,
     search: Option<&'a str>,
-    cache: &'a mut MarkdownCache<MessageId>,
-    stream_cache: &'a mut MarkdownCache<RunId>,
+    cache: &'a mut RenderCache,
+    stream_cache: &'a mut StreamRenderCache,
     lines: Vec<Line<'static>>,
     file_links: Vec<crate::markdown::FileLinkSpan>,
 }
 
 impl<'a> TranscriptBuilder<'a> {
-    fn build(mut self) -> (Vec<Line<'static>>, Vec<crate::markdown::FileLinkSpan>) {
-        let app = self.app;
-        let detail = self.detail;
-        let known_runs: HashMap<RunId, ()> = detail.runs.iter().map(|run| (run.id, ())).collect();
-
-        // Regroupe les messages et les appels d'outils par run pour restituer
-        // l'ordre conversationnel (et placer le streaming actif au bon endroit).
-        let mut messages_by_run: HashMap<RunId, Vec<&'a Message>> = HashMap::new();
-        let mut standalone_messages: Vec<&'a Message> = Vec::new();
-        for message in &detail.messages {
-            if let Some(run_id) = message.run_id
-                && known_runs.contains_key(&run_id)
-            {
-                messages_by_run.entry(run_id).or_default().push(message);
-            } else {
-                standalone_messages.push(message);
-            }
-        }
-
-        let mut subagents_by_run: HashMap<RunId, Vec<&'a SubagentInfo>> = HashMap::new();
-        let mut orphan_subagents: Vec<&'a SubagentInfo> = Vec::new();
-        for subagent in &detail.subagents {
-            match subagent.parent_run_id {
-                Some(run_id) if known_runs.contains_key(&run_id) => {
-                    subagents_by_run.entry(run_id).or_default().push(subagent);
-                }
-                _ => orphan_subagents.push(subagent),
-            }
-        }
-
-        let mut tools_by_run: HashMap<RunId, Vec<&'a ActivityEntry>> = HashMap::new();
-        let mut orphan_tools: Vec<&'a ActivityEntry> = Vec::new();
-        for entry in &app.activity.entries {
-            if entry.kind != ActivityKind::Tool {
-                continue;
-            }
-            if entry.thread_id.is_some_and(|id| id != detail.summary.id) {
-                continue;
-            }
-            match entry.run_id {
-                Some(run_id) if known_runs.contains_key(&run_id) => {
-                    tools_by_run.entry(run_id).or_default().push(entry);
-                }
-                _ => orphan_tools.push(entry),
-            }
-        }
-
-        enum Block<'a> {
-            Run(&'a Run),
-            Message(&'a Message),
-        }
-        let mut blocks: Vec<(i64, u8, usize, Block<'a>)> = Vec::new();
-        for (index, message) in standalone_messages.iter().enumerate() {
-            blocks.push((message.created_at, 0, index, Block::Message(message)));
-        }
-        for (index, run) in detail.runs.iter().enumerate() {
-            blocks.push((run.created_at, 1, index, Block::Run(run)));
-        }
-        blocks.sort_by_key(|(created_at, kind, index, _)| (*created_at, *kind, *index));
-
-        for (_, _, _, block) in blocks {
-            match block {
-                Block::Message(message) => self.push_message(message),
-                Block::Run(run) => {
-                    let messages = messages_by_run
-                        .get(&run.id)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    let tools = if app.show_tool_calls && !app.zen_mode {
-                        tools_by_run.get(&run.id).map(Vec::as_slice).unwrap_or(&[])
-                    } else {
-                        &[]
-                    };
-                    let subagents = if !app.zen_mode {
-                        subagents_by_run
-                            .get(&run.id)
-                            .map(Vec::as_slice)
-                            .unwrap_or(&[])
-                    } else {
-                        &[]
-                    };
-                    let mut tools_pending = !tools.is_empty();
-                    let mut subagents_pending = !subagents.is_empty();
-                    for message in messages {
-                        if message.role != MessageRole::User {
-                            if tools_pending {
-                                self.push_tools(tools);
-                                tools_pending = false;
-                            }
-                            if subagents_pending {
-                                self.push_subagents(subagents);
-                                subagents_pending = false;
-                            }
-                        }
-                        self.push_message(message);
-                    }
-                    if tools_pending {
-                        self.push_tools(tools);
-                    }
-                    if subagents_pending {
-                        self.push_subagents(subagents);
-                    }
-                    self.push_run_activity(run);
-                }
-            }
-        }
-
-        if app.show_tool_calls && !app.zen_mode && !orphan_tools.is_empty() {
-            self.push_tools(&orphan_tools);
-        }
-        if !app.zen_mode && !orphan_subagents.is_empty() {
-            self.push_subagents(&orphan_subagents);
-        }
-        (self.lines, self.file_links)
-    }
-
     fn push_blank(&mut self) {
         if !self.lines.is_empty() {
             self.lines.push(Line::default());
@@ -454,20 +808,29 @@ impl<'a> TranscriptBuilder<'a> {
 
         if !app.zen_mode || message.role == MessageRole::User {
             let (lines, links) = {
-                let cache = &mut *self.cache;
-                match cache.get(&message.id) {
-                    Some((len, lines, links)) if *len == message.content.len() => {
-                        (lines.clone(), links.clone())
-                    }
-                    _ => {
+                // Clé par empreinte du contenu et du thème : une édition à
+                // longueur égale (ou un thème rechargé) re-rend le message.
+                let fingerprint = crate::state::content_fingerprint(&message.content);
+                let theme_key = crate::state::theme_fingerprint(theme);
+                let cached = self
+                    .cache
+                    .get_mut(&message.id)
+                    .filter(|entry| {
+                        entry.fingerprint == fingerprint && entry.theme_key == theme_key
+                    })
+                    .map(|entry| (entry.lines.clone(), entry.file_links.clone()));
+                match cached {
+                    Some(pair) => pair,
+                    None => {
                         let rendered = markdown::render_markdown_document(&message.content, theme);
-                        cache.insert(
+                        self.cache.insert(
                             message.id,
-                            (
-                                message.content.len(),
-                                rendered.lines.clone(),
-                                rendered.file_links.clone(),
-                            ),
+                            crate::state::CachedMarkdown {
+                                fingerprint,
+                                theme_key,
+                                lines: rendered.lines.clone(),
+                                file_links: rendered.file_links.clone(),
+                            },
                         );
                         (rendered.lines, rendered.file_links)
                     }
@@ -629,24 +992,30 @@ impl<'a> TranscriptBuilder<'a> {
         }
         if let Some(text) = stream_text {
             let (lines, links) = {
-                let stream_cache = &mut *self.stream_cache;
-                match stream_cache.get(&run.id) {
-                    Some((len, lines, links)) if *len == text.len() => {
-                        (lines.clone(), links.clone())
-                    }
-                    _ => {
-                        let rendered = markdown::render_markdown_document(text, theme);
-                        stream_cache.insert(
-                            run.id,
-                            (
-                                text.len(),
-                                rendered.lines.clone(),
-                                rendered.file_links.clone(),
-                            ),
-                        );
-                        (rendered.lines, rendered.file_links)
-                    }
+                // Rendu incrémental : le préfixe stable du message n'est pas
+                // re-parsé à chaque flush, seule la queue est re-rendue (avec
+                // repli complet si le préfixe change ou si le thème change).
+                let fingerprint = crate::state::content_fingerprint(text);
+                let theme_key = crate::state::theme_fingerprint(theme);
+                if !self.stream_cache.contains_key(&run.id) {
+                    self.stream_cache.insert(
+                        run.id,
+                        crate::state::CachedStreamMarkdown {
+                            fingerprint: 0,
+                            theme_key: 0,
+                            state: crate::markdown::IncrementalMarkdown::new(),
+                        },
+                    );
                 }
+                let entry = self
+                    .stream_cache
+                    .get_mut(&run.id)
+                    .expect("entrée de cache de streaming créée juste avant");
+                entry.fingerprint = fingerprint;
+                entry.theme_key = theme_key;
+                entry.state.render(text, theme);
+                let rendered = entry.state.current().clone();
+                (rendered.lines, rendered.file_links)
             };
             append_role_lines(
                 &mut self.lines,

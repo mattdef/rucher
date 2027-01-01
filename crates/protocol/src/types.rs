@@ -334,8 +334,6 @@ pub struct SubagentInfo {
     pub status: SubagentStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub transcript: Vec<Message>,
 }
 
 /// Résumé d'un thread (sidebar, notifications `thread.updated`).

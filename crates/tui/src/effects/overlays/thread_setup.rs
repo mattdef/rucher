@@ -214,17 +214,14 @@ pub(super) async fn handle_new_thread_key(app: &mut App, key: KeyEvent, client: 
                 use_worktree: app.new_thread.worktree && project.is_git,
                 reuse_worktree_path,
             };
-            match client
-                .call(Method::ThreadCreate, params_value(&params))
-                .await
-            {
+            match call_with_params(app, client, Method::ThreadCreate, &params).await {
                 Ok(value) => match serde_json::from_value::<ThreadDetail>(value) {
                     Ok(detail) => {
                         if app.current_project_id == Some(project.id) {
                             app.threads.push(detail.summary.clone());
                             app.selected = app.threads.len() - 1;
                             app.detail = Some(detail);
-                            app.queue.clear();
+                            app.queue_state.turns.clear();
                             app.activity.entries.clear();
                         } else {
                             let threads = match fetch_project_threads(client, Some(project.id))
@@ -346,10 +343,7 @@ pub(super) async fn handle_thread_settings_key(app: &mut App, key: KeyEvent, cli
                     .map(|agent| agent.id.clone()),
                 runtime_mode: Some(app.thread_settings.runtime_mode),
             };
-            match client
-                .call(Method::ThreadUpdate, params_value(&params))
-                .await
-            {
+            match call_with_params(app, client, Method::ThreadUpdate, &params).await {
                 Ok(value) => {
                     if let Ok(detail) = serde_json::from_value::<ThreadDetail>(value) {
                         upsert_thread(app, detail.summary.clone());
@@ -362,5 +356,419 @@ pub(super) async fn handle_thread_settings_key(app: &mut App, key: KeyEvent, cli
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use rucher_protocol::{ModelInfo, ProviderModelsResult, RuntimeMode};
+
+    use super::*;
+    use crate::effects::test_support::{
+        app_with_threads, detail_for, project, provider, start_mock, summary,
+    };
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::CONTROL)
+    }
+
+    fn catalog_mock(detail: ThreadDetail) -> crate::effects::test_support::MockHandler {
+        Arc::new(move |method, _params| match method {
+            "provider.models" => Ok(serde_json::to_value(ProviderModelsResult {
+                models: vec![ModelInfo::new("fake-fast", "Fake Fast")],
+            })
+            .unwrap()),
+            "thread.get" => Ok(serde_json::to_value(&detail).unwrap()),
+            "activity.list" => Ok(serde_json::to_value(json!({ "entries": [] })).unwrap()),
+            _ => Ok(Value::Null),
+        })
+    }
+
+    // ---------- Ajout de projet ----------
+
+    #[tokio::test]
+    async fn add_project_editing_empty_validation_and_escape() {
+        let (mut app, _alpha, _first, _second) = app_with_threads();
+        let (client, server) = start_mock(Arc::new(|_m, _p| Ok(Value::Null))).await;
+        app.overlay = Overlay::AddProject;
+        app.new_project_path = "D:\\x".to_owned();
+        app.open_new_thread_after_project = false;
+
+        handle_add_project_key(&mut app, key(KeyCode::Backspace), &client).await;
+        assert_eq!(app.new_project_path, "D:\\");
+        handle_add_project_key(&mut app, ctrl(KeyCode::Char('u')), &client).await;
+        assert!(app.new_project_path.is_empty());
+
+        handle_add_project_key(&mut app, key(KeyCode::Enter), &client).await;
+        assert_eq!(app.overlay, Overlay::AddProject);
+        assert!(app.status.contains("Chemin vide"), "{}", app.status);
+        assert_eq!(server.count("project.add"), 0);
+
+        handle_add_project_key(&mut app, key(KeyCode::Char('a')), &client).await;
+        assert_eq!(app.new_project_path, "a");
+        handle_add_project_key(&mut app, key(KeyCode::Esc), &client).await;
+        assert_eq!(app.overlay, Overlay::None);
+        assert!(app.new_project_path.is_empty());
+    }
+
+    #[tokio::test]
+    async fn add_project_escape_with_pending_new_thread_opens_form() {
+        let (mut app, _alpha, _first, _second) = app_with_threads();
+        let (client, _server) = start_mock(Arc::new(|_m, _p| Ok(Value::Null))).await;
+        app.providers = vec![provider("fake", true)];
+        app.overlay = Overlay::AddProject;
+        app.open_new_thread_after_project = true;
+        handle_add_project_key(&mut app, key(KeyCode::Esc), &client).await;
+        assert_eq!(app.overlay, Overlay::NewThread);
+        assert!(!app.open_new_thread_after_project);
+    }
+
+    #[tokio::test]
+    async fn add_project_success_without_provider_reports_and_keeps_project() {
+        let (mut app, _alpha, _first, _second) = app_with_threads();
+        let added = project("nouveau-projet", false);
+        let added_for_mock = added.clone();
+        let (client, _server) = start_mock(Arc::new(move |method, _p| match method {
+            "project.add" => Ok(serde_json::to_value(&added_for_mock).unwrap()),
+            other => Err(format!("méthode inattendue: {other}")),
+        }))
+        .await;
+        app.overlay = Overlay::AddProject;
+        app.providers.clear();
+        app.new_project_path = added.path.clone();
+        let before = app.projects.len();
+        handle_add_project_key(&mut app, key(KeyCode::Enter), &client).await;
+        assert_eq!(app.projects.len(), before + 1);
+        assert_eq!(app.overlay, Overlay::None);
+        assert!(
+            app.status.contains("Aucun provider actif"),
+            "{}",
+            app.status
+        );
+    }
+
+    #[tokio::test]
+    async fn add_project_success_with_provider_opens_new_thread() {
+        let (mut app, _alpha, _first, _second) = app_with_threads();
+        let added = project("nouveau-projet", true);
+        let added_for_mock = added.clone();
+        let (client, _server) = start_mock(Arc::new(move |method, _p| match method {
+            "project.add" => Ok(serde_json::to_value(&added_for_mock).unwrap()),
+            other => Err(format!("méthode inattendue: {other}")),
+        }))
+        .await;
+        app.providers = vec![provider("fake", true)];
+        app.overlay = Overlay::AddProject;
+        app.new_project_path = added.path.clone();
+        handle_add_project_key(&mut app, key(KeyCode::Enter), &client).await;
+        assert_eq!(app.overlay, Overlay::NewThread);
+        assert_eq!(app.new_thread.project, app.projects.len() - 1);
+    }
+
+    // ---------- Nouveau thread ----------
+
+    fn new_thread_app() -> (App, Project) {
+        let (mut app, alpha, _first, _second) = app_with_threads();
+        app.providers = vec![provider("fake", true), provider("codex", true)];
+        app.overlay = Overlay::NewThread;
+        app.new_thread = Default::default();
+        (app, alpha)
+    }
+
+    #[tokio::test]
+    async fn new_thread_field_navigation_cycles() {
+        let (mut app, _alpha) = new_thread_app();
+        let (client, _server) = start_mock(Arc::new(|_m, _p| Ok(Value::Null))).await;
+        app.new_thread.field = 0;
+        handle_new_thread_key(&mut app, key(KeyCode::Tab), &client).await;
+        assert_eq!(app.new_thread.field, 1);
+        handle_new_thread_key(&mut app, key(KeyCode::Down), &client).await;
+        assert_eq!(app.new_thread.field, 2);
+        handle_new_thread_key(&mut app, key(KeyCode::BackTab), &client).await;
+        assert_eq!(app.new_thread.field, 1);
+        handle_new_thread_key(&mut app, key(KeyCode::Up), &client).await;
+        assert_eq!(app.new_thread.field, 0);
+        handle_new_thread_key(&mut app, key(KeyCode::Up), &client).await;
+        assert_eq!(
+            app.new_thread.field, 6,
+            "boucle arrière sur le dernier champ"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_thread_escape_invalidates_catalog() {
+        let (mut app, _alpha) = new_thread_app();
+        let (client, _server) = start_mock(Arc::new(|_m, _p| Ok(Value::Null))).await;
+        app.catalog_request_id = 41;
+        app.catalog_loading = true;
+        app.new_thread.request_id = 41;
+        handle_new_thread_key(&mut app, key(KeyCode::Esc), &client).await;
+        assert_eq!(app.overlay, Overlay::None);
+        assert!(!app.catalog_loading);
+        assert_eq!(app.new_thread.request_id, 42);
+    }
+
+    #[tokio::test]
+    async fn new_thread_project_and_provider_cycles_request_catalog() {
+        let (mut app, _alpha) = new_thread_app();
+        app.projects.push(project("beta", false));
+        let detail = detail_for(&app.threads[0].clone());
+        let (client, _server) = start_mock(catalog_mock(detail)).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CatalogFetch>();
+        app.catalog_tx = Some(tx);
+        app.new_thread_models = vec![ModelInfo::new("ancien", "Ancien")];
+        app.new_thread.model = 0;
+        app.new_thread.variant = 0;
+
+        // Champ projet (0) : Droite passe au projet suivant et recharge le
+        // catalogue du provider courant pour ce projet.
+        app.new_thread.field = 0;
+        handle_new_thread_key(&mut app, key(KeyCode::Right), &client).await;
+        assert_eq!(app.new_thread.project, 1);
+        assert!(app.new_thread_models.is_empty());
+        assert!(app.catalog_loading);
+        let fetch = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("catalogue attendu")
+            .expect("catalogue");
+        assert_eq!(fetch.target, CatalogTarget::NewThread);
+        assert!(fetch.result.is_ok());
+        // Le projet beta n'est pas Git : le worktree est forcé à false.
+        assert!(!app.new_thread.worktree);
+
+        // Champ provider (2) : Droite change de provider et redemande.
+        app.new_thread.field = 2;
+        handle_new_thread_key(&mut app, key(KeyCode::Right), &client).await;
+        assert_eq!(app.new_thread.provider, 1);
+        let fetch = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("catalogue provider attendu")
+            .expect("catalogue");
+        assert_eq!(fetch.target, CatalogTarget::NewThread);
+    }
+
+    #[tokio::test]
+    async fn new_thread_worktree_toggle_requires_git() {
+        let (mut app, _alpha) = new_thread_app();
+        let (client, _server) = start_mock(Arc::new(|_m, _p| Ok(Value::Null))).await;
+        // Projet courant Git (alpha).
+        handle_new_thread_key(&mut app, key(KeyCode::Char('w')), &client).await;
+        assert!(app.new_thread.worktree);
+        handle_new_thread_key(&mut app, key(KeyCode::Char('u')), &client).await;
+        assert!(app.new_thread.reuse_worktree);
+
+        // Projet local non Git : refus avec erreur visible.
+        app.projects[0].is_git = false;
+        app.new_thread.worktree = true;
+        handle_new_thread_key(&mut app, key(KeyCode::Char('w')), &client).await;
+        assert!(!app.new_thread.worktree);
+        assert!(
+            app.status.contains("Worktree indisponible"),
+            "{}",
+            app.status
+        );
+    }
+
+    #[tokio::test]
+    async fn new_thread_runtime_mode_cycles_provider_modes() {
+        let (mut app, _alpha) = new_thread_app();
+        let (client, _server) = start_mock(Arc::new(|_m, _p| Ok(Value::Null))).await;
+        app.providers[0].capabilities.permission_modes =
+            vec![RuntimeMode::ReadOnly, RuntimeMode::Auto];
+        app.new_thread.provider = 0;
+        app.new_thread.runtime_mode = RuntimeMode::ReadOnly;
+        app.new_thread.field = 5;
+        handle_new_thread_key(&mut app, key(KeyCode::Right), &client).await;
+        assert_eq!(app.new_thread.runtime_mode, RuntimeMode::Auto);
+        handle_new_thread_key(&mut app, key(KeyCode::Right), &client).await;
+        assert_eq!(app.new_thread.runtime_mode, RuntimeMode::ReadOnly);
+        handle_new_thread_key(&mut app, key(KeyCode::Left), &client).await;
+        assert_eq!(app.new_thread.runtime_mode, RuntimeMode::Auto);
+    }
+
+    #[tokio::test]
+    async fn new_thread_enter_validation_errors() {
+        let (mut app, _alpha) = new_thread_app();
+        let (client, server) = start_mock(Arc::new(|_m, _p| Ok(Value::Null))).await;
+
+        app.projects.clear();
+        handle_new_thread_key(&mut app, key(KeyCode::Enter), &client).await;
+        assert_eq!(app.overlay, Overlay::NewThread);
+        assert!(app.status.contains("Aucun projet"), "{}", app.status);
+
+        let (mut app2, _a2) = new_thread_app();
+        app2.providers[0].available = false;
+        handle_new_thread_key(&mut app2, key(KeyCode::Enter), &client).await;
+        assert_eq!(app2.overlay, Overlay::NewThread);
+        assert!(app2.status.contains("indisponible"), "{}", app2.status);
+        assert_eq!(server.count("thread.create"), 0);
+    }
+
+    #[tokio::test]
+    async fn new_thread_enter_success_creates_and_selects() {
+        let (mut app, alpha) = new_thread_app();
+        let created_summary = summary(alpha.id, "Créé");
+        let created_detail = detail_for(&created_summary);
+        let (client, server) = start_mock(Arc::new(move |method, _p| match method {
+            "thread.create" => Ok(serde_json::to_value(&created_detail).unwrap()),
+            other => Err(format!("méthode inattendue: {other}")),
+        }))
+        .await;
+        app.composer.set_text("brouillon");
+        app.new_thread.project = 0;
+        app.new_thread.provider = 0;
+        let before = app.threads.len();
+        handle_new_thread_key(&mut app, key(KeyCode::Enter), &client).await;
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.threads.len(), before + 1);
+        assert_eq!(app.selected, app.threads.len() - 1);
+        assert_eq!(app.detail.as_ref().unwrap().summary.id, created_summary.id);
+        assert!(app.composer.text.is_empty());
+        assert!(app.status.contains("Thread créé"), "{}", app.status);
+        let params = server.last_params("thread.create").unwrap();
+        assert_eq!(params["providerId"], "fake");
+        assert_eq!(params["projectId"], serde_json::to_value(alpha.id).unwrap());
+    }
+
+    // ---------- Paramètres du thread ----------
+
+    fn thread_settings_app() -> App {
+        let (mut app, _alpha, _first, _second) = app_with_threads();
+        app.providers = vec![provider("fake", true), provider("codex", true)];
+        app.agents = vec![
+            rucher_protocol::AgentInfo {
+                id: "agent-a".to_owned(),
+                name: "Agent A".to_owned(),
+                description: String::new(),
+                provider_id: None,
+                model_id: None,
+                model_variant: None,
+                runtime_mode: None,
+                delegates: false,
+            },
+            rucher_protocol::AgentInfo {
+                id: "agent-b".to_owned(),
+                name: "Agent B".to_owned(),
+                description: String::new(),
+                provider_id: None,
+                model_id: None,
+                model_variant: None,
+                runtime_mode: None,
+                delegates: false,
+            },
+        ];
+        app.overlay = Overlay::ThreadSettings;
+        app.thread_settings = Default::default();
+        app
+    }
+
+    #[tokio::test]
+    async fn thread_settings_navigation_and_agent_cycle_preserves_provider() {
+        let mut app = thread_settings_app();
+        let (client, _server) = start_mock(Arc::new(|_m, _p| Ok(Value::Null))).await;
+        app.thread_settings.field = 0;
+        handle_thread_settings_key(&mut app, key(KeyCode::Tab), &client).await;
+        assert_eq!(app.thread_settings.field, 1);
+        handle_thread_settings_key(&mut app, key(KeyCode::Down), &client).await;
+        assert_eq!(app.thread_settings.field, 2);
+        handle_thread_settings_key(&mut app, key(KeyCode::Up), &client).await;
+        assert_eq!(app.thread_settings.field, 1);
+        handle_thread_settings_key(&mut app, key(KeyCode::BackTab), &client).await;
+        assert_eq!(app.thread_settings.field, 0);
+        handle_thread_settings_key(&mut app, key(KeyCode::Esc), &client).await;
+        assert_eq!(app.overlay, Overlay::None);
+
+        app.overlay = Overlay::ThreadSettings;
+        app.thread_settings.provider = 1;
+        app.thread_settings.model = 2;
+        app.thread_settings.field = 0;
+        handle_thread_settings_key(&mut app, key(KeyCode::Right), &client).await;
+        assert_eq!(app.thread_settings.agent, 1);
+        assert_eq!(app.thread_settings.provider, 1, "provider préservé");
+        assert_eq!(app.thread_settings.model, 2, "modèle préservé");
+    }
+
+    #[tokio::test]
+    async fn thread_settings_provider_change_resets_model_and_requests_catalog() {
+        let mut app = thread_settings_app();
+        let detail = detail_for(&app.threads[0].clone());
+        let (client, _server) = start_mock(catalog_mock(detail)).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CatalogFetch>();
+        app.catalog_tx = Some(tx);
+        app.thread_settings.models = vec![ModelInfo::new("ancien", "Ancien")];
+        app.thread_settings.model = 0;
+        app.thread_settings.variant = 0;
+        app.thread_settings.field = 1;
+        handle_thread_settings_key(&mut app, key(KeyCode::Right), &client).await;
+        assert_eq!(app.thread_settings.provider, 1);
+        assert!(app.thread_settings.models.is_empty());
+        assert_eq!(app.thread_settings.model, 0);
+        assert!(app.thread_settings.loading);
+        let fetch = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("catalogue thread attendu")
+            .expect("catalogue");
+        assert_eq!(fetch.target, CatalogTarget::ThreadSettings);
+    }
+
+    #[tokio::test]
+    async fn thread_settings_model_and_mode_cycles() {
+        let mut app = thread_settings_app();
+        let (client, _server) = start_mock(Arc::new(|_m, _p| Ok(Value::Null))).await;
+        app.thread_settings.models = vec![ModelInfo::new("m1", "M1"), ModelInfo::new("m2", "M2")];
+        app.thread_settings.field = 2;
+        handle_thread_settings_key(&mut app, key(KeyCode::Right), &client).await;
+        assert_eq!(app.thread_settings.model, 1);
+        handle_thread_settings_key(&mut app, key(KeyCode::Right), &client).await;
+        assert_eq!(app.thread_settings.model, 0, "boucle sur les modèles");
+
+        app.providers[0].capabilities.permission_modes =
+            vec![RuntimeMode::ReadOnly, RuntimeMode::Auto];
+        app.thread_settings.provider = 0;
+        app.thread_settings.runtime_mode = RuntimeMode::ReadOnly;
+        app.thread_settings.field = 4;
+        handle_thread_settings_key(&mut app, key(KeyCode::Right), &client).await;
+        assert_eq!(app.thread_settings.runtime_mode, RuntimeMode::Auto);
+    }
+
+    #[tokio::test]
+    async fn thread_settings_enter_without_thread_is_noop() {
+        let mut app = thread_settings_app();
+        let (client, server) = start_mock(Arc::new(|_m, _p| Ok(Value::Null))).await;
+        app.threads.clear();
+        app.selected = 0;
+        handle_thread_settings_key(&mut app, key(KeyCode::Enter), &client).await;
+        assert_eq!(app.overlay, Overlay::ThreadSettings);
+        assert_eq!(server.count("thread.update"), 0);
+    }
+
+    #[tokio::test]
+    async fn thread_settings_enter_success_updates_detail() {
+        let mut app = thread_settings_app();
+        let thread = app.threads[0].clone();
+        let mut updated = detail_for(&thread);
+        updated.summary.model_id = "codex-fast".to_owned();
+        let (client, server) = start_mock(Arc::new(move |method, _p| match method {
+            "thread.update" => Ok(serde_json::to_value(&updated).unwrap()),
+            other => Err(format!("méthode inattendue: {other}")),
+        }))
+        .await;
+        app.thread_settings.provider = 1;
+        app.thread_settings.model = 0;
+        handle_thread_settings_key(&mut app, key(KeyCode::Enter), &client).await;
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.detail.as_ref().unwrap().summary.model_id, "codex-fast");
+        assert!(app.status.contains("Thread mis à jour"), "{}", app.status);
+        let params = server.last_params("thread.update").unwrap();
+        assert_eq!(params["providerId"], "codex");
+        assert_eq!(params["modelId"], "codex-fast");
     }
 }

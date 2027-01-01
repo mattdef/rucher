@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::acp::AcpProvider;
 use crate::agents::AgentCatalog;
-use crate::codex::CodexProvider;
 use crate::error::ProviderError;
 use crate::fake::{FakeProvider, FakeScenario};
 use crate::traits::Provider;
@@ -139,251 +138,25 @@ impl ProviderRegistry {
         {
             registry.register(Arc::new(provider));
         }
-        if let Some(codex_config) = config.providers.get("codex")
-            && codex_config.enabled.unwrap_or(true)
-        {
-            registry.register(Arc::new(CodexProvider::from_config(codex_config)));
-        }
-        if let Some(vibe_config) = config.providers.get("vibe")
-            && vibe_config.enabled.unwrap_or(true)
-        {
-            let configured = vibe_config
-                .command
-                .as_deref()
-                .map(str::trim)
-                .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
-            let program = match crate::binary::resolve_vibe_acp_command(configured) {
-                Ok(resolved) => resolved.program,
-                Err(_) => configured.unwrap_or("vibe-acp").to_owned(),
-            };
-            registry.register(Arc::new(AcpProvider::vibe(
-                program,
-                vibe_config.args.clone(),
-            )));
-        }
-        if let Some(opencode_config) = config.providers.get("opencode")
-            && opencode_config.enabled.unwrap_or(true)
-        {
-            let configured = opencode_config
-                .command
-                .as_deref()
-                .map(str::trim)
-                .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
-            let program = match crate::binary::resolve_opencode_command(configured) {
-                Ok(resolved) => resolved.program,
-                Err(_) => configured.unwrap_or("opencode").to_owned(),
-            };
-            let args = if opencode_config.args.is_empty() {
-                vec!["acp".to_owned()]
-            } else {
-                opencode_config.args.clone()
-            };
-            registry.register(Arc::new(AcpProvider::opencode(program, args)));
-        }
-        if let Some(antigravity_config) = config.providers.get("antigravity")
-            && antigravity_config.enabled.unwrap_or(true)
-        {
-            let configured = antigravity_config
-                .command
-                .as_deref()
-                .map(str::trim)
-                .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
-            let resolved = crate::binary::resolve_antigravity_command(configured);
-            let program = match &resolved {
-                Ok(resolved) => resolved.program.clone(),
-                Err(_) => configured.unwrap_or("agy").to_owned(),
-            };
-            let args = if antigravity_config.args.is_empty() {
-                vec!["acp".to_owned()]
-            } else {
-                antigravity_config.args.clone()
-            };
-            let auth_method = std::env::var("RUCHER_ANTIGRAVITY_AUTH_METHOD").ok();
-            let mut provider =
-                AcpProvider::antigravity(program, args).with_auth_method(auth_method);
-            if let Ok(resolved) = resolved {
-                provider = provider.with_source(resolved.source);
+        for descriptor in crate::descriptor::PROVIDER_DESCRIPTORS {
+            if let Some(provider_config) = config.providers.get(descriptor.id)
+                && provider_config.enabled.unwrap_or(true)
+            {
+                registry.register((descriptor.build)(descriptor, provider_config));
             }
-            registry.register(Arc::new(provider));
-        }
-        if let Some(deepseek_config) = config.providers.get("deepseek")
-            && deepseek_config.enabled.unwrap_or(true)
-        {
-            let configured = deepseek_config
-                .command
-                .as_deref()
-                .map(str::trim)
-                .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
-            let resolved = crate::binary::resolve_deepseek_command(configured);
-            let program = match &resolved {
-                Ok(resolved) => resolved.program.clone(),
-                Err(_) => configured.unwrap_or("dsh").to_owned(),
-            };
-            // Mode auto uniquement : normalisation tolérante du `--patch`
-            // (compte Desktop connecté → overlay auto-patché sur
-            // `deepseek-account` ; `--patch` nu/vide réparé ou retiré pour ne
-            // pas planter `dsh`). Commande explicite : comportement inchangé
-            // (args vides → défaut, sinon explicites tels quels).
-            let auto_patch = if configured.is_none() {
-                crate::binary::ensure_deepseek_account_patch()
-            } else {
-                None
-            };
-            let base_args = if deepseek_config.args.is_empty() {
-                vec!["--profile".to_owned(), "acp".to_owned()]
-            } else {
-                deepseek_config.args.clone()
-            };
-            let args = if configured.is_none() {
-                crate::binary::normalize_deepseek_args(base_args, auto_patch.as_deref())
-            } else {
-                base_args
-            };
-            let mut provider = AcpProvider::deepseek(program, args);
-            if let Ok(resolved) = resolved {
-                provider = provider.with_source(resolved.source);
-            }
-            registry.register(Arc::new(provider));
-        }
-        if let Some(grok_config) = config.providers.get("grok")
-            && grok_config.enabled.unwrap_or(true)
-        {
-            let configured = grok_config
-                .command
-                .as_deref()
-                .map(str::trim)
-                .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
-            let resolved = crate::binary::resolve_grok_command(configured);
-            let program = match &resolved {
-                Ok(resolved) => resolved.program.clone(),
-                Err(_) => configured.unwrap_or("grok").to_owned(),
-            };
-            let args = if grok_config.args.is_empty() {
-                vec!["agent".to_owned(), "stdio".to_owned()]
-            } else {
-                grok_config.args.clone()
-            };
-            let auth_method = std::env::var("RUCHER_GROK_AUTH_METHOD").ok();
-            let mut provider = AcpProvider::grok(program, args).with_auth_method(auth_method);
-            if let Ok(resolved) = resolved {
-                provider = provider.with_source(resolved.source);
-            }
-            registry.register(Arc::new(provider));
-        }
-        if let Some(kimi_config) = config.providers.get("kimi")
-            && kimi_config.enabled.unwrap_or(true)
-        {
-            let configured = kimi_config
-                .command
-                .as_deref()
-                .map(str::trim)
-                .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
-            let resolved = crate::binary::resolve_kimi_command(configured);
-            let program = match &resolved {
-                Ok(resolved) => resolved.program.clone(),
-                Err(_) => configured.unwrap_or("kimi").to_owned(),
-            };
-            let args = if kimi_config.args.is_empty() {
-                vec!["acp".to_owned()]
-            } else {
-                kimi_config.args.clone()
-            };
-            let mut provider = AcpProvider::kimi(program, args);
-            if let Ok(resolved) = resolved {
-                provider = provider.with_source(resolved.source);
-            }
-            registry.register(Arc::new(provider));
-        }
-        if let Some(muse_config) = config.providers.get("muse")
-            && muse_config.enabled.unwrap_or(true)
-        {
-            let configured = muse_config
-                .command
-                .as_deref()
-                .map(str::trim)
-                .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
-            let resolved = crate::binary::resolve_muse_command(configured);
-            let program = match &resolved {
-                Ok(resolved) => resolved.program.clone(),
-                Err(_) => configured.unwrap_or("muse").to_owned(),
-            };
-            let args = if muse_config.args.is_empty() {
-                vec!["acp".to_owned()]
-            } else {
-                muse_config.args.clone()
-            };
-            let mut provider = AcpProvider::muse(program, args);
-            if let Ok(resolved) = resolved {
-                provider = provider.with_source(resolved.source);
-            }
-            registry.register(Arc::new(provider));
-        }
-        if let Some(copilot_config) = config.providers.get("copilot")
-            && copilot_config.enabled.unwrap_or(true)
-        {
-            let configured = copilot_config
-                .command
-                .as_deref()
-                .map(str::trim)
-                .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
-            let resolved = crate::binary::resolve_copilot_command(configured);
-            let program = match &resolved {
-                Ok(resolved) => resolved.program.clone(),
-                Err(_) => configured.unwrap_or("copilot").to_owned(),
-            };
-            let args = if copilot_config.args.is_empty() {
-                vec!["--acp".to_owned(), "--stdio".to_owned()]
-            } else {
-                copilot_config.args.clone()
-            };
-            let mut provider = AcpProvider::copilot(program, args);
-            if let Ok(resolved) = resolved {
-                provider = provider.with_source(resolved.source);
-            }
-            registry.register(Arc::new(provider));
-        }
-        if let Some(zcode_config) = config.providers.get("zcode")
-            && zcode_config.enabled.unwrap_or(true)
-        {
-            let configured = zcode_config
-                .command
-                .as_deref()
-                .map(str::trim)
-                .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
-            let resolved = crate::binary::resolve_zcode_command(configured);
-            let program = match &resolved {
-                Ok(resolved) => resolved.program.clone(),
-                Err(_) => configured.unwrap_or("zcode-acp-server").to_owned(),
-            };
-            let auth_method = std::env::var("RUCHER_ZCODE_AUTH_METHOD").ok();
-            let mut provider = AcpProvider::zcode(program, zcode_config.args.clone())
-                .with_auth_method(auth_method);
-            if let Ok(resolved) = resolved {
-                provider = provider.with_source(resolved.source);
-            }
-            registry.register(Arc::new(provider));
-        }
-        if let Some(claude_config) = config.providers.get("claude")
-            && claude_config.enabled.unwrap_or(true)
-        {
-            let configured = claude_config
-                .command
-                .as_deref()
-                .map(str::trim)
-                .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"));
-            let resolved = crate::binary::resolve_claude_command(configured);
-            let program = match &resolved {
-                Ok(resolved) => resolved.program.clone(),
-                Err(_) => configured.unwrap_or("claude-agent-acp").to_owned(),
-            };
-            let mut provider = AcpProvider::claude(program, claude_config.args.clone());
-            if let Ok(resolved) = resolved {
-                provider = provider.with_source(resolved.source);
-            }
-            registry.register(Arc::new(provider));
         }
         Ok(registry)
     }
+}
+
+/// Commande explicite normalisée d'une configuration provider : `None` si
+/// absente, vide ou `"auto"` (insensible à la casse, espaces ignorés).
+pub(crate) fn configured_command(config: &ProviderConfig) -> Option<&str> {
+    config
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"))
 }
 
 /// Vrai si `RUCHER_FAKE_PROVIDER` active le provider fake.

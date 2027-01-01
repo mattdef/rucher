@@ -10,8 +10,7 @@ use ratatui::widgets::{
 };
 use rucher_protocol::{
     ActivityEntry, ActivityKind, DiffScope, FileDiff, FileStatus, Message, MessageAttachment,
-    MessageId, MessageRole, Run, RunId, RuntimeMode, SubagentInfo, SubagentStatus, ThreadDetail,
-    ThreadStatus,
+    MessageId, MessageRole, Run, RunId, RuntimeMode, SubagentInfo, SubagentStatus, ThreadStatus,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -50,10 +49,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         return;
     }
 
-    let queue_height = if app.queue.is_empty() {
+    let queue_height = if app.queue_state.turns.is_empty() {
         0
     } else {
-        (app.queue.len().min(3) as u16) + 2
+        (app.queue_state.turns.len().min(3) as u16) + 2
     };
     let plan_height = if app.plan.is_empty() {
         0

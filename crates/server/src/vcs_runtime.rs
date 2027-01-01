@@ -40,10 +40,21 @@ impl VcsExecutor {
     /// du projet quand celui-ci est un dépôt Git (thread créé avec
     /// `useWorktree=false`). `None` pour un projet local sans Git (no-op).
     async fn git_repo_path(&self, detail: &ThreadDetail) -> Result<Option<PathBuf>, EffectError> {
-        if let Some(worktree) = detail.summary.worktree.as_ref() {
+        self.git_repo_path_for(detail.summary.worktree.as_ref(), detail.summary.project_id)
+            .await
+    }
+
+    /// Variante ciblée de [`VcsExecutor::git_repo_path`] depuis les métadonnées
+    /// Git du thread (`thread_git_info`, table `threads` uniquement).
+    async fn git_repo_path_for(
+        &self,
+        worktree: Option<&rucher_protocol::WorktreeInfo>,
+        project_id: rucher_protocol::ProjectId,
+    ) -> Result<Option<PathBuf>, EffectError> {
+        if let Some(worktree) = worktree {
             return Ok(Some(PathBuf::from(&worktree.path)));
         }
-        match self.store.get_project(detail.summary.project_id).await {
+        match self.store.get_project(project_id).await {
             Ok(Some(project)) if project.is_git => Ok(Some(PathBuf::from(project.path))),
             Ok(_) => Ok(None),
             Err(err) => Err(EffectError::new(err.to_string())),
@@ -55,18 +66,30 @@ impl VcsExecutor {
         thread_id: ThreadId,
         run_id: RunId,
     ) -> Result<(), EffectError> {
-        let detail = self
+        // Requêtes ciblées uniquement (ni le détail complet ni ses messages) :
+        // existence du thread + chemin Git via `thread_git_info`, existence
+        // du run via `get_run`.
+        let info = self
             .store
-            .load_thread_detail(thread_id)
+            .thread_git_info(thread_id)
             .await
             .map_err(|err| EffectError::new(err.to_string()))?
             .ok_or_else(|| EffectError::new(format!("thread {thread_id} introuvable")))?;
         // Idempotence : un run déjà tronqué par une restauration entre-temps
         // n'a plus de checkpoint à capturer (ack, pas de retry jusqu'à dead).
-        if !detail.runs.iter().any(|run| run.id == run_id) {
+        if self
+            .store
+            .get_run(thread_id, run_id)
+            .await
+            .map_err(|err| EffectError::new(err.to_string()))?
+            .is_none()
+        {
             return Ok(());
         }
-        let Some(path) = self.git_repo_path(&detail).await? else {
+        let Some(path) = self
+            .git_repo_path_for(info.worktree.as_ref(), info.project_id)
+            .await?
+        else {
             // Projet local sans Git : pas de snapshot Git.
             return Ok(());
         };
@@ -104,14 +127,16 @@ impl VcsExecutor {
     }
 
     async fn prune_old_checkpoints(&self, thread_id: ThreadId, git_path: &Path) {
-        let Ok(Some(detail)) = self.store.load_thread_detail(thread_id).await else {
+        // Liste ciblée des checkpoints (même ordre que le détail : les plus
+        // anciens d'abord), sans charger threads/messages/runs.
+        let Ok(Some(checkpoints)) = self.store.list_checkpoints(thread_id).await else {
             return;
         };
-        if detail.checkpoints.len() <= MAX_CHECKPOINTS_PER_THREAD {
+        if checkpoints.len() <= MAX_CHECKPOINTS_PER_THREAD {
             return;
         }
-        let excess = detail.checkpoints.len() - MAX_CHECKPOINTS_PER_THREAD;
-        for checkpoint in detail.checkpoints.iter().take(excess) {
+        let excess = checkpoints.len() - MAX_CHECKPOINTS_PER_THREAD;
+        for checkpoint in checkpoints.iter().take(excess) {
             match self
                 .vcs
                 .delete_checkpoint_ref(git_path, &checkpoint.git_ref)

@@ -16,7 +16,7 @@ use crate::state::{App, CatalogFetch, Focus, Overlay, PaletteMode};
 pub use crate::effects::runtime_mode_label;
 
 /// Actions d'entrée de la boucle TUI.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum Action {
     Key(KeyEvent),
     Notification(Notification),
@@ -25,7 +25,7 @@ pub enum Action {
 }
 
 /// Effets à exécuter hors du reducer.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum Effect {
     DelegateKey(KeyEvent),
     DelegateNotification(Notification),
@@ -384,26 +384,24 @@ pub fn apply_composer_edit(app: &mut App, key: KeyEvent) -> bool {
 }
 
 fn recall_prompt(app: &mut App, older: bool) {
-    let prompts: Vec<String> = app
-        .detail
-        .as_ref()
-        .map(|detail| {
-            detail
-                .messages
-                .iter()
-                .filter(|message| message.role == rucher_protocol::MessageRole::User)
-                .map(|message| message.content.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    if prompts.is_empty() {
+    // Résolution par index : seul le contenu effectivement rappelé est cloné,
+    // jamais la liste complète des prompts utilisateur à chaque frappe.
+    let Some(detail) = app.detail.as_ref() else {
+        return;
+    };
+    let count = detail
+        .messages
+        .iter()
+        .filter(|message| message.role == rucher_protocol::MessageRole::User)
+        .count();
+    if count == 0 {
         return;
     }
     let next = match (app.composer.history_index, older) {
-        (None, true) => Some(prompts.len() - 1),
+        (None, true) => Some(count - 1),
         (Some(index), true) => Some(index.saturating_sub(1)),
         (Some(index), false) => {
-            if index + 1 < prompts.len() {
+            if index + 1 < count {
                 Some(index + 1)
             } else {
                 None
@@ -411,7 +409,17 @@ fn recall_prompt(app: &mut App, older: bool) {
         }
         (None, false) => None,
     };
-    app.composer.text = next.map(|index| prompts[index].clone()).unwrap_or_default();
+    let text = next
+        .and_then(|index| {
+            detail
+                .messages
+                .iter()
+                .filter(|message| message.role == rucher_protocol::MessageRole::User)
+                .nth(index)
+        })
+        .map(|message| message.content.clone())
+        .unwrap_or_default();
+    app.composer.text = text;
     app.composer.cursor = app.composer.text.len();
     app.composer.history_index = next;
     app.composer.scroll = 0;
@@ -465,10 +473,10 @@ fn reduce_overlay_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         },
         Overlay::Queue => match key.code {
             KeyCode::Esc => app.overlay = Overlay::None,
-            KeyCode::Up => app.queue_selected = app.queue_selected.saturating_sub(1),
+            KeyCode::Up => app.queue_state.selected = app.queue_state.selected.saturating_sub(1),
             KeyCode::Down => {
-                if app.queue_selected + 1 < app.queue.len() {
-                    app.queue_selected += 1;
+                if app.queue_state.selected + 1 < app.queue_state.turns.len() {
+                    app.queue_state.selected += 1;
                 }
             }
             _ => return vec![Effect::DelegateKey(key)],
@@ -568,13 +576,13 @@ fn reduce_overlay_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
         Overlay::TranscriptSearch => match key.code {
             KeyCode::Esc => app.overlay = Overlay::None,
             KeyCode::Backspace => {
-                app.transcript_search_input.pop();
+                app.transcript.search_input.pop();
             }
             KeyCode::Char(ch) if is_text_input(key.modifiers) => {
-                app.transcript_search_input.push(ch);
+                app.transcript.search_input.push(ch);
             }
             KeyCode::Enter => {
-                let query = app.transcript_search_input.trim().to_owned();
+                let query = app.transcript.search_input.trim().to_owned();
                 if query.is_empty() {
                     app.transcript.search = None;
                 } else {

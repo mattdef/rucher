@@ -1,12 +1,12 @@
 //! Provider ACP (capacités, catalogue de modèles, démarrage de session).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use rucher_protocol::{ModelInfo, ProviderCapabilities, ProviderInfo, RuntimeMode};
 use tokio::sync::mpsc;
 
+use crate::catalog_cache::CatalogCache;
 use crate::error::ProviderError;
 use crate::jsonrpc_stdio::spawn_jsonrpc;
 use crate::registry::ProviderConfig;
@@ -26,19 +26,251 @@ use super::{
 };
 
 #[derive(Debug, Clone, Copy)]
+enum BypassKind {
+    /// Aucun opt-in `FullAccess` par argument de démarrage.
+    None,
+    /// `--dangerously-skip-permissions` explicite (Antigravity, Claude).
+    DangerouslySkipPermissions,
+    /// Opt-ins Grok (`--always-approve`, `--yolo`, `--permission-mode …`).
+    GrokFullAccess,
+}
+
+/// Profil statique d'un flavor ACP : identité, capacités et particularités
+/// de construction (arguments par défaut, opt-in `FullAccess`, repli).
+#[derive(Debug, Clone, Copy)]
 pub(super) struct AcpProfile {
     flavor: AcpFlavor,
+    id: &'static str,
+    name: &'static str,
+    model_prefix: &'static str,
     resume: bool,
     dynamic_models: bool,
     permission_modes: &'static [RuntimeMode],
+    bypass_permission_modes: Option<&'static [RuntimeMode]>,
+    bypass: BypassKind,
     subagents: bool,
+    default_args: &'static [&'static str],
+    /// Programme de repli quand la résolution échoue (registre/descripteur).
+    fallback_program: &'static str,
+    /// Variable d'environnement forçant la méthode `authenticate`, le cas échéant.
+    auth_env_var: Option<&'static str>,
+    /// Renseigner `info.detail` avec la provenance résolue (`with_source`).
+    apply_source: bool,
+    /// DeepSeek uniquement : auto-patch compte Desktop en mode auto.
+    deepseek_auto_patch: bool,
 }
 
-#[derive(Default)]
-struct CatalogCache {
-    cwd: Option<PathBuf>,
-    fetched_at: Option<Instant>,
-    models: Vec<ModelInfo>,
+/// Table unique des profils ACP, consommée par tous les constructeurs.
+const ACP_PROFILES: &[AcpProfile] = &[
+    AcpProfile {
+        flavor: AcpFlavor::Generic,
+        id: "acp",
+        name: "ACP agent",
+        model_prefix: "acp",
+        resume: true,
+        dynamic_models: false,
+        permission_modes: DEFAULT_ACP_PERMISSION_MODES,
+        bypass_permission_modes: None,
+        bypass: BypassKind::None,
+        subagents: true,
+        default_args: &[],
+        fallback_program: "",
+        auth_env_var: None,
+        apply_source: false,
+        deepseek_auto_patch: false,
+    },
+    AcpProfile {
+        flavor: AcpFlavor::Vibe,
+        id: "vibe",
+        name: "Mistral Vibe",
+        model_prefix: "vibe",
+        resume: true,
+        dynamic_models: true,
+        permission_modes: DEFAULT_ACP_PERMISSION_MODES,
+        bypass_permission_modes: None,
+        bypass: BypassKind::None,
+        subagents: true,
+        default_args: &[],
+        fallback_program: "vibe-acp",
+        auth_env_var: None,
+        apply_source: false,
+        deepseek_auto_patch: false,
+    },
+    AcpProfile {
+        flavor: AcpFlavor::OpenCode,
+        id: "opencode",
+        name: "OpenCode",
+        model_prefix: "opencode",
+        resume: true,
+        dynamic_models: true,
+        permission_modes: DEFAULT_ACP_PERMISSION_MODES,
+        bypass_permission_modes: None,
+        bypass: BypassKind::None,
+        subagents: true,
+        default_args: &["acp"],
+        fallback_program: "opencode",
+        auth_env_var: None,
+        apply_source: false,
+        deepseek_auto_patch: false,
+    },
+    AcpProfile {
+        flavor: AcpFlavor::Antigravity,
+        id: "antigravity",
+        name: "Google Antigravity",
+        model_prefix: "antigravity",
+        resume: true,
+        dynamic_models: true,
+        permission_modes: ANTIGRAVITY_PERMISSION_MODES,
+        bypass_permission_modes: Some(ANTIGRAVITY_BYPASS_PERMISSION_MODES),
+        bypass: BypassKind::DangerouslySkipPermissions,
+        subagents: false,
+        default_args: &["acp"],
+        fallback_program: "agy",
+        auth_env_var: Some("RUCHER_ANTIGRAVITY_AUTH_METHOD"),
+        apply_source: true,
+        deepseek_auto_patch: false,
+    },
+    AcpProfile {
+        flavor: AcpFlavor::Claude,
+        id: "claude",
+        name: "Claude CLI",
+        model_prefix: "claude",
+        resume: true,
+        dynamic_models: true,
+        permission_modes: CLAUDE_PERMISSION_MODES,
+        bypass_permission_modes: Some(CLAUDE_BYPASS_PERMISSION_MODES),
+        bypass: BypassKind::DangerouslySkipPermissions,
+        subagents: true,
+        default_args: &[],
+        fallback_program: "claude-agent-acp",
+        auth_env_var: None,
+        apply_source: true,
+        deepseek_auto_patch: false,
+    },
+    AcpProfile {
+        flavor: AcpFlavor::DeepSeek,
+        id: "deepseek",
+        name: "DeepSeek Harness",
+        model_prefix: "deepseek",
+        resume: true,
+        dynamic_models: true,
+        permission_modes: DEEPSEEK_PERMISSION_MODES,
+        bypass_permission_modes: None,
+        bypass: BypassKind::None,
+        subagents: false,
+        default_args: &["--profile", "acp"],
+        fallback_program: "dsh",
+        auth_env_var: None,
+        apply_source: true,
+        deepseek_auto_patch: true,
+    },
+    AcpProfile {
+        flavor: AcpFlavor::Grok,
+        id: "grok",
+        name: "Grok Build",
+        model_prefix: "grok",
+        resume: true,
+        dynamic_models: true,
+        permission_modes: GROK_PERMISSION_MODES,
+        bypass_permission_modes: Some(GROK_BYPASS_PERMISSION_MODES),
+        bypass: BypassKind::GrokFullAccess,
+        subagents: false,
+        default_args: &["agent", "stdio"],
+        fallback_program: "grok",
+        auth_env_var: Some("RUCHER_GROK_AUTH_METHOD"),
+        apply_source: true,
+        deepseek_auto_patch: false,
+    },
+    AcpProfile {
+        flavor: AcpFlavor::Kimi,
+        id: "kimi",
+        name: "Kimi Code",
+        model_prefix: "kimi",
+        resume: true,
+        dynamic_models: true,
+        permission_modes: KIMI_PERMISSION_MODES,
+        bypass_permission_modes: None,
+        bypass: BypassKind::None,
+        subagents: false,
+        default_args: &["acp"],
+        fallback_program: "kimi",
+        auth_env_var: None,
+        apply_source: true,
+        deepseek_auto_patch: false,
+    },
+    AcpProfile {
+        flavor: AcpFlavor::Muse,
+        id: "muse",
+        name: "Muse Code",
+        model_prefix: "muse",
+        resume: true,
+        dynamic_models: true,
+        permission_modes: MUSE_PERMISSION_MODES,
+        bypass_permission_modes: None,
+        bypass: BypassKind::None,
+        subagents: false,
+        default_args: &["acp"],
+        fallback_program: "muse",
+        auth_env_var: None,
+        apply_source: true,
+        deepseek_auto_patch: false,
+    },
+    AcpProfile {
+        flavor: AcpFlavor::Copilot,
+        id: "copilot",
+        name: "GitHub Copilot",
+        model_prefix: "copilot",
+        resume: true,
+        dynamic_models: true,
+        permission_modes: COPILOT_PERMISSION_MODES,
+        bypass_permission_modes: None,
+        bypass: BypassKind::None,
+        subagents: false,
+        default_args: &["--acp", "--stdio"],
+        fallback_program: "copilot",
+        auth_env_var: None,
+        apply_source: true,
+        deepseek_auto_patch: false,
+    },
+    AcpProfile {
+        flavor: AcpFlavor::Zcode,
+        id: "zcode",
+        name: "Z.ai ZCode",
+        model_prefix: "zcode",
+        resume: true,
+        dynamic_models: true,
+        permission_modes: ZCODE_PERMISSION_MODES,
+        bypass_permission_modes: None,
+        bypass: BypassKind::None,
+        subagents: false,
+        default_args: &[],
+        fallback_program: "zcode-acp-server",
+        auth_env_var: Some("RUCHER_ZCODE_AUTH_METHOD"),
+        apply_source: true,
+        deepseek_auto_patch: false,
+    },
+];
+
+fn acp_profile(flavor: AcpFlavor) -> &'static AcpProfile {
+    ACP_PROFILES
+        .iter()
+        .find(|profile| profile.flavor == flavor)
+        .expect("profil ACP pour le flavor")
+}
+
+fn acp_profile_by_id(id: &str) -> Option<&'static AcpProfile> {
+    ACP_PROFILES.iter().find(|profile| profile.id == id)
+}
+
+/// Opt-in explicite `FullAccess` dans les arguments finaux, selon le profil.
+fn bypass_enabled(profile: &AcpProfile, args: &[String]) -> bool {
+    match profile.bypass {
+        BypassKind::None => false,
+        BypassKind::DangerouslySkipPermissions => args
+            .iter()
+            .any(|arg| arg == "--dangerously-skip-permissions"),
+        BypassKind::GrokFullAccess => grok_args_enable_full_access(args),
+    }
 }
 
 /// Provider ACP générique lancé via une commande configurée.
@@ -56,368 +288,81 @@ pub struct AcpProvider {
 }
 
 impl AcpProvider {
+    /// Provider ACP générique (reprise activée, catalogue statique).
     pub fn new(command: impl Into<String>, args: Vec<String>) -> Self {
-        Self::with_profile(
-            AcpProfile {
-                flavor: AcpFlavor::Generic,
-                resume: true,
-                dynamic_models: false,
-                permission_modes: DEFAULT_ACP_PERMISSION_MODES,
-                subagents: true,
-            },
-            "acp",
-            "ACP agent",
-            "acp",
-            command,
-            args,
-            Vec::new(),
-        )
+        Self::with_profile(acp_profile(AcpFlavor::Generic), command.into(), args)
     }
 
-    /// Provider Mistral Vibe (`vibe-acp`), avec reprise `session/load` (Vibe >= 3).
+    /// Provider Mistral Vibe (`vibe-acp`), avec reprise `session/load`
+    /// (Vibe >= 3) et catalogue dynamique. Aucun argument par défaut.
     pub fn vibe(command: impl Into<String>, args: Vec<String>) -> Self {
-        Self::with_profile(
-            AcpProfile {
-                flavor: AcpFlavor::Vibe,
-                resume: true,
-                dynamic_models: true,
-                permission_modes: DEFAULT_ACP_PERMISSION_MODES,
-                subagents: true,
-            },
-            "vibe",
-            "Mistral Vibe",
-            "vibe",
-            command,
-            args,
-            Vec::new(),
-        )
+        Self::with_profile(acp_profile(AcpFlavor::Vibe), command.into(), args)
     }
 
-    /// Provider OpenCode (`opencode acp`), avec reprise `session/load` et catalogue dynamique.
-    pub fn opencode(command: impl Into<String>, mut args: Vec<String>) -> Self {
-        if args.is_empty() {
-            args.push("acp".to_owned());
-        }
-        Self::with_profile(
-            AcpProfile {
-                flavor: AcpFlavor::OpenCode,
-                resume: true,
-                dynamic_models: true,
-                permission_modes: DEFAULT_ACP_PERMISSION_MODES,
-                subagents: true,
-            },
-            "opencode",
-            "OpenCode",
-            "opencode",
-            command,
-            args,
-            Vec::new(),
-        )
+    /// Provider OpenCode (`opencode acp`), avec reprise `session/load` et
+    /// catalogue dynamique. `args` vide → `["acp"]`.
+    pub fn opencode(command: impl Into<String>, args: Vec<String>) -> Self {
+        Self::with_profile(acp_profile(AcpFlavor::OpenCode), command.into(), args)
     }
 
     /// Provider Google Antigravity (`agy acp`).
     ///
-    /// `args` vide → `["acp"]` ; un `args` explicite remplace le défaut (il doit
-    /// commencer par `"acp"`, ex. `["acp", "--sandbox"]`).
-    ///
-    /// Modes exposés en repli sûr : `ReadOnly` → `plan`, `AutoAcceptEdits` →
-    /// `accept-edits`, `Auto` → `auto` sinon `default` (approbations conservées).
-    /// `FullAccess` n'est proposé que si `--dangerously-skip-permissions` figure
-    /// explicitement dans `args`.
-    ///
-    /// `AGY_CLI_DISABLE_AUTO_UPDATE=true` est posé sur les processus `agy`
-    /// (sauf si la variable est déjà définie dans l'environnement du serveur).
-    pub fn antigravity(command: impl Into<String>, mut args: Vec<String>) -> Self {
-        if args.is_empty() {
-            args.push("acp".to_owned());
-        }
-        let bypass_permissions = args
-            .iter()
-            .any(|arg| arg == "--dangerously-skip-permissions");
-        let profile = AcpProfile {
-            flavor: AcpFlavor::Antigravity,
-            resume: true,
-            dynamic_models: true,
-            permission_modes: if bypass_permissions {
-                ANTIGRAVITY_BYPASS_PERMISSION_MODES
-            } else {
-                ANTIGRAVITY_PERMISSION_MODES
-            },
-            subagents: false,
-        };
-        let mut provider = Self::with_profile(
-            profile,
-            "antigravity",
-            "Google Antigravity",
-            "antigravity",
-            command,
-            args,
-            Vec::new(),
-        );
-        if std::env::var_os(AGY_DISABLE_AUTO_UPDATE_ENV).is_none() {
-            provider
-                .extra_env
-                .push((AGY_DISABLE_AUTO_UPDATE_ENV.to_owned(), "true".to_owned()));
-        }
-        provider
+    /// `args` vide → `["acp"]` ; un `args` explicite remplace le défaut.
+    /// `FullAccess` n'est proposé que si `--dangerously-skip-permissions`
+    /// figure explicitement dans `args`. `AGY_CLI_DISABLE_AUTO_UPDATE=true`
+    /// est posé sur les processus `agy` (sauf si la variable est déjà
+    /// définie dans l'environnement du serveur).
+    pub fn antigravity(command: impl Into<String>, args: Vec<String>) -> Self {
+        Self::with_profile(acp_profile(AcpFlavor::Antigravity), command.into(), args)
     }
 
     /// Provider Claude CLI (`claude-agent-acp`, adaptateur ACP officiel
-    /// `@agentclientprotocol/claude-agent-acp`).
-    ///
-    /// Claude Code CLI n'a pas de mode ACP natif : l'adaptateur externe parle
-    /// ACP à Rucher. Aucun argument par défaut n'est ajouté.
-    ///
-    /// Modes exposés en repli sûr : `ReadOnly` → `plan`, `AutoAcceptEdits` →
-    /// `acceptEdits`, `Auto` → `default`. `FullAccess` n'est proposé que si
-    /// `--dangerously-skip-permissions` figure explicitement dans `args`
-    /// (même logique de repli sûr qu'Antigravity : le flag process reste
-    /// l'opt-in, jamais un repli permissif silencieux).
+    /// `@agentclientprotocol/claude-agent-acp`). Aucun argument par défaut ;
+    /// `FullAccess` seulement si `--dangerously-skip-permissions` est explicite.
     pub fn claude(command: impl Into<String>, args: Vec<String>) -> Self {
-        let bypass_permissions = args
-            .iter()
-            .any(|arg| arg == "--dangerously-skip-permissions");
-        Self::with_profile(
-            AcpProfile {
-                flavor: AcpFlavor::Claude,
-                resume: true,
-                dynamic_models: true,
-                permission_modes: if bypass_permissions {
-                    CLAUDE_BYPASS_PERMISSION_MODES
-                } else {
-                    CLAUDE_PERMISSION_MODES
-                },
-                subagents: true,
-            },
-            "claude",
-            "Claude CLI",
-            "claude",
-            command,
-            args,
-            Vec::new(),
-        )
+        Self::with_profile(acp_profile(AcpFlavor::Claude), command.into(), args)
     }
 
-    /// Provider DeepSeek Harness (`dsh --profile acp`, harnais officiel
-    /// DeepSeek, package npm `@deepseek-ai/dsh`).
+    /// Provider DeepSeek Harness (`dsh --profile acp`).
     ///
     /// `args` vide → `["--profile", "acp"]` ; un `args` explicite remplace le
-    /// défaut et est utilisé tel quel.
-    ///
-    /// Particularités du profil ACP officiel :
-    /// - pas de modes ACP (`configOptions` sans `mode`) : seul `Auto` est
-    ///   exposé, les approbations passent par outil
-    ///   (`session/request_permission`, `allow_once`/`reject_once`) ;
-    /// - authentification gérée par le harnais (`authMethods: []` :
-    ///   `DEEPSEEK_API_KEY` ou store `$DSH_HOME/.credentials.yaml`), jamais
-    ///   par un `authenticate` inventé par Rucher ;
-    /// - reprise par `session/resume` (sans replay d'historique), pas de
-    ///   `session/load` ; `session/close` est annoncé et utilisé au shutdown ;
-    /// - catalogue dynamique nécessaire : modèles groupés par provider
-    ///   (valeurs opaques JSON conservées comme ids) et variants
-    ///   `reasoning_effort` (valeur `""` = défaut provider, ignorée).
-    ///
-    /// Le profil ACP officiel n'émet pas `subagent_update` : `subagents: false`.
-    pub fn deepseek(command: impl Into<String>, mut args: Vec<String>) -> Self {
-        if args.is_empty() {
-            args = vec!["--profile".to_owned(), "acp".to_owned()];
-        }
-        Self::with_profile(
-            AcpProfile {
-                flavor: AcpFlavor::DeepSeek,
-                resume: true,
-                dynamic_models: true,
-                permission_modes: DEEPSEEK_PERMISSION_MODES,
-                subagents: false,
-            },
-            "deepseek",
-            "DeepSeek Harness",
-            "deepseek",
-            command,
-            args,
-            Vec::new(),
-        )
+    /// défaut et est utilisé tel quel. Seul `Auto` est exposé (pas de mode
+    /// ACP) et la reprise passe par `session/resume`, pas `session/load`.
+    pub fn deepseek(command: impl Into<String>, args: Vec<String>) -> Self {
+        Self::with_profile(acp_profile(AcpFlavor::DeepSeek), command.into(), args)
     }
 
     /// Provider Grok Build (`grok agent stdio`, xAI).
     ///
-    /// `args` vide → `["agent", "stdio"]` ; un `args` explicite remplace tout
-    /// le défaut (les options `--model`, `--always-approve`/`--yolo`,
-    /// `--permission-mode` se placent après `agent` et avant `stdio`).
-    ///
-    /// Modes exposés en repli sûr : `ReadOnly` → `plan` (exigé),
-    /// `AutoAcceptEdits` → `acceptEdits` (repli `default`/`agent`),
-    /// `Auto` → `default` (repli `ask`/`agent`). `FullAccess` n'est proposé
-    /// que si les args contiennent `--always-approve`, `--yolo` ou
-    /// `--permission-mode=bypassPermissions` (ou la paire `--permission-mode
-    /// bypassPermissions`) : le flag process reste l'opt-in.
-    ///
-    /// L'authentification ACP est obligatoire avant `session/new` : Rucher
-    /// appelle `authenticate` avec `_meta.headless` (méthode forcée via
-    /// `with_auth_method`/`RUCHER_GROK_AUTH_METHOD`, sinon `xai.api_key` si
-    /// `XAI_API_KEY` est définie et annoncée, sinon `cached_token`).
-    pub fn grok(command: impl Into<String>, mut args: Vec<String>) -> Self {
-        if args.is_empty() {
-            args = vec!["agent".to_owned(), "stdio".to_owned()];
-        }
-        let bypass_permissions = grok_args_enable_full_access(&args);
-        Self::with_profile(
-            AcpProfile {
-                flavor: AcpFlavor::Grok,
-                resume: true,
-                dynamic_models: true,
-                permission_modes: if bypass_permissions {
-                    GROK_BYPASS_PERMISSION_MODES
-                } else {
-                    GROK_PERMISSION_MODES
-                },
-                subagents: false,
-            },
-            "grok",
-            "Grok Build",
-            "grok",
-            command,
-            args,
-            Vec::new(),
-        )
+    /// `args` vide → `["agent", "stdio"]`. `FullAccess` seulement si les args
+    /// contiennent `--always-approve`, `--yolo` ou `--permission-mode`
+    /// `bypassPermissions`.
+    pub fn grok(command: impl Into<String>, args: Vec<String>) -> Self {
+        Self::with_profile(acp_profile(AcpFlavor::Grok), command.into(), args)
     }
 
-    /// Provider Kimi Code (`kimi acp`, Moonshot).
-    ///
-    /// `args` vide → `["acp"]` ; un `args` explicite remplace le défaut.
-    ///
-    /// Modes exposés : `ReadOnly` → `plan` (exigé), `AutoAcceptEdits` →
-    /// `yolo` (repli `default`), `Auto` → `default` (repli sûr `plan`
-    /// averti), `FullAccess` → `auto` (repli `yolo`) — via l'option `mode`
-    /// des `configOptions` si présente, sinon `session/set_mode`.
-    ///
-    /// L'authentification est terminale (`kimi login`) : Rucher n'appelle
-    /// jamais `authenticate` pour sa méthode `login` (type `terminal`).
-    pub fn kimi(command: impl Into<String>, mut args: Vec<String>) -> Self {
-        if args.is_empty() {
-            args.push("acp".to_owned());
-        }
-        Self::with_profile(
-            AcpProfile {
-                flavor: AcpFlavor::Kimi,
-                resume: true,
-                dynamic_models: true,
-                permission_modes: KIMI_PERMISSION_MODES,
-                subagents: false,
-            },
-            "kimi",
-            "Kimi Code",
-            "kimi",
-            command,
-            args,
-            Vec::new(),
-        )
+    /// Provider Kimi Code (`kimi acp`, Moonshot). `args` vide → `["acp"]`.
+    /// L'authentification est terminale (`kimi login`) : jamais d'`authenticate`.
+    pub fn kimi(command: impl Into<String>, args: Vec<String>) -> Self {
+        Self::with_profile(acp_profile(AcpFlavor::Kimi), command.into(), args)
     }
 
-    /// Provider Muse Code (`muse acp`, Meta Platforms — produit Meta, pas Amazon).
-    ///
-    /// `args` vide → `["acp"]` ; un `args` explicite remplace le défaut
-    /// (options utiles après `acp` : `--trust-workspace`, `--model`,
-    /// `--no-session-log`, `--disable-request-user-input`, `-c KEY=VALUE` ;
-    /// les flags d'approbation `--yolo`/`--approval-mode` sont refusés côté
-    /// `muse acp`, l'approbation se choisit par mode de session).
-    ///
-    /// Muse n'a ni mode lecture seule/plan ni mode édition spécifique :
-    /// seuls `Auto` (`onRequest`, défaut Muse) et `FullAccess` (`allowAll`,
-    /// exigé — erreur explicite si le mode n'est pas proposé) sont exposés.
-    /// Pas de `session/close` forcé (non annoncé par l'agent).
-    ///
-    /// L'authentification est terminale (`muse login`) : aucune méthode
-    /// `authenticate` agent exploitable n'est appelée automatiquement.
-    pub fn muse(command: impl Into<String>, mut args: Vec<String>) -> Self {
-        if args.is_empty() {
-            args.push("acp".to_owned());
-        }
-        Self::with_profile(
-            AcpProfile {
-                flavor: AcpFlavor::Muse,
-                resume: true,
-                dynamic_models: true,
-                permission_modes: MUSE_PERMISSION_MODES,
-                subagents: false,
-            },
-            "muse",
-            "Muse Code",
-            "muse",
-            command,
-            args,
-            Vec::new(),
-        )
+    /// Provider Muse Code (`muse acp`, Meta Platforms). `args` vide →
+    /// `["acp"]`. Seuls `Auto` et `FullAccess` sont exposés.
+    pub fn muse(command: impl Into<String>, args: Vec<String>) -> Self {
+        Self::with_profile(acp_profile(AcpFlavor::Muse), command.into(), args)
     }
 
-    /// Provider GitHub Copilot CLI (`copilot --acp --stdio`).
-    ///
-    /// `args` vide → `["--acp", "--stdio"]` (`--stdio` explicite, conforme à
-    /// la doc ; `--acp --port` serait TCP et inutilisable ici) ; un `args`
-    /// explicite remplace le défaut.
-    ///
-    /// Pas de mode édition spécifique : `ReadOnly` → mode `#plan` exigé +
-    /// `allow_all = off`, `Auto` → mode `#agent` + `allow_all = off`,
-    /// `FullAccess` → mode `#agent` + `allow_all = on` (option requise,
-    /// erreur explicite si absente). Les identifiants de modes sont des URLs
-    /// ACP (`…/session-modes#plan|agent|autopilot`) ou leurs formes courtes.
-    ///
-    /// L'authentification passe par `copilot login` / variables d'env
-    /// (`COPILOT_GITHUB_TOKEN`…) : aucun `authenticate` automatique.
-    pub fn copilot(command: impl Into<String>, mut args: Vec<String>) -> Self {
-        if args.is_empty() {
-            args = vec!["--acp".to_owned(), "--stdio".to_owned()];
-        }
-        Self::with_profile(
-            AcpProfile {
-                flavor: AcpFlavor::Copilot,
-                resume: true,
-                dynamic_models: true,
-                permission_modes: COPILOT_PERMISSION_MODES,
-                subagents: false,
-            },
-            "copilot",
-            "GitHub Copilot",
-            "copilot",
-            command,
-            args,
-            Vec::new(),
-        )
+    /// Provider GitHub Copilot CLI (`copilot --acp --stdio`). `args` vide →
+    /// `["--acp", "--stdio"]`. Aucun `authenticate` automatique.
+    pub fn copilot(command: impl Into<String>, args: Vec<String>) -> Self {
+        Self::with_profile(acp_profile(AcpFlavor::Copilot), command.into(), args)
     }
 
     /// Provider Z.ai ZCode via le pont ACP communautaire `zcode-acp-server`.
-    ///
-    /// ZCode CLI n'a **pas** de mode ACP natif : le pont npm
-    /// `zcode-acp-server` (Node.js >= 24 requis) lance
-    /// `zcode app-server --stdio` en dessous et traduit vers ACP.
-    /// `args` par défaut **vides** (commande `zcode-acp-server` sans
-    /// argument) ; un `args` explicite est utilisé tel quel (alternative
-    /// manuelle : `command = "zcode-acp"`, `args = ["server"]`).
-    ///
-    /// Le pont auto-découvre le CLI ZCode (`ZCODE_BIN`, sinon `zcode` dans
-    /// le `PATH`, sinon le bundle Desktop) — Rucher ne résout que le pont.
-    ///
-    /// Modes : `ReadOnly` → `plan` exigé, `AutoAcceptEdits` → `edit` (repli
-    /// `build`), `Auto` → `build` (repli `guarded`), `FullAccess` → `yolo`
-    /// exigé (erreur explicite sinon ; `auto`, interne réservé, jamais
-    /// choisi). L'authentification du pont (`zcode-credentials`) est
-    /// vérifiée automatiquement après `initialize` si elle est annoncée.
+    /// `args` par défaut **vides** ; un `args` explicite est utilisé tel quel.
     pub fn zcode(command: impl Into<String>, args: Vec<String>) -> Self {
-        Self::with_profile(
-            AcpProfile {
-                flavor: AcpFlavor::Zcode,
-                resume: true,
-                dynamic_models: true,
-                permission_modes: ZCODE_PERMISSION_MODES,
-                subagents: false,
-            },
-            "zcode",
-            "Z.ai ZCode",
-            "zcode",
-            command,
-            args,
-            Vec::new(),
-        )
+        Self::with_profile(acp_profile(AcpFlavor::Zcode), command.into(), args)
     }
 
     /// Force la méthode `authenticate` ACP appelée après `initialize` (méthode
@@ -440,37 +385,51 @@ impl AcpProvider {
         self
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn with_profile(
-        profile: AcpProfile,
-        id: &str,
-        name: &str,
-        model_prefix: &str,
-        command: impl Into<String>,
-        args: Vec<String>,
-        extra_env: Vec<(String, String)>,
-    ) -> Self {
-        let command = command.into();
+    /// Constructeur générique unique : applique les arguments par défaut du
+    /// profil, choisit les modes de permission selon l'opt-in éventuel et
+    /// pose l'environnement additionnel propre au flavor (Antigravity).
+    fn with_profile(profile: &'static AcpProfile, command: String, args: Vec<String>) -> Self {
+        let mut args = args;
+        if args.is_empty() {
+            args = profile
+                .default_args
+                .iter()
+                .map(|arg| (*arg).to_owned())
+                .collect();
+        }
+        let permission_modes = if bypass_enabled(profile, &args) {
+            profile
+                .bypass_permission_modes
+                .unwrap_or(profile.permission_modes)
+        } else {
+            profile.permission_modes
+        };
         let available = command_exists(&command);
         let detail = (!available).then(|| format!("binaire introuvable: {command}"));
-        let default_model_id = format!("{model_prefix}-default");
+        let default_model_id = format!("{}-default", profile.model_prefix);
         let info = ProviderInfo {
-            id: id.to_owned(),
-            name: name.to_owned(),
+            id: profile.id.to_owned(),
+            name: profile.name.to_owned(),
             available,
             detail,
             capabilities: ProviderCapabilities {
                 models: vec![ModelInfo::new(
                     default_model_id.clone(),
-                    format!("{name} (défaut)"),
+                    format!("{} (défaut)", profile.name),
                 )],
                 resume: profile.resume,
-                permission_modes: profile.permission_modes.to_vec(),
+                permission_modes: permission_modes.to_vec(),
                 steering: false,
                 conversation_rollback: false,
                 subagents: profile.subagents,
             },
         };
+        let mut extra_env: Vec<(String, String)> = Vec::new();
+        if profile.flavor == AcpFlavor::Antigravity
+            && std::env::var_os(AGY_DISABLE_AUTO_UPDATE_ENV).is_none()
+        {
+            extra_env.push((AGY_DISABLE_AUTO_UPDATE_ENV.to_owned(), "true".to_owned()));
+        }
         Self {
             command,
             args,
@@ -489,6 +448,52 @@ impl AcpProvider {
     pub fn from_config(config: &ProviderConfig) -> Option<Self> {
         let command = config.command.clone()?;
         Some(Self::new(command, config.args.clone()))
+    }
+
+    /// Construit le provider d'un descripteur connu depuis sa configuration :
+    /// résolution du binaire (repli sur le programme par défaut du profil),
+    /// arguments par défaut du descripteur, particularités du profil
+    /// (auto-patch DeepSeek en mode auto uniquement, variable d'authentification,
+    /// provenance exposée ou non). Utilisé par les `build` des descripteurs ACP.
+    pub(crate) fn from_descriptor(
+        descriptor: &crate::descriptor::ProviderDescriptor,
+        config: &ProviderConfig,
+    ) -> Arc<dyn Provider> {
+        let profile =
+            acp_profile_by_id(descriptor.id).expect("descripteur ACP sans profil associé");
+        let configured = crate::registry::configured_command(config);
+        let resolved = (descriptor.resolve)(configured);
+        let program = match &resolved {
+            Ok(resolved) => resolved.program.clone(),
+            Err(_) => configured.unwrap_or(profile.fallback_program).to_owned(),
+        };
+        let mut args = if config.args.is_empty() {
+            descriptor
+                .default_args
+                .iter()
+                .map(|arg| (*arg).to_owned())
+                .collect()
+        } else {
+            config.args.clone()
+        };
+        // Mode auto uniquement : normalisation tolérante du `--patch`
+        // (compte Desktop connecté → overlay auto-patché sur
+        // `deepseek-account` ; `--patch` nu/vide réparé ou retiré pour ne
+        // pas planter `dsh`). Commande explicite : args inchangés.
+        if profile.deepseek_auto_patch && configured.is_none() {
+            let auto_patch = crate::binary::ensure_deepseek_account_patch();
+            args = crate::binary::normalize_deepseek_args(args, auto_patch.as_deref());
+        }
+        let mut provider = Self::with_profile(profile, program, args);
+        if let Some(auth_env_var) = profile.auth_env_var {
+            provider = provider.with_auth_method(std::env::var(auth_env_var).ok());
+        }
+        if profile.apply_source
+            && let Ok(resolved) = resolved
+        {
+            provider = provider.with_source(resolved.source);
+        }
+        Arc::new(provider)
     }
 }
 
@@ -571,17 +576,17 @@ impl Provider for AcpProvider {
                 }
             });
             let conn = spawn_jsonrpc(pipes.stdout, pipes.stdin);
-            let session = AcpSession::connect(
+            let session = AcpSession::connect(super::session::AcpConnectParams {
                 conn,
-                Some(supervisor),
+                supervisor: Some(supervisor),
                 events,
-                &params,
-                &default_model_id,
+                params: &params,
+                default_model_id: &default_model_id,
                 flavor,
-                auth_method.as_deref(),
+                auth_method: auth_method.as_deref(),
                 env_gemini_api_key,
                 image_capability,
-            )
+            })
             .await?;
             Ok(Box::new(session) as Box<dyn ProviderSession>)
         })
@@ -612,13 +617,8 @@ impl Provider for AcpProvider {
                 ));
             }
             let mut guard = catalog.lock().await;
-            if guard.cwd.as_ref() == Some(&cwd)
-                && guard
-                    .fetched_at
-                    .is_some_and(|at| at.elapsed() < CATALOG_TTL)
-                && !guard.models.is_empty()
-            {
-                return Ok(guard.models.clone());
+            if let Some(models) = guard.get(&cwd, CATALOG_TTL) {
+                return Ok(models);
             }
             let probe_timeout = match flavor {
                 AcpFlavor::Antigravity => ANTIGRAVITY_CATALOG_PROBE_TIMEOUT,
@@ -673,9 +673,7 @@ impl Provider for AcpProvider {
                 }
             }
             apply_image_capability(&mut models, *crate::lock_mutex(&image_capability));
-            guard.cwd = Some(cwd);
-            guard.fetched_at = Some(Instant::now());
-            guard.models = models.clone();
+            guard.put(cwd.clone(), models.clone());
             Ok(models)
         })
     }

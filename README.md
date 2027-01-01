@@ -74,6 +74,7 @@ cargo deny check               # licences, bans, sources et avis RustSec (deny.t
 cargo bench -p rucher-core --bench decide -- --quick
 cargo bench -p rucher-store --bench store -- --quick
 cargo bench -p rucher-tui --bench markdown -- --quick   # micro-benchmarks criterion
+cargo bench -p rucher-tui --bench render -- --quick     # rendu transcript complet (2000 messages, harnais render_bench)
 bash scripts/real-provider-smoke.sh   # sondes réelles installées (catalogues/handshakes)
 RUCHER_SMOKE_TURNS=1 bash scripts/real-provider-smoke.sh  # + tours LLM simples
 cargo run -p rucher -- --version
@@ -81,8 +82,13 @@ cargo run -p rucher -- --version
 
 Prérequis : Rust stable `1.99.1` (épinglé par `rust-toolchain.toml` et lu par la CI), `git` ; `gh` optionnel pour les PR.
 
+Performance : baseline et relevés avant/après optimisations (benches store/TUI,
+latence RPC sous flux, procédure RSS) dans [docs/PERF_BASELINE.md](docs/PERF_BASELINE.md) ;
+plan et décisions dans [docs/TODO_OPTIMIZATIONS.md](docs/TODO_OPTIMIZATIONS.md).
+
 ## État / limites connues
 
+- Version 0.4.5 : optimisations de performance et de mémoire (requêtes SQL ciblées, rendu TUI fenêtré, `ThreadState` allégé, trames WS pré-sérialisées) et refactor de maintenabilité (config unifiée, descripteurs providers, découpages de modules, erreurs partagées) — voir CHANGELOG.md et docs/PERF_BASELINE.md.
 - Version `0.4.4` : autocomplétion des mentions `@fichier` dans le composer de la TUI (menu filtré des fichiers du workspace, `Tab`/`Entrée` pour insérer `@chemin/relatif`, `Échap` pour fermer).
 - Version `0.4.3` : références de fichiers cliquables dans le transcript (`Ctrl+clic gauche` → panneau Fichiers), option `instructions_file` pour les agents spécialisés et correctif compte Desktop DeepSeek Harness (auto-patch `deepseek-account`).
 - Version `0.4.2` : détection du CLI bundlé DeepSeek Harness Desktop

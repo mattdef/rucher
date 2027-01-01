@@ -132,7 +132,7 @@ pub struct RowFileLink {
     pub target: FileLinkTarget,
 }
 
-/// Ligne visuelle produite par [`virtualize_rows`], avec les métadonnées
+/// Ligne visuelle produite par [`virtualize_rows_with_links`], avec les métadonnées
 /// nécessaires à la sélection et à la copie de texte.
 #[derive(Debug, Clone)]
 pub struct VirtualRow {
@@ -154,18 +154,13 @@ fn line_separator(rows_empty: bool) -> String {
     }
 }
 
-/// Découpe les lignes stylées en lignes visuelles de largeur `width` maximum.
+/// Découpe les lignes stylées en lignes visuelles de largeur `width` maximum,
+/// en propageant les [`FileLinkSpan`] du transcript sur les lignes visuelles :
+/// une plage wrappée est découpée par ligne visuelle et décalée de
+/// l'indentation de continuation (`cont_hang`).
 ///
 /// Préserve les styles, remplace les tabulations par 4 espaces et conserve une
 /// indentation (ou un filet latéral `│`/`▎`) sur les lignes de continuation.
-#[allow(dead_code)] // API historique conservée (tests et appelants sans liens).
-pub fn virtualize_rows(lines: &[Line<'static>], width: usize) -> Vec<VirtualRow> {
-    virtualize_rows_with_links(lines, &[], width)
-}
-
-/// Comme [`virtualize_rows`], en propageant les [`FileLinkSpan`] du transcript
-/// sur les lignes visuelles : une plage wrappée est découpée par ligne
-/// visuelle et décalée de l'indentation de continuation (`cont_hang`).
 pub fn virtualize_rows_with_links(
     lines: &[Line<'static>],
     links: &[FileLinkSpan],
@@ -180,139 +175,288 @@ pub fn virtualize_rows_with_links(
     }
     let mut rows: Vec<VirtualRow> = Vec::with_capacity(lines.len());
     for (line_index, line) in lines.iter().enumerate() {
-        let line_links = &links_by_line[line_index];
-        let mut chars: Vec<(char, Style)> = Vec::new();
-        for span in &line.spans {
-            for ch in span.content.chars() {
-                push_expanded(&mut chars, ch, span.style);
-            }
-        }
-        let widths: Vec<usize> = chars.iter().map(|(ch, _)| char_width(*ch)).collect();
-        let total: usize = widths.iter().sum();
-        if total <= width && !line.spans.iter().any(|s| s.content.contains('\t')) {
-            let file_links = line_links
-                .iter()
-                .filter_map(|link| {
-                    let start = usize::from(link.start).min(width);
-                    let end = usize::from(link.end).min(width);
-                    (end > start).then_some(RowFileLink {
-                        start: start.min(usize::from(u16::MAX)) as u16,
-                        end: end.min(usize::from(u16::MAX)) as u16,
-                        target: link.target.clone(),
-                    })
-                })
-                .collect();
-            rows.push(VirtualRow {
-                line: line.clone(),
-                prefix_cols: 0,
-                separator_before: line_separator(rows.is_empty()),
-                file_links,
-            });
-            continue;
-        }
-        if chars.is_empty() {
-            rows.push(VirtualRow {
-                line: Line::default(),
-                prefix_cols: 0,
-                separator_before: line_separator(rows.is_empty()),
-                file_links: Vec::new(),
-            });
-            continue;
-        }
+        materialize_line(
+            line,
+            &links_by_line[line_index],
+            width,
+            rows.is_empty(),
+            &mut rows,
+        );
+    }
+    rows
+}
 
-        let is_space: Vec<bool> = chars.iter().map(|(ch, _)| *ch == ' ').collect();
-        let lead_spaces = chars
-            .iter()
-            .take_while(|(ch, _)| *ch == ' ')
-            .count()
-            .min(10);
-        let mut cont_hang: Vec<(char, Style)> = Vec::new();
-        let rail_style = chars
-            .get(lead_spaces)
-            .map(|(_, style)| *style)
-            .unwrap_or(Style::default());
-        if matches!(chars.get(lead_spaces), Some(('│' | '▎' | '|', _)))
+/// Hauteur visuelle (nombre de lignes wrappées) d'une ligne logique, sans la
+/// matérialiser : utilisé par le fenêtrage pour les lignes hors écran.
+pub fn wrapped_line_height(line: &Line<'static>, width: usize) -> usize {
+    let width = width.max(1);
+    let mut total = 0usize;
+    let mut has_tab = false;
+    for span in &line.spans {
+        if span.content.contains('\t') {
+            has_tab = true;
+        }
+        for ch in span.content.chars() {
+            total += char_width(ch);
+        }
+    }
+    if total <= width && !has_tab {
+        return 1;
+    }
+    let mut chars: Vec<(char, Style)> = Vec::new();
+    for span in &line.spans {
+        for ch in span.content.chars() {
+            push_expanded(&mut chars, ch, span.style);
+        }
+    }
+    if chars.is_empty() {
+        return 1;
+    }
+    let widths: Vec<usize> = chars.iter().map(|(ch, _)| char_width(*ch)).collect();
+    let is_space: Vec<bool> = chars.iter().map(|(ch, _)| *ch == ' ').collect();
+    let lead_spaces = chars
+        .iter()
+        .take_while(|(ch, _)| *ch == ' ')
+        .count()
+        .min(10);
+    let cont_indent = continuation_indent(&chars, lead_spaces);
+    wrap_ranges(&widths, &is_space, width, cont_indent).len()
+}
+
+/// Indentation des lignes de continuation d'une ligne logique (même calcul
+/// que la matérialisation : filet latéral répété ou indentation alignée).
+fn continuation_indent(chars: &[(char, Style)], lead_spaces: usize) -> usize {
+    let mut cont_hang: Vec<(char, Style)> = Vec::new();
+    let rail_style = chars
+        .get(lead_spaces)
+        .map(|(_, style)| *style)
+        .unwrap_or_default();
+    if matches!(chars.get(lead_spaces), Some(('│' | '▎' | '|', _)))
+        && chars.get(lead_spaces + 1).is_some_and(|(ch, _)| *ch == ' ')
+    {
+        for _ in 0..lead_spaces {
+            cont_hang.push((' ', rail_style));
+        }
+        let rail_ch = chars[lead_spaces].0;
+        cont_hang.push((rail_ch, rail_style));
+        cont_hang.push((' ', rail_style));
+    } else {
+        let bullet_extra = if matches!(chars.get(lead_spaces), Some(('•' | '-' | '*', _)))
             && chars.get(lead_spaces + 1).is_some_and(|(ch, _)| *ch == ' ')
         {
-            // Filet latéral répété sur chaque ligne de continuation.
-            for _ in 0..lead_spaces {
-                cont_hang.push((' ', rail_style));
-            }
-            let rail_ch = chars[lead_spaces].0;
-            cont_hang.push((rail_ch, rail_style));
-            cont_hang.push((' ', rail_style));
+            2
         } else {
-            let bullet_extra = if matches!(chars.get(lead_spaces), Some(('•' | '-' | '*', _)))
-                && chars.get(lead_spaces + 1).is_some_and(|(ch, _)| *ch == ' ')
-            {
-                2
-            } else {
-                0
-            };
-            let indent = (lead_spaces + bullet_extra).min(12);
-            cont_hang.extend(std::iter::repeat_n((' ', Style::default()), indent));
-        }
+            0
+        };
+        let indent = (lead_spaces + bullet_extra).min(12);
+        cont_hang.extend(std::iter::repeat_n((' ', Style::default()), indent));
+    }
+    cont_hang.iter().map(|(ch, _)| char_width(*ch)).sum()
+}
 
-        let cont_indent: usize = cont_hang.iter().map(|(ch, _)| char_width(*ch)).sum();
-        // Colonne de début de chaque caractère dans la ligne logique (les
-        // tabulations y sont déjà expansées en 4 espaces).
-        let mut col_starts: Vec<usize> = Vec::with_capacity(widths.len() + 1);
-        let mut acc = 0usize;
-        for w in &widths {
-            col_starts.push(acc);
-            acc += *w;
+/// Hauteur visuelle totale d'un jeu de lignes logiques, sans matérialiser
+/// aucune ligne visuelle.
+pub fn virtual_height(lines: &[Line<'static>], width: usize) -> usize {
+    lines
+        .iter()
+        .map(|line| wrapped_line_height(line, width))
+        .sum()
+}
+
+/// Ne matérialise que la fenêtre `[skip, skip+take)` des lignes visuelles :
+/// les lignes logiques entièrement avant la fenêtre ne sont que mesurées,
+/// celles après la fenêtre ne sont pas traitées. `first_overall` indique que
+/// la première ligne passée est aussi la première du document (séparateur
+/// de copie de la première ligne visuelle).
+pub fn virtualize_rows_window(
+    lines: &[Line<'static>],
+    links: &[FileLinkSpan],
+    width: usize,
+    skip: usize,
+    take: usize,
+    first_overall: bool,
+) -> Vec<VirtualRow> {
+    let width = width.max(1);
+    if take == 0 || lines.is_empty() {
+        return Vec::new();
+    }
+    let mut links_by_line: Vec<Vec<&FileLinkSpan>> = vec![Vec::new(); lines.len()];
+    for link in links {
+        if let Some(bucket) = links_by_line.get_mut(link.line) {
+            bucket.push(link);
         }
-        col_starts.push(acc);
-        let mut previous_end: Option<usize> = None;
-        for (index, (start, end)) in wrap_ranges(&widths, &is_space, width, cont_indent)
+    }
+    let mut rows: Vec<VirtualRow> = Vec::with_capacity(take.min(1024));
+    let mut seen_visual = 0usize;
+    for (line_index, line) in lines.iter().enumerate() {
+        if rows.len() >= take {
+            break;
+        }
+        let height = wrapped_line_height(line, width);
+        let line_start = seen_visual;
+        seen_visual += height;
+        if seen_visual <= skip {
+            continue;
+        }
+        let mut materialized: Vec<VirtualRow> = Vec::new();
+        materialize_line(
+            line,
+            &links_by_line[line_index],
+            width,
+            first_overall && line_index == 0,
+            &mut materialized,
+        );
+        let local_skip = skip.saturating_sub(line_start);
+        for row in materialized
             .into_iter()
-            .enumerate()
+            .skip(local_skip)
+            .take(take - rows.len())
         {
-            let mut row_chars = Vec::new();
-            if index > 0 {
-                row_chars.extend_from_slice(&cont_hang);
-            }
-            row_chars.extend_from_slice(&chars[start..end]);
-            let separator_before = if index == 0 {
-                line_separator(rows.is_empty())
-            } else {
-                let gap_start = previous_end.unwrap_or(start).min(start);
-                chars[gap_start..start].iter().map(|(ch, _)| *ch).collect()
-            };
-            previous_end = Some(end);
-            let hang = if index > 0 { cont_indent } else { 0 };
-            let seg_start_col = col_starts[start];
-            let seg_end_col = col_starts[end];
-            let file_links = line_links
-                .iter()
-                .filter_map(|link| {
-                    let overlap_start = usize::from(link.start).max(seg_start_col);
-                    let overlap_end = usize::from(link.end).min(seg_end_col);
-                    if overlap_end <= overlap_start {
-                        return None;
-                    }
-                    let visual_start = (overlap_start - seg_start_col + hang).min(width);
-                    let visual_end = (overlap_end - seg_start_col + hang).min(width);
-                    (visual_end > visual_start).then_some(RowFileLink {
-                        start: visual_start.min(usize::from(u16::MAX)) as u16,
-                        end: visual_end.min(usize::from(u16::MAX)) as u16,
-                        target: link.target.clone(),
-                    })
-                })
-                .collect();
-            rows.push(VirtualRow {
-                line: Line::from(coalesce(&row_chars)),
-                prefix_cols: if index > 0 {
-                    cont_indent.min(usize::from(u16::MAX)) as u16
-                } else {
-                    0
-                },
-                separator_before,
-                file_links,
-            });
+            rows.push(row);
         }
     }
     rows
+}
+
+fn materialize_line(
+    line: &Line<'static>,
+    line_links: &[&FileLinkSpan],
+    width: usize,
+    first_overall: bool,
+    out: &mut Vec<VirtualRow>,
+) {
+    let width = width.max(1);
+    let rows = out;
+    let mut chars: Vec<(char, Style)> = Vec::new();
+    for span in &line.spans {
+        for ch in span.content.chars() {
+            push_expanded(&mut chars, ch, span.style);
+        }
+    }
+    let widths: Vec<usize> = chars.iter().map(|(ch, _)| char_width(*ch)).collect();
+    let total: usize = widths.iter().sum();
+    if total <= width && !line.spans.iter().any(|s| s.content.contains('\t')) {
+        let file_links = line_links
+            .iter()
+            .filter_map(|link| {
+                let start = usize::from(link.start).min(width);
+                let end = usize::from(link.end).min(width);
+                (end > start).then_some(RowFileLink {
+                    start: start.min(usize::from(u16::MAX)) as u16,
+                    end: end.min(usize::from(u16::MAX)) as u16,
+                    target: link.target.clone(),
+                })
+            })
+            .collect();
+        rows.push(VirtualRow {
+            line: line.clone(),
+            prefix_cols: 0,
+            separator_before: line_separator(first_overall && rows.is_empty()),
+            file_links,
+        });
+        return;
+    }
+    if chars.is_empty() {
+        rows.push(VirtualRow {
+            line: Line::default(),
+            prefix_cols: 0,
+            separator_before: line_separator(first_overall && rows.is_empty()),
+            file_links: Vec::new(),
+        });
+        return;
+    }
+
+    let is_space: Vec<bool> = chars.iter().map(|(ch, _)| *ch == ' ').collect();
+    let lead_spaces = chars
+        .iter()
+        .take_while(|(ch, _)| *ch == ' ')
+        .count()
+        .min(10);
+    let mut cont_hang: Vec<(char, Style)> = Vec::new();
+    let rail_style = chars
+        .get(lead_spaces)
+        .map(|(_, style)| *style)
+        .unwrap_or_default();
+    if matches!(chars.get(lead_spaces), Some(('│' | '▎' | '|', _)))
+        && chars.get(lead_spaces + 1).is_some_and(|(ch, _)| *ch == ' ')
+    {
+        // Filet latéral répété sur chaque ligne de continuation.
+        for _ in 0..lead_spaces {
+            cont_hang.push((' ', rail_style));
+        }
+        let rail_ch = chars[lead_spaces].0;
+        cont_hang.push((rail_ch, rail_style));
+        cont_hang.push((' ', rail_style));
+    } else {
+        let bullet_extra = if matches!(chars.get(lead_spaces), Some(('•' | '-' | '*', _)))
+            && chars.get(lead_spaces + 1).is_some_and(|(ch, _)| *ch == ' ')
+        {
+            2
+        } else {
+            0
+        };
+        let indent = (lead_spaces + bullet_extra).min(12);
+        cont_hang.extend(std::iter::repeat_n((' ', Style::default()), indent));
+    }
+
+    let cont_indent: usize = cont_hang.iter().map(|(ch, _)| char_width(*ch)).sum();
+    // Colonne de début de chaque caractère dans la ligne logique (les
+    // tabulations y sont déjà expansées en 4 espaces).
+    let mut col_starts: Vec<usize> = Vec::with_capacity(widths.len() + 1);
+    let mut acc = 0usize;
+    for w in &widths {
+        col_starts.push(acc);
+        acc += *w;
+    }
+    col_starts.push(acc);
+    let mut previous_end: Option<usize> = None;
+    for (index, (start, end)) in wrap_ranges(&widths, &is_space, width, cont_indent)
+        .into_iter()
+        .enumerate()
+    {
+        let mut row_chars = Vec::new();
+        if index > 0 {
+            row_chars.extend_from_slice(&cont_hang);
+        }
+        row_chars.extend_from_slice(&chars[start..end]);
+        let separator_before = if index == 0 {
+            line_separator(first_overall && rows.is_empty())
+        } else {
+            let gap_start = previous_end.unwrap_or(start).min(start);
+            chars[gap_start..start].iter().map(|(ch, _)| *ch).collect()
+        };
+        previous_end = Some(end);
+        let hang = if index > 0 { cont_indent } else { 0 };
+        let seg_start_col = col_starts[start];
+        let seg_end_col = col_starts[end];
+        let file_links = line_links
+            .iter()
+            .filter_map(|link| {
+                let overlap_start = usize::from(link.start).max(seg_start_col);
+                let overlap_end = usize::from(link.end).min(seg_end_col);
+                if overlap_end <= overlap_start {
+                    return None;
+                }
+                let visual_start = (overlap_start - seg_start_col + hang).min(width);
+                let visual_end = (overlap_end - seg_start_col + hang).min(width);
+                (visual_end > visual_start).then_some(RowFileLink {
+                    start: visual_start.min(usize::from(u16::MAX)) as u16,
+                    end: visual_end.min(usize::from(u16::MAX)) as u16,
+                    target: link.target.clone(),
+                })
+            })
+            .collect();
+        rows.push(VirtualRow {
+            line: Line::from(coalesce(&row_chars)),
+            prefix_cols: if index > 0 {
+                cont_indent.min(usize::from(u16::MAX)) as u16
+            } else {
+                0
+            },
+            separator_before,
+            file_links,
+        });
+    }
 }
 
 /// Découpe les lignes stylées en lignes visuelles de largeur `width` maximum.
@@ -321,7 +465,7 @@ pub fn virtualize_rows_with_links(
 /// indentation (ou un filet latéral `│`/`▎`) sur les lignes de continuation.
 #[cfg(test)]
 pub fn virtualize(lines: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
-    virtualize_rows(lines, width)
+    virtualize_rows_with_links(lines, &[], width)
         .into_iter()
         .map(|row| row.line)
         .collect()
@@ -420,7 +564,7 @@ mod tests {
         let lines = vec![Line::from(
             "│ un message utilisateur assez long pour dépasser la largeur",
         )];
-        let rows = virtualize_rows(&lines, 24);
+        let rows = virtualize_rows_with_links(&lines, &[], 24);
         assert!(rows.len() > 1);
         assert_eq!(rows[0].prefix_cols, 0);
         assert_eq!(rows[0].separator_before, "");
@@ -431,7 +575,7 @@ mod tests {
 
         let mut with_next = lines;
         with_next.push(Line::from("ligne suivante"));
-        let rows = virtualize_rows(&with_next, 24);
+        let rows = virtualize_rows_with_links(&with_next, &[], 24);
         assert_eq!(rows.last().expect("ligne suivante").separator_before, "\n");
     }
 
@@ -476,6 +620,60 @@ mod tests {
     }
 
     #[test]
+    fn virtualize_rows_window_matches_full_virtualization() {
+        use crate::markdown::{FileLinkSpan, FileLinkTarget};
+
+        let lines = vec![
+            Line::from("Court."),
+            Line::from("│ un message utilisateur assez long pour dépasser la largeur du terminal"),
+            Line::from(""),
+            Line::from(
+                "• un élément de liste lui aussi suffisamment long pour passer sur deux lignes",
+            ),
+            Line::from("Voir src/lib.rs:12 pour le détail complète de ce fichier."),
+        ];
+        let text = "Voir src/lib.rs:12 pour le détail complète de ce fichier.";
+        let start = text.find("src/lib.rs").expect("chemin");
+        let links = vec![FileLinkSpan {
+            line: 4,
+            start: start as u16,
+            end: (start + "src/lib.rs:12".len()) as u16,
+            target: FileLinkTarget {
+                path: "src/lib.rs".to_owned(),
+                line: Some(12),
+            },
+        }];
+        let width = 24;
+        let full = virtualize_rows_with_links(&lines, &links, width);
+        assert_eq!(virtual_height(&lines, width), full.len());
+        let snapshot = |rows: &[VirtualRow]| {
+            rows.iter()
+                .map(|row| {
+                    (
+                        row.line.clone(),
+                        row.prefix_cols,
+                        row.separator_before.clone(),
+                        row.file_links.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for (skip, take) in [(0, 3), (2, 4), (5, 100), (full.len(), 5), (1, 0), (3, 1)] {
+            let window = virtualize_rows_window(&lines, &links, width, skip, take, true);
+            let end = (skip + take).min(full.len());
+            assert_eq!(
+                snapshot(&window),
+                snapshot(&full[skip.min(end)..end]),
+                "fenêtre [{skip}, {skip}+{take})"
+            );
+        }
+        // Sans être la première ligne du document, la fenêtre garde les
+        // séparateurs de copie des lignes suivantes.
+        let window = virtualize_rows_window(&lines, &links, width, 0, 2, false);
+        assert_eq!(window[0].separator_before, "\n");
+    }
+
+    #[test]
     fn wrapped_rows_reconstruct_text_without_continuation_rail() {
         use crate::selection::{
             CellPos, RenderedRow, RenderedTextArea, SelectionArea, TextSelection, selection_text,
@@ -484,7 +682,7 @@ mod tests {
 
         let source = "│ un message utilisateur assez long pour dépasser la largeur";
         let width = 24usize;
-        let rows: Vec<RenderedRow> = virtualize_rows(&[Line::from(source)], width)
+        let rows: Vec<RenderedRow> = virtualize_rows_with_links(&[Line::from(source)], &[], width)
             .into_iter()
             .map(|row| {
                 RenderedRow::from_line(&row.line, row.prefix_cols, row.separator_before.clone())

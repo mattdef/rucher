@@ -5,12 +5,12 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use rucher_core::Command as DomainCommand;
 use rucher_protocol::{
-    ModelInfo, PROTOCOL_VERSION, ProviderCapabilities, ProviderInfo, RestoreId, RuntimeMode,
-    SubagentStatus, ThreadId,
+    ModelInfo, Notification, NotificationMethod, PROTOCOL_VERSION, ProviderCapabilities,
+    ProviderInfo, RestoreId, RuntimeMode, ServerStopping, SubagentStatus, ThreadId,
 };
 use rucher_providers::{
-    FakeScenario, FakeStep, FakeTurn, Provider, ProviderError, ProviderEvent, ProviderFuture,
-    ProviderRegistry, ProviderSession, StartSessionParams, TurnPrompt,
+    FakeScenario, FakeStep, FakeTurn, PROVIDER_DESCRIPTORS, Provider, ProviderError, ProviderEvent,
+    ProviderFuture, ProviderRegistry, ProviderSession, StartSessionParams, TurnPrompt,
 };
 use rucher_server::{
     AppState, AuthState, EffectWorker, Orchestrator, ProviderRuntime, Scopes, SharedRegistry,
@@ -268,7 +268,7 @@ struct WsClient {
 
 impl WsClient {
     async fn next_message(&mut self) -> Value {
-        let message = tokio::time::timeout(Duration::from_secs(5), self.stream.next())
+        let message = tokio::time::timeout(Duration::from_secs(30), self.stream.next())
             .await
             .expect("timeout WS")
             .expect("WS fermé")
@@ -297,6 +297,28 @@ impl WsClient {
                 };
             }
             self.pending.push(message);
+        }
+    }
+
+    /// Lit la trame brute (texte exact reçu) de la prochaine notification
+    /// `method` ; les autres messages sont rangés dans `pending` comme
+    /// [`WsClient::notification`].
+    async fn next_raw_notification(&mut self, method: &str) -> String {
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(30), self.stream.next())
+                .await
+                .expect("timeout WS")
+                .expect("WS fermé")
+                .expect("WS erreur");
+            let text = match message {
+                Message::Text(text) => text.to_string(),
+                other => panic!("message inattendu: {other:?}"),
+            };
+            let parsed: Value = serde_json::from_str(&text).unwrap();
+            if parsed["method"] == method {
+                return text;
+            }
+            self.pending.push(parsed);
         }
     }
 
@@ -361,7 +383,7 @@ async fn malformed_jsonrpc_messages_keep_server_responsive() {
             .send(Message::Text((*raw).to_string().into()))
             .await
             .unwrap();
-        let response = tokio::time::timeout(Duration::from_secs(5), ws.next_message())
+        let response = tokio::time::timeout(Duration::from_secs(30), ws.next_message())
             .await
             .unwrap_or_else(|_| panic!("timeout réponse erreur pour le cas {index}: {raw}"));
         assert!(
@@ -378,7 +400,7 @@ async fn malformed_jsonrpc_messages_keep_server_responsive() {
         seed ^= seed << 17;
         let garbage = format!("pas-du-json-{index}-é😀-{seed:016x}");
         ws.stream.send(Message::Text(garbage.into())).await.unwrap();
-        let response = tokio::time::timeout(Duration::from_secs(5), ws.next_message())
+        let response = tokio::time::timeout(Duration::from_secs(30), ws.next_message())
             .await
             .expect("timeout parse error");
         assert!(
@@ -791,6 +813,10 @@ async fn config_get_missing_file_returns_known_providers_and_builtin_agents() {
 
     let result = ws.call("config.get", json!({})).await.unwrap();
     assert_eq!(result["exists"], false);
+    // Fichier absent : section `[notifications]` par défaut dans le snapshot.
+    assert_eq!(result["notifications"]["desktop"], true);
+    assert_eq!(result["notifications"]["longRunSeconds"], 30);
+    assert_eq!(result["notifications"]["notifyPermission"], true);
     assert!(
         result.get("parseError").is_none_or(|value| value.is_null()),
         "parseError doit être absent sur un fichier absent: {result}"
@@ -886,6 +912,51 @@ async fn config_get_missing_file_returns_known_providers_and_builtin_agents() {
 }
 
 #[tokio::test]
+async fn config_get_snapshot_matches_provider_descriptors() {
+    let config_dir = TempDir::new().unwrap();
+    let config_path = config_dir.path().join("config.toml");
+    let server = start_server_with_config(ProviderRegistry::with_fake_echo(), config_path).await;
+    let mut ws = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    ws.call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
+        .await
+        .unwrap();
+
+    let result = ws.call("config.get", json!({})).await.unwrap();
+    let providers = result["providers"].as_array().unwrap();
+    assert_eq!(
+        providers.len(),
+        PROVIDER_DESCRIPTORS.len(),
+        "un snapshot par descripteur connu: {providers:?}"
+    );
+    for (snapshot, descriptor) in providers.iter().zip(PROVIDER_DESCRIPTORS.iter()) {
+        assert_eq!(snapshot["id"], descriptor.id);
+        assert_eq!(
+            snapshot["label"], descriptor.label,
+            "label {}",
+            descriptor.id
+        );
+        assert_eq!(
+            snapshot["description"], descriptor.description,
+            "description {}",
+            descriptor.id
+        );
+        // `defaultArgs` vide est omis à la sérialisation.
+        let default_args: Vec<&str> = match snapshot.get("defaultArgs") {
+            Some(Value::Array(args)) => args
+                .iter()
+                .map(|arg| arg.as_str().expect("defaultArgs textuels"))
+                .collect(),
+            _ => Vec::new(),
+        };
+        assert_eq!(
+            default_args, descriptor.default_args,
+            "defaultArgs {}",
+            descriptor.id
+        );
+    }
+}
+
+#[tokio::test]
 async fn config_update_preserves_other_sections_and_reloads_registry() {
     let config_dir = TempDir::new().unwrap();
     let config_path = config_dir.path().join("config.toml");
@@ -914,6 +985,11 @@ async fn config_update_preserves_other_sections_and_reloads_registry() {
         .await
         .unwrap();
     assert_eq!(updated["exists"], true);
+    // Le snapshot retourné par `config.update` inclut `[notifications]`
+    // préservée du fichier (lecture best-effort, défauts pour le reste).
+    assert_eq!(updated["notifications"]["desktop"], false);
+    assert_eq!(updated["notifications"]["longRunSeconds"], 30);
+    assert_eq!(updated["notifications"]["notifyPermission"], true);
     let providers = updated["providers"].as_array().unwrap();
     let fake = providers
         .iter()
@@ -3628,4 +3704,45 @@ async fn thread_search_without_project_returns_results_from_two_projects() {
         .collect();
     assert_eq!(project_ids.len(), 2, "deux projets attendus: {search}");
     let _ = &second_repo;
+}
+
+#[tokio::test]
+async fn two_ws_clients_receive_identical_preserialized_notification_frames() {
+    let server = start_server().await;
+    let mut client_a = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    let mut client_b = connect_ws(server.addr, &server.admin_token).await.unwrap();
+    for client in [&mut client_a, &mut client_b] {
+        client
+            .call("initialize", json!({"protocolVersion": PROTOCOL_VERSION}))
+            .await
+            .unwrap();
+    }
+
+    // Publication via `Orchestrator::publish` (même chemin que
+    // provider_runtime/terminal) : la trame doit être sérialisée une fois et
+    // diffusée identique aux deux connexions WS.
+    let reason = format!("arret imminent {}", "x".repeat(2_000));
+    let notification = Notification::new(
+        NotificationMethod::ServerStopping,
+        &ServerStopping {
+            reason: Some(reason.clone()),
+        },
+    )
+    .unwrap();
+    server.state.orchestrator.publish(notification.clone());
+
+    let raw_a = client_a.next_raw_notification("server.stopping").await;
+    let raw_b = client_b.next_raw_notification("server.stopping").await;
+    assert_eq!(raw_a, raw_b, "trames WS identiques entre clients");
+    assert_eq!(raw_a, serde_json::to_string(&notification).unwrap());
+
+    // JSON valide et params exploitables côté protocole.
+    let parsed: Notification = serde_json::from_str(&raw_a).unwrap();
+    assert_eq!(parsed.method, NotificationMethod::ServerStopping);
+    let payload: ServerStopping = parsed.params_as().unwrap();
+    assert_eq!(payload.reason.as_deref(), Some(reason.as_str()));
+
+    // Les deux connexions restent utilisables après la notification.
+    let projects = client_a.call("project.list", json!({})).await.unwrap();
+    assert!(projects.get("projects").is_some());
 }

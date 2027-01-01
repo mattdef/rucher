@@ -1,7 +1,8 @@
 //! Client HTTP/1.1 minimal (timeout, taille bornée, chunked) pour la CLI locale.
 
-use std::error::Error;
 use std::time::Duration;
+
+use rucher_protocol::RucherError;
 
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -72,7 +73,7 @@ fn decode_chunked_body(mut body: &[u8]) -> Vec<u8> {
     decoded
 }
 
-async fn read_http_response(stream: &mut TcpStream) -> Result<Vec<u8>, Box<dyn Error>> {
+async fn read_http_response(stream: &mut TcpStream) -> Result<Vec<u8>, RucherError> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -90,11 +91,7 @@ async fn read_http_response(stream: &mut TcpStream) -> Result<Vec<u8>, Box<dyn E
     Ok(buffer)
 }
 
-async fn http_exchange(
-    addr: &str,
-    request: &str,
-    context: &str,
-) -> Result<Vec<u8>, Box<dyn Error>> {
+async fn http_exchange(addr: &str, request: &str, context: &str) -> Result<Vec<u8>, RucherError> {
     let exchange = async {
         let mut stream = TcpStream::connect(addr).await?;
         stream.write_all(request.as_bytes()).await?;
@@ -112,7 +109,7 @@ pub(super) async fn http_post_json(
     path: &str,
     bearer: Option<&str>,
     body: Option<&Value>,
-) -> Result<(u16, Value), Box<dyn Error>> {
+) -> Result<(u16, Value), RucherError> {
     let body_text = body.map(Value::to_string).unwrap_or_default();
     let mut request = format!(
         "POST {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
@@ -127,7 +124,7 @@ pub(super) async fn http_post_json(
     Ok(parse_http_response(&buffer))
 }
 
-pub(super) async fn http_get_json(addr: &str, path: &str) -> Result<(u16, Value), Box<dyn Error>> {
+pub(super) async fn http_get_json(addr: &str, path: &str) -> Result<(u16, Value), RucherError> {
     let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
     let buffer = http_exchange(addr, &request, path).await?;
     Ok(parse_http_response(&buffer))

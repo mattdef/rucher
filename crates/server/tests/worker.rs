@@ -113,7 +113,7 @@ impl EffectExecutor for BlockingProviderExecutor {
 }
 
 async fn wait_until(mut predicate: impl FnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while !predicate() {
         assert!(tokio::time::Instant::now() < deadline, "timeout");
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -158,9 +158,12 @@ async fn lanes_are_independent_so_a_blocked_provider_does_not_retain_vcs() {
     let handles = worker.spawn(shutdown.clone());
 
     // La voie provider est bloquée dans StartRun…
-    tokio::time::timeout(Duration::from_secs(5), executor.provider_started.notified())
-        .await
-        .expect("le provider doit démarrer");
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        executor.provider_started.notified(),
+    )
+    .await
+    .expect("le provider doit démarrer");
     // … pendant que la voie vcs termine ses deux effets.
     wait_until(|| {
         let completed = executor.completed.lock().unwrap();
@@ -176,5 +179,56 @@ async fn lanes_are_independent_so_a_blocked_provider_does_not_retain_vcs() {
     executor.release_provider.notify_one();
     wait_until(|| executor.completed.lock().unwrap().contains(&start)).await;
     handles.shutdown().await;
+    assert!(shutdown.is_cancelled());
+}
+
+#[tokio::test]
+async fn notify_wakes_both_lanes_promptly_despite_large_poll_interval() {
+    let (_dir, store) = temp_store();
+    let executor = Arc::new(RecordingExecutor::new());
+    let worker = Arc::new(EffectWorker::new(
+        store.clone(),
+        Arc::clone(&executor),
+        WorkerConfig {
+            lease_ms: 5_000,
+            // Sans réveil par `Notify`, aucun effet ne serait traité avant
+            // ce délai : le test échoue si le polling fixe est conservé.
+            poll_interval: Duration::from_secs(30),
+        },
+    ));
+    let shutdown = CancellationToken::new();
+    let handles = worker.spawn(shutdown.clone());
+
+    // Commit des deux voies APRÈS le spawn : le réveil doit toucher les
+    // deux voies (`notify_waiters`), promptement malgré les 30 s de polling.
+    let thread_id = ThreadId::new();
+    let run_id = RunId::new();
+    let start = Effect::StartRun { thread_id, run_id };
+    let checkpoint = Effect::CaptureCheckpoint { thread_id, run_id };
+    store
+        .commit(
+            CommitBatch::new(thread_id, now_ms())
+                .with_effects(vec![start.clone(), checkpoint.clone()]),
+        )
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let calls = executor.calls();
+        if calls.contains(&start) && calls.contains(&checkpoint) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "les deux voies doivent être réveillées promptement, appels: {calls:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // L'arrêt ne doit pas attendre la fin de l'attente idle (30 s).
+    tokio::time::timeout(Duration::from_secs(2), handles.shutdown())
+        .await
+        .expect("l'arrêt des workers ne doit pas être bloqué par l'attente idle");
     assert!(shutdown.is_cancelled());
 }

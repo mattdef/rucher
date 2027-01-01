@@ -4,10 +4,12 @@
 
 use std::io::{self, Write};
 
+use rucher_protocol::RucherError;
+
 /// Copie `text` dans le presse-papiers système.
-pub fn copy_text(text: &str) -> Result<(), String> {
+pub fn copy_text(text: &str) -> Result<(), RucherError> {
     if text.is_empty() {
-        return Err("texte vide".to_owned());
+        return Err(RucherError::msg("texte vide"));
     }
     let native =
         arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text.to_owned()));
@@ -19,7 +21,9 @@ pub fn copy_text(text: &str) -> Result<(), String> {
         .map(|err| err.to_string())
         .unwrap_or_else(|| "erreur inconnue".to_owned());
     write_osc52(text).map_err(|osc_error| {
-        format!("presse-papiers natif : {native_error} ; OSC 52 : {osc_error}")
+        RucherError::msg(format!(
+            "presse-papiers natif : {native_error} ; OSC 52 : {osc_error}"
+        ))
     })
 }
 
@@ -36,9 +40,9 @@ pub enum ClipboardPayload {
 }
 
 /// Lit le presse-papiers : image d'abord, sinon texte non vide, sinon vide.
-pub fn read() -> Result<ClipboardPayload, String> {
-    let mut clipboard =
-        arboard::Clipboard::new().map_err(|err| format!("presse-papiers indisponible : {err}"))?;
+pub fn read() -> Result<ClipboardPayload, RucherError> {
+    let mut clipboard = arboard::Clipboard::new()
+        .map_err(|err| RucherError::msg(format!("presse-papiers indisponible : {err}")))?;
     match clipboard.get_image() {
         Ok(image) => {
             return Ok(ClipboardPayload::Image {
@@ -48,13 +52,19 @@ pub fn read() -> Result<ClipboardPayload, String> {
             });
         }
         Err(arboard::Error::ContentNotAvailable) => {}
-        Err(err) => return Err(format!("lecture de l'image du presse-papiers : {err}")),
+        Err(err) => {
+            return Err(RucherError::msg(format!(
+                "lecture de l'image du presse-papiers : {err}"
+            )));
+        }
     }
     match clipboard.get_text() {
         Ok(text) if !text.is_empty() => Ok(ClipboardPayload::Text(text)),
         Ok(_) => Ok(ClipboardPayload::Empty),
         Err(arboard::Error::ContentNotAvailable) => Ok(ClipboardPayload::Empty),
-        Err(err) => Err(format!("lecture du presse-papiers : {err}")),
+        Err(err) => Err(RucherError::msg(format!(
+            "lecture du presse-papiers : {err}"
+        ))),
     }
 }
 

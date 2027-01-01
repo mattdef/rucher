@@ -10,6 +10,8 @@
 
 use std::path::{Path, PathBuf};
 
+use rucher_protocol::RucherError;
+
 /// Garde du writer non bloquant : à conserver vivant jusqu'à la fin du process.
 pub struct LogGuard {
     _worker: Option<tracing_appender::non_blocking::WorkerGuard>,
@@ -22,7 +24,10 @@ impl LogGuard {
 }
 
 /// Initialise les logs pour `rucher serve`.
-pub fn init_serve(log_file: Option<&Path>, log_level: Option<&str>) -> Result<LogGuard, String> {
+pub fn init_serve(
+    log_file: Option<&Path>,
+    log_level: Option<&str>,
+) -> Result<LogGuard, RucherError> {
     let filter = log_level
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -35,7 +40,7 @@ pub fn init_serve(log_file: Option<&Path>, log_level: Option<&str>) -> Result<Lo
 
 /// Initialise les logs pour les autres commandes uniquement si l'environnement
 /// demande explicitement un filtre ou un fichier de log.
-pub fn init_from_env() -> Result<LogGuard, String> {
+pub fn init_from_env() -> Result<LogGuard, RucherError> {
     let file = env_log_file();
     let filter = env_filter();
     if filter.is_none() && file.is_none() {
@@ -65,13 +70,13 @@ fn env_log_file() -> Option<PathBuf> {
 /// Filtre `tracing` avec garde-fou : les crates WebSocket (`tungstenite`,
 /// `tokio_tungstenite`) sont plafonnées à `warn` car leurs traces `debug/trace`
 /// peuvent inclure les en-têtes de handshake dont `Authorization: Bearer ...`.
-fn build_env_filter(filter: &str) -> Result<tracing_subscriber::EnvFilter, String> {
+fn build_env_filter(filter: &str) -> Result<tracing_subscriber::EnvFilter, RucherError> {
     let guarded = format!("{filter},tungstenite=warn,tokio_tungstenite=warn");
     tracing_subscriber::EnvFilter::try_new(&guarded)
-        .map_err(|err| format!("filtre de log invalide ({filter}): {err}"))
+        .map_err(|err| RucherError::msg(format!("filtre de log invalide ({filter}): {err}")))
 }
 
-fn init_writer(log_file: Option<&Path>, filter: &str) -> Result<LogGuard, String> {
+fn init_writer(log_file: Option<&Path>, filter: &str) -> Result<LogGuard, RucherError> {
     let filter = build_env_filter(filter)?;
     let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -81,10 +86,10 @@ fn init_writer(log_file: Option<&Path>, filter: &str) -> Result<LogGuard, String
         Some(path) => {
             let (dir, prefix) = split_log_path(path)?;
             std::fs::create_dir_all(&dir).map_err(|err| {
-                format!(
+                RucherError::msg(format!(
                     "création du répertoire de logs {} impossible: {err}",
                     dir.display()
-                )
+                ))
             })?;
             let appender = tracing_appender::rolling::RollingFileAppender::builder()
                 .rotation(tracing_appender::rolling::Rotation::DAILY)
@@ -92,16 +97,15 @@ fn init_writer(log_file: Option<&Path>, filter: &str) -> Result<LogGuard, String
                 .max_log_files(14)
                 .build(&dir)
                 .map_err(|err| {
-                    format!(
+                    RucherError::msg(format!(
                         "initialisation du fichier de logs {} impossible: {err}",
                         path.display()
-                    )
+                    ))
                 })?;
             let (writer, guard) = tracing_appender::non_blocking(appender);
-            builder
-                .with_writer(writer)
-                .try_init()
-                .map_err(|err| format!("initialisation des logs impossible: {err}"))?;
+            builder.with_writer(writer).try_init().map_err(|err| {
+                RucherError::msg(format!("initialisation des logs impossible: {err}"))
+            })?;
             Ok(LogGuard {
                 _worker: Some(guard),
             })
@@ -110,14 +114,16 @@ fn init_writer(log_file: Option<&Path>, filter: &str) -> Result<LogGuard, String
             builder
                 .with_writer(std::io::stderr)
                 .try_init()
-                .map_err(|err| format!("initialisation des logs impossible: {err}"))?;
+                .map_err(|err| {
+                    RucherError::msg(format!("initialisation des logs impossible: {err}"))
+                })?;
             Ok(LogGuard::none())
         }
     }
 }
 
 /// Sépare un chemin de log en `(répertoire, préfixe)` pour la rotation quotidienne.
-fn split_log_path(path: &Path) -> Result<(PathBuf, String), String> {
+fn split_log_path(path: &Path) -> Result<(PathBuf, String), RucherError> {
     let dir = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -127,7 +133,7 @@ fn split_log_path(path: &Path) -> Result<(PathBuf, String), String> {
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.trim().is_empty())
-        .ok_or_else(|| format!("chemin de log invalide: {}", path.display()))?;
+        .ok_or_else(|| RucherError::msg(format!("chemin de log invalide: {}", path.display())))?;
     Ok((dir, prefix.to_owned()))
 }
 

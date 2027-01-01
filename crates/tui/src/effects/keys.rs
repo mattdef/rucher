@@ -44,6 +44,7 @@ pub(super) async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
             mode: PaletteMode::Search,
             query: String::new(),
             selected: 0,
+            ..Default::default()
         };
         app.search_result = None;
         return;
@@ -73,7 +74,7 @@ pub(super) async fn handle_key(app: &mut App, key: KeyEvent, client: &Client) {
     }
     if app.keymap.matches(Action::Queue, key) {
         app.overlay = Overlay::Queue;
-        app.queue_selected = 0;
+        app.queue_state.selected = 0;
         return;
     }
     if app.keymap.matches(Action::MessageActions, key) {

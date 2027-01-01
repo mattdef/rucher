@@ -54,6 +54,12 @@ pub enum AuthError {
     RandomUnavailable,
 }
 
+impl From<AuthError> for rucher_protocol::RucherError {
+    fn from(err: AuthError) -> Self {
+        Self::Message(err.to_string())
+    }
+}
+
 /// Durée de vie d'un code de pairing : 5 minutes.
 pub const PAIRING_TTL_MS: i64 = 5 * 60 * 1_000;
 const REDEEM_WINDOW_MS: i64 = 60_000;

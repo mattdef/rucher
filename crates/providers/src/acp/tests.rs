@@ -3,8 +3,10 @@ use std::time::Duration;
 
 use rucher_protocol::{PermissionDecision, RunId, RuntimeMode, ThreadId};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
-use tokio::sync::mpsc;
+
+use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
 
 use super::AcpFlavor;
@@ -29,7 +31,8 @@ fn params(resume_id: Option<&str>) -> StartSessionParams {
 
 async fn read_json(lines: &mut BufReader<ReadHalf<DuplexStream>>) -> Value {
     let mut line = String::new();
-    timeout(Duration::from_secs(2), lines.read_line(&mut line))
+    // Garde-fou anti-blocage uniquement (l'agent de test répond en local).
+    timeout(Duration::from_secs(10), lines.read_line(&mut line))
         .await
         .expect("timeout lecture agent")
         .expect("read_line");
@@ -44,7 +47,8 @@ async fn write_json(writer: &mut WriteHalf<DuplexStream>, value: &Value) {
 }
 
 async fn next_event(rx: &mut mpsc::UnboundedReceiver<ProviderEvent>) -> ProviderEvent {
-    timeout(Duration::from_secs(3), rx.recv())
+    // Garde-fou anti-blocage uniquement.
+    timeout(Duration::from_secs(10), rx.recv())
         .await
         .expect("timeout événement ACP")
         .expect("canal fermé")
@@ -154,17 +158,17 @@ async fn fixture_streams_updates_tools_and_permission_request() {
     });
 
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &params(None),
-        "acp-default",
-        AcpFlavor::Generic,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &params(None),
+        default_model_id: "acp-default",
+        flavor: AcpFlavor::Generic,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .unwrap();
     session.send_turn(TurnPrompt::text("Salut")).await.unwrap();
@@ -286,17 +290,17 @@ async fn fixture_uses_session_load_when_resume_id_is_set() {
         assert_eq!(cancel["params"]["sessionId"], "sess-existante");
     });
     let (tx, _rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &params(Some("sess-existante")),
-        "acp-default",
-        AcpFlavor::Generic,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &params(Some("sess-existante")),
+        default_model_id: "acp-default",
+        flavor: AcpFlavor::Generic,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .unwrap();
     session.shutdown().await.unwrap();
@@ -356,17 +360,17 @@ async fn fixture_ignores_session_load_replay_notifications() {
     });
 
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &params(Some("sess-reprise")),
-        "acp-default",
-        AcpFlavor::Generic,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &params(Some("sess-reprise")),
+        default_model_id: "acp-default",
+        flavor: AcpFlavor::Generic,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .unwrap();
     assert!(
@@ -436,17 +440,17 @@ async fn fixture_falls_back_to_session_new_when_load_fails() {
         assert_eq!(cancel["params"]["sessionId"], "sess-new");
     });
     let (tx, _rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &params(Some("sess-old")),
-        "acp-default",
-        AcpFlavor::Generic,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &params(Some("sess-old")),
+        default_model_id: "acp-default",
+        flavor: AcpFlavor::Generic,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .expect("repli session/new");
     assert_eq!(session.resume_id().as_deref(), Some("sess-new"));
@@ -479,17 +483,17 @@ async fn fixture_connection_closed_mid_turn_emits_turn_failed() {
         // L'agent meurt sans répondre à session/prompt.
     });
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &params(None),
-        "acp-default",
-        AcpFlavor::Generic,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &params(None),
+        default_model_id: "acp-default",
+        flavor: AcpFlavor::Generic,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .unwrap();
     session.send_turn(TurnPrompt::text("Salut")).await.unwrap();
@@ -509,49 +513,71 @@ async fn fixture_connection_closed_mid_turn_emits_turn_failed() {
 
 #[tokio::test]
 async fn fixture_cancel_sends_session_cancel_and_suppresses_completion() {
+    // Barrières déterministes agent <-> test : aucun `sleep`, aucun délai
+    // utilisé comme preuve d'absence. Les timeouts ci-dessous ne sont que
+    // des garde-fous anti-blocage.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
+    let cancel_seen = Arc::new(Notify::new());
+    let release_late = Arc::new(Notify::new());
+    let late_sent = Arc::new(Notify::new());
     let (client_stream, mut agent_lines, mut agent_out) = split_duplex();
-    let agent = tokio::spawn(async move {
-        let init = read_json(&mut agent_lines).await;
-        write_json(
-            &mut agent_out,
-            &json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}),
-        )
-        .await;
-        let new = read_json(&mut agent_lines).await;
-        write_json(
-            &mut agent_out,
-            &json!({"jsonrpc":"2.0","id":new["id"],"result":{"sessionId":"sess-1"}}),
-        )
-        .await;
-        let _prompt = read_json(&mut agent_lines).await;
-        write_json(
-            &mut agent_out,
-            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"début"}}}}),
-        )
-        .await;
-        let cancel = read_json(&mut agent_lines).await;
-        assert_eq!(cancel["method"], "session/cancel");
-        assert_eq!(cancel["params"]["sessionId"], "sess-1");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        // Même si l'agent émettait un chunk tardif, la session annulée l'ignore.
-        write_json(
-            &mut agent_out,
-            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"tardif"}}}}),
-        )
-        .await;
+    let agent = tokio::spawn({
+        let cancel_seen = Arc::clone(&cancel_seen);
+        let release_late = Arc::clone(&release_late);
+        let late_sent = Arc::clone(&late_sent);
+        async move {
+            let init = read_json(&mut agent_lines).await;
+            write_json(
+                &mut agent_out,
+                &json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1}}),
+            )
+            .await;
+            let new = read_json(&mut agent_lines).await;
+            write_json(
+                &mut agent_out,
+                &json!({"jsonrpc":"2.0","id":new["id"],"result":{"sessionId":"sess-1"}}),
+            )
+            .await;
+            let prompt = read_json(&mut agent_lines).await;
+            write_json(
+                &mut agent_out,
+                &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"début"}}}}),
+            )
+            .await;
+            let cancel = read_json(&mut agent_lines).await;
+            assert_eq!(cancel["method"], "session/cancel");
+            assert_eq!(cancel["params"]["sessionId"], "sess-1");
+            cancel_seen.notify_one();
+            // Attend que le test ait confirmé la réception de `session/cancel`
+            // avant d'émettre quoi que ce soit d'autre.
+            release_late.notified().await;
+            // Même si l'agent émet un chunk tardif (puis répond au prompt),
+            // la session annulée doit ignorer les deux.
+            write_json(
+                &mut agent_out,
+                &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"tardif"}}}}),
+            )
+            .await;
+            write_json(
+                &mut agent_out,
+                &json!({"jsonrpc":"2.0","id":prompt["id"],"result":{}}),
+            )
+            .await;
+            late_sent.notify_one();
+        }
     });
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &params(None),
-        "acp-default",
-        AcpFlavor::Generic,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &params(None),
+        default_model_id: "acp-default",
+        flavor: AcpFlavor::Generic,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .unwrap();
     session.send_turn(TurnPrompt::text("Salut")).await.unwrap();
@@ -560,23 +586,41 @@ async fn fixture_cancel_sends_session_cancel_and_suppresses_completion() {
         ProviderEvent::TextDelta("début".to_owned())
     );
     session.cancel().await.unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(Some(event)) = timeout(Duration::from_millis(30), rx.recv()).await {
-            assert!(
-                !matches!(
-                    event,
-                    ProviderEvent::TurnCompleted { .. } | ProviderEvent::TurnFailed { .. }
-                ),
-                "aucun événement terminal ne doit être émis après cancel: {event:?}"
-            );
-            assert!(
-                !matches!(event, ProviderEvent::TextDelta(ref text) if text == "tardif"),
-                "les deltas tardifs doivent être ignorés après cancel"
-            );
+    timeout(HANG_GUARD, cancel_seen.notified())
+        .await
+        .expect("garde-fou : l'agent n'a pas reçu session/cancel");
+    // `cancel()` pose le drapeau d'annulation avant d'envoyer la
+    // notification : dès `cancel_seen`, tout update ultérieur est en
+    // régime supprimé. On libère alors le chunk tardif et la réponse au
+    // prompt, puis la fin de la tâche agent ferme le duplex (EOF ordonné
+    // après ces deux lignes).
+    release_late.notify_one();
+    timeout(HANG_GUARD, late_sent.notified())
+        .await
+        .expect("garde-fou : l'agent n'a pas émis le chunk tardif");
+    timeout(HANG_GUARD, agent)
+        .await
+        .expect("garde-fou : tâche agent bloquée")
+        .unwrap();
+    // L'EOF ordonné garantit que la boucle d'événements a drainé le chunk
+    // tardif avant d'émettre `Exited` (annulée, elle n'émet pas de
+    // `TurnFailed` terminal). Recevoir `Exited` prouve donc le traitement,
+    // sans aucun délai d'attente : tout événement reçu avant lui doit être
+    // absent de la liste interdite.
+    let mut exited = false;
+    while !exited {
+        let event = timeout(HANG_GUARD, rx.recv())
+            .await
+            .expect("garde-fou : Exited attendu après l'EOF de l'agent")
+            .expect("canal fermé avant Exited");
+        match event {
+            ProviderEvent::Exited { .. } => exited = true,
+            other => panic!(
+                "aucun événement ne doit être émis après cancel \
+                 (chunk tardif ignoré, aucun terminal) : {other:?}"
+            ),
         }
     }
-    agent.await.unwrap();
     session.shutdown().await.unwrap();
 }
 
@@ -1064,17 +1108,17 @@ async fn fixture_applies_model_variant_and_mode() {
     session_params.model_id = "prov/b".to_owned();
     session_params.model_variant = Some("max".to_owned());
     let (tx, _rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &session_params,
-        "acp-default",
-        AcpFlavor::Generic,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &session_params,
+        default_model_id: "acp-default",
+        flavor: AcpFlavor::Generic,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .unwrap();
     session.shutdown().await.unwrap();
@@ -1688,17 +1732,17 @@ async fn fixture_muse_applies_model_effort_and_on_request_mode() {
     session_params.model_variant = Some("high".to_owned());
     session_params.runtime_mode = RuntimeMode::Auto;
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &session_params,
-        "muse-default",
-        AcpFlavor::Muse,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &session_params,
+        default_model_id: "muse-default",
+        flavor: AcpFlavor::Muse,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .unwrap();
     assert_eq!(session.resume_id().as_deref(), Some("sess-muse"));
@@ -1745,17 +1789,17 @@ async fn fixture_muse_not_logged_in_error_is_actionable() {
         .await;
     });
     let (tx, _rx) = mpsc::unbounded_channel();
-    let error = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &muse_params(None),
-        "muse-default",
-        AcpFlavor::Muse,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let error = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &muse_params(None),
+        default_model_id: "muse-default",
+        flavor: AcpFlavor::Muse,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .err()
     .expect("erreur d'auth Muse actionnable");
@@ -1905,17 +1949,17 @@ async fn fixture_copilot_auto_turns_allow_all_off_then_agent_mode() {
     session_params.model_variant = Some("high".to_owned());
     session_params.runtime_mode = RuntimeMode::Auto;
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &session_params,
-        "copilot-default",
-        AcpFlavor::Copilot,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &session_params,
+        default_model_id: "copilot-default",
+        flavor: AcpFlavor::Copilot,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .unwrap();
     assert_eq!(session.resume_id().as_deref(), Some("sess-copilot"));
@@ -1996,17 +2040,17 @@ async fn fixture_copilot_full_access_turns_allow_all_on() {
     let mut session_params = copilot_params(None);
     session_params.runtime_mode = RuntimeMode::FullAccess;
     let (tx, _rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &session_params,
-        "copilot-default",
-        AcpFlavor::Copilot,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &session_params,
+        default_model_id: "copilot-default",
+        flavor: AcpFlavor::Copilot,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .unwrap();
     assert_eq!(session.resume_id().as_deref(), Some("sess-copilot-full"));
@@ -2190,17 +2234,17 @@ async fn fixture_zcode_authenticates_credentials_and_applies_config() {
     session_params.model_variant = Some("high".to_owned());
     session_params.runtime_mode = RuntimeMode::AutoAcceptEdits;
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &session_params,
-        "zcode-default",
-        AcpFlavor::Zcode,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &session_params,
+        default_model_id: "zcode-default",
+        flavor: AcpFlavor::Zcode,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .unwrap();
     assert_eq!(session.resume_id().as_deref(), Some("sess-zcode"));
@@ -2248,17 +2292,17 @@ async fn fixture_zcode_credentials_auth_failure_is_actionable() {
         .await;
     });
     let (tx, _rx) = mpsc::unbounded_channel();
-    let error = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &zcode_params(None),
-        "zcode-default",
-        AcpFlavor::Zcode,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let error = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &zcode_params(None),
+        default_model_id: "zcode-default",
+        flavor: AcpFlavor::Zcode,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .err()
     .expect("auth ZCode requise actionnable");
@@ -2312,17 +2356,17 @@ async fn fixture_claude_applies_accept_edits_mode() {
     session_params.model_id = "claude-default".to_owned();
     session_params.runtime_mode = RuntimeMode::AutoAcceptEdits;
     let (tx, _rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &session_params,
-        "claude-default",
-        AcpFlavor::Claude,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &session_params,
+        default_model_id: "claude-default",
+        flavor: AcpFlavor::Claude,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .unwrap();
     assert_eq!(session.resume_id().as_deref(), Some("sess-claude"));
@@ -2510,17 +2554,17 @@ async fn fixture_deepseek_configures_grouped_model_and_reasoning_effort() {
     session_params.model_variant = Some("high".to_owned());
     session_params.runtime_mode = RuntimeMode::Auto;
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &session_params,
-        "deepseek-default",
-        AcpFlavor::DeepSeek,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &session_params,
+        default_model_id: "deepseek-default",
+        flavor: AcpFlavor::DeepSeek,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .unwrap();
     assert_eq!(session.resume_id().as_deref(), Some("sess-dsh"));
@@ -2702,17 +2746,17 @@ async fn fixture_grok_authenticates_cached_token_headless_and_applies_config() {
     session_params.model_variant = Some("high".to_owned());
     session_params.runtime_mode = RuntimeMode::AutoAcceptEdits;
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &session_params,
-        "grok-default",
-        AcpFlavor::Grok,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &session_params,
+        default_model_id: "grok-default",
+        flavor: AcpFlavor::Grok,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .unwrap();
     assert_eq!(session.resume_id().as_deref(), Some("sess-grok"));
@@ -2885,17 +2929,17 @@ async fn fixture_kimi_skips_terminal_auth_and_applies_config_mode() {
     session_params.model_variant = Some("high".to_owned());
     session_params.runtime_mode = RuntimeMode::AutoAcceptEdits;
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &session_params,
-        "kimi-default",
-        AcpFlavor::Kimi,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &session_params,
+        default_model_id: "kimi-default",
+        flavor: AcpFlavor::Kimi,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .unwrap();
     assert_eq!(session.resume_id().as_deref(), Some("sess-kimi"));
@@ -2981,17 +3025,17 @@ async fn fixture_kimi_resume_applies_top_level_mode_via_set_mode() {
     let mut session_params = kimi_params(Some("sess-kimi-resume"));
     session_params.runtime_mode = RuntimeMode::Auto;
     let (tx, _rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &session_params,
-        "kimi-default",
-        AcpFlavor::Kimi,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &session_params,
+        default_model_id: "kimi-default",
+        flavor: AcpFlavor::Kimi,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .unwrap();
     assert_eq!(session.resume_id().as_deref(), Some("sess-kimi-resume"));
@@ -3490,17 +3534,17 @@ async fn fixture_antigravity_applies_model_thought_level_and_mode() {
     session_params.model_variant = Some("High".to_owned());
     session_params.runtime_mode = RuntimeMode::Auto;
     let (tx, _rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &session_params,
-        "antigravity-default",
-        AcpFlavor::Antigravity,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &session_params,
+        default_model_id: "antigravity-default",
+        flavor: AcpFlavor::Antigravity,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .unwrap();
     assert_eq!(session.resume_id().as_deref(), Some("sess-ag"));
@@ -3559,17 +3603,17 @@ async fn fixture_antigravity_auto_falls_back_to_default_when_unavailable() {
     let mut session_params = antigravity_params(None);
     session_params.runtime_mode = RuntimeMode::Auto;
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &session_params,
-        "antigravity-default",
-        AcpFlavor::Antigravity,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &session_params,
+        default_model_id: "antigravity-default",
+        flavor: AcpFlavor::Antigravity,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .unwrap();
     match next_event(&mut rx).await {
@@ -3608,17 +3652,17 @@ async fn fixture_antigravity_readonly_requires_plan() {
     let mut session_params = antigravity_params(None);
     session_params.runtime_mode = RuntimeMode::ReadOnly;
     let (tx, _rx) = mpsc::unbounded_channel();
-    let error = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &session_params,
-        "antigravity-default",
-        AcpFlavor::Antigravity,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let error = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &session_params,
+        default_model_id: "antigravity-default",
+        flavor: AcpFlavor::Antigravity,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .err()
     .expect("plan requis en lecture seule");
@@ -3663,17 +3707,17 @@ async fn fixture_antigravity_prefers_session_resume_without_replay() {
     session_params.model_variant = Some("High".to_owned());
     session_params.runtime_mode = RuntimeMode::Auto;
     let (tx, _rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &session_params,
-        "antigravity-default",
-        AcpFlavor::Antigravity,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &session_params,
+        default_model_id: "antigravity-default",
+        flavor: AcpFlavor::Antigravity,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .unwrap();
     assert_eq!(session.resume_id().as_deref(), Some("sess-ag-keep"));
@@ -3717,17 +3761,17 @@ async fn fixture_antigravity_load_missing_configoptions_keeps_resume_id() {
     session_params.model_variant = Some("High".to_owned());
     session_params.runtime_mode = RuntimeMode::Auto;
     let (tx, _rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &session_params,
-        "antigravity-default",
-        AcpFlavor::Antigravity,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &session_params,
+        default_model_id: "antigravity-default",
+        flavor: AcpFlavor::Antigravity,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .unwrap();
     assert_eq!(session.resume_id().as_deref(), Some("sess-ag-load"));
@@ -3763,17 +3807,17 @@ async fn fixture_antigravity_auth_required_is_actionable() {
         });
         let session_params = antigravity_params(resume_id);
         let (tx, _rx) = mpsc::unbounded_channel();
-        let error = AcpSession::connect(
-            connection(client_stream),
-            None,
-            tx,
-            &session_params,
-            "antigravity-default",
-            AcpFlavor::Antigravity,
-            None,
-            false,
-            std::sync::Arc::new(std::sync::Mutex::new(None)),
-        )
+        let error = AcpSession::connect(super::session::AcpConnectParams {
+            conn: connection(client_stream),
+            supervisor: None,
+            events: tx,
+            params: &session_params,
+            default_model_id: "antigravity-default",
+            flavor: AcpFlavor::Antigravity,
+            auth_method: None,
+            env_gemini_api_key: false,
+            image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        })
         .await
         .err()
         .expect("authentification requise");
@@ -3846,17 +3890,17 @@ async fn fixture_antigravity_api_key_env_auth_retry() {
     let mut session_params = antigravity_params(None);
     session_params.runtime_mode = RuntimeMode::AutoAcceptEdits;
     let (tx, _rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &session_params,
-        "antigravity-default",
-        AcpFlavor::Antigravity,
-        None,
-        true,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &session_params,
+        default_model_id: "antigravity-default",
+        flavor: AcpFlavor::Antigravity,
+        auth_method: None,
+        env_gemini_api_key: true,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .unwrap();
     assert_eq!(session.resume_id().as_deref(), Some("sess-key"));
@@ -3913,17 +3957,17 @@ async fn fixture_antigravity_explicit_auth_method_precedes_session_new() {
     let mut session_params = antigravity_params(None);
     session_params.runtime_mode = RuntimeMode::AutoAcceptEdits;
     let (tx, _rx) = mpsc::unbounded_channel();
-    let session = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &session_params,
-        "antigravity-default",
-        AcpFlavor::Antigravity,
-        Some("oauth-personal"),
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let session = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &session_params,
+        default_model_id: "antigravity-default",
+        flavor: AcpFlavor::Antigravity,
+        auth_method: Some("oauth-personal"),
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .unwrap();
     session.shutdown().await.unwrap();
@@ -3943,17 +3987,17 @@ async fn fixture_antigravity_explicit_auth_method_precedes_session_new() {
         .await;
     });
     let (tx, _rx) = mpsc::unbounded_channel();
-    let error = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &antigravity_params(None),
-        "antigravity-default",
-        AcpFlavor::Antigravity,
-        Some("terminal-login"),
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let error = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &antigravity_params(None),
+        default_model_id: "antigravity-default",
+        flavor: AcpFlavor::Antigravity,
+        auth_method: Some("terminal-login"),
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await
     .err()
     .expect("méthode terminal refusée");
@@ -4455,17 +4499,17 @@ async fn handshake_times_out_when_agent_never_answers() {
     // L'agent garde ses extrémités ouvertes mais ne répond jamais à `initialize`.
     let (client_stream, _agent_lines, _agent_out) = split_duplex();
     let (tx, _rx) = mpsc::unbounded_channel();
-    let result = AcpSession::connect(
-        connection(client_stream),
-        None,
-        tx,
-        &params(None),
-        "acp-default",
-        AcpFlavor::Generic,
-        None,
-        false,
-        std::sync::Arc::new(std::sync::Mutex::new(None)),
-    )
+    let result = AcpSession::connect(super::session::AcpConnectParams {
+        conn: connection(client_stream),
+        supervisor: None,
+        events: tx,
+        params: &params(None),
+        default_model_id: "acp-default",
+        flavor: AcpFlavor::Generic,
+        auth_method: None,
+        env_gemini_api_key: false,
+        image_capability: std::sync::Arc::new(std::sync::Mutex::new(None)),
+    })
     .await;
     match result {
         Ok(_) => panic!("un agent muet ne doit pas aboutir"),

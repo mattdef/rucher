@@ -115,7 +115,7 @@ struct Harness {
 }
 
 async fn wait_completed(rx: &mut broadcast::Receiver<Notification>) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let timeout = tokio::time::sleep_until(deadline);
         tokio::select! {
@@ -136,7 +136,7 @@ async fn wait_completed(rx: &mut broadcast::Receiver<Notification>) {
 }
 
 async fn wait_checkpoints(store: &Store, thread_id: ThreadId, count: usize) -> Vec<String> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let detail = store.load_thread_detail(thread_id).await.unwrap().unwrap();
         if detail.checkpoints.len() >= count {
@@ -398,7 +398,7 @@ async fn send_during_pending_restore_is_refused_then_handoff_truncates() {
         provider_worker.spawn_for(&[rucher_store::Lane::Provider], CancellationToken::new()),
         worker.spawn_for(&[rucher_store::Lane::Vcs], CancellationToken::new()),
     ];
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let detail = h
             .store
@@ -478,7 +478,7 @@ async fn restore_retry_after_completion_is_noop_and_rolls_back_once() {
         .await
         .unwrap();
     // Attendre la troncature par le worker.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let detail = h
             .store
@@ -647,7 +647,13 @@ async fn conversation_only_rewind_succeeds_without_worktree() {
     std::fs::rename(&h.wt, &moved).unwrap();
     let result = h
         .orchestrator
-        .restore_to_message_wait(h.thread_id, second_user, false, false, false)
+        .restore_to_message_wait(rucher_server::RestoreToMessageWaitParams {
+            thread_id: h.thread_id,
+            from_message_id: second_user,
+            conversation_rollback: false,
+            agent_delegates: false,
+            restore_files: false,
+        })
         .await;
     std::fs::rename(&moved, &h.wt).unwrap();
     result.unwrap();

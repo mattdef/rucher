@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use rucher_protocol::{AgentInfo, ORCHESTRATOR_AGENT_ID, RuntimeMode};
+use rucher_protocol::{AgentInfo, ORCHESTRATOR_AGENT_ID, RuntimeMode, truncate_chars};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ProviderError;
@@ -502,14 +502,6 @@ fn validate_custom_id(id: &str) -> Result<(), ProviderError> {
              (attendu : [a-z0-9][a-z0-9_-]*, 64 caractères maximum)"
         )))
     }
-}
-
-/// Tronque `text` à `max_chars` caractères sans couper un caractère UTF-8.
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-    text.chars().take(max_chars).collect()
 }
 
 fn builtin(id: &str, name: &str, description: &str, instructions: &str) -> AgentDef {

@@ -54,29 +54,29 @@ fn scaled_dimensions(width: u32, height: u32, max_side: u32) -> (u32, u32) {
     (scaled_w, scaled_h)
 }
 
-fn encode_png(image: &DynamicImage) -> Result<Vec<u8>, String> {
+fn encode_png(image: &DynamicImage) -> Result<Vec<u8>, RucherError> {
     let mut bytes = Vec::new();
     image
         .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
-        .map_err(|err| format!("encodage PNG : {err}"))?;
+        .map_err(|err| RucherError::msg(format!("encodage PNG : {err}")))?;
     Ok(bytes)
 }
 
-fn encode_jpeg(image: &DynamicImage) -> Result<Vec<u8>, String> {
+fn encode_jpeg(image: &DynamicImage) -> Result<Vec<u8>, RucherError> {
     let mut bytes = Vec::new();
     {
         let cursor = Cursor::new(&mut bytes);
         let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(cursor, 85);
         encoder
             .encode_image(image)
-            .map_err(|err| format!("encodage JPEG : {err}"))?;
+            .map_err(|err| RucherError::msg(format!("encodage JPEG : {err}")))?;
     }
     Ok(bytes)
 }
 
 /// Ré-encode une image décodée : redimensionnement (côté max 1568), PNG si
 /// alpha sinon JPEG, avec réductions successives jusqu'à la limite d'envoi.
-fn compress_image(image: DynamicImage) -> Result<(Vec<u8>, String), String> {
+fn compress_image(image: DynamicImage) -> Result<(Vec<u8>, String), RucherError> {
     let (width, height) = image.dimensions();
     let (target_w, target_h) = scaled_dimensions(width, height, MAX_DIMENSION);
     let mut current = if (target_w, target_h) == (width, height) {
@@ -114,14 +114,14 @@ fn compress_image(image: DynamicImage) -> Result<(Vec<u8>, String), String> {
         }
         current = current.resize_exact(next_w, next_h, image::imageops::FilterType::Triangle);
     }
-    Err(format!(
+    Err(RucherError::msg(format!(
         "image trop volumineuse après compression (maximum {MAX_UPLOAD_BYTES} octets)"
-    ))
+    )))
 }
 
 /// Prépare des octets d'image pour l'envoi : tels quels si format supporté et
 /// taille acceptable, sinon décodage + ré-encodage compressé.
-pub(crate) fn prepare_image_bytes(bytes: Vec<u8>) -> Result<(Vec<u8>, String), String> {
+pub(crate) fn prepare_image_bytes(bytes: Vec<u8>) -> Result<(Vec<u8>, String), RucherError> {
     if let Some(mime) = image_mime_from_magic(&bytes)
         && bytes.len() <= MAX_UPLOAD_BYTES
     {
@@ -129,9 +129,11 @@ pub(crate) fn prepare_image_bytes(bytes: Vec<u8>) -> Result<(Vec<u8>, String), S
     }
     let image = ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
-        .map_err(|_| "format d'image non pris en charge (PNG, JPEG, GIF, WebP)".to_owned())?
+        .map_err(|_| RucherError::msg("format d'image non pris en charge (PNG, JPEG, GIF, WebP)"))?
         .decode()
-        .map_err(|_| "format d'image non pris en charge (PNG, JPEG, GIF, WebP)".to_owned())?;
+        .map_err(|_| {
+            RucherError::msg("format d'image non pris en charge (PNG, JPEG, GIF, WebP)")
+        })?;
     compress_image(image)
 }
 
@@ -140,25 +142,25 @@ pub(crate) fn prepare_rgba_image(
     width: usize,
     height: usize,
     rgba: Vec<u8>,
-) -> Result<(Vec<u8>, String), String> {
+) -> Result<(Vec<u8>, String), RucherError> {
     if width == 0 || height == 0 {
-        return Err("image vide".to_owned());
+        return Err(RucherError::msg("image vide"));
     }
     let expected = width
         .checked_mul(height)
         .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or_else(|| "dimensions d'image incohérentes".to_owned())?;
+        .ok_or_else(|| RucherError::msg("dimensions d'image incohérentes"))?;
     if rgba.len() != expected {
-        return Err(format!(
+        return Err(RucherError::msg(format!(
             "données d'image incohérentes ({width}x{height} en RGBA)"
-        ));
+        )));
     }
     let buffer = image::ImageBuffer::from_raw(
-        u32::try_from(width).map_err(|_| "dimensions d'image incohérentes".to_owned())?,
-        u32::try_from(height).map_err(|_| "dimensions d'image incohérentes".to_owned())?,
+        u32::try_from(width).map_err(|_| RucherError::msg("dimensions d'image incohérentes"))?,
+        u32::try_from(height).map_err(|_| RucherError::msg("dimensions d'image incohérentes"))?,
         rgba,
     )
-    .ok_or_else(|| "données d'image incohérentes".to_owned())?;
+    .ok_or_else(|| RucherError::msg("données d'image incohérentes"))?;
     compress_image(DynamicImage::ImageRgba8(buffer))
 }
 
@@ -425,13 +427,21 @@ pub(crate) async fn model_supports_images(app: &mut App, client: &Client) -> boo
         provider_id: provider_id.clone(),
         project_id,
     };
-    if let Ok(result) = fetch_json::<rucher_protocol::ProviderModelsResult>(
-        client,
-        Method::ProviderModels,
-        params_value(&params),
-    )
-    .await
-    {
+    let fetched = match params_value(&params) {
+        Ok(value) => {
+            fetch_json::<rucher_protocol::ProviderModelsResult>(
+                client,
+                Method::ProviderModels,
+                Some(value),
+            )
+            .await
+        }
+        Err(err) => {
+            app.error(format!("Paramètres invalides: {err}"));
+            Err(err)
+        }
+    };
+    if let Ok(result) = fetched {
         let supports = find_model(&result.models);
         app.model_catalogs
             .insert(provider_id.clone(), result.models);
@@ -450,13 +460,21 @@ pub(crate) async fn upload_image(
     bytes: Vec<u8>,
     _mime: &str,
     label: Option<String>,
-) -> Result<MessageAttachment, String> {
-    let params = rucher_protocol::AttachmentUploadParams {
+) -> Result<MessageAttachment, RucherError> {
+    // Encodage base64 (jusqu'à 8 Mio) hors de la boucle d'UI.
+    let label_for_encode = label.clone();
+    let params = tokio::task::spawn_blocking(move || rucher_protocol::AttachmentUploadParams {
         data: BASE64_STANDARD.encode(bytes),
-        label: label.clone(),
-    };
-    let result: rucher_protocol::AttachmentUploadResult =
-        fetch_json(client, Method::AttachmentUpload, params_value(&params)).await?;
+        label: label_for_encode,
+    })
+    .await
+    .map_err(|err| RucherError::msg(format!("encodage de l'image: {err}")))?;
+    let result: rucher_protocol::AttachmentUploadResult = fetch_json(
+        client,
+        Method::AttachmentUpload,
+        Some(params_value(&params)?),
+    )
+    .await?;
     Ok(MessageAttachment::Image {
         blob: result.blob,
         mime_type: result.mime_type,
@@ -487,21 +505,30 @@ async fn upload_and_chip(
 }
 
 /// Lit et prépare le fichier image `path` ; erreurs affichées via `app.error`.
-fn prepare_file_image(app: &mut App, path: &str) -> Option<(Vec<u8>, String, Option<String>)> {
+/// La lecture disque, le décodage et la compression tournent sur un thread
+/// bloquant (`spawn_blocking`) pour ne pas geler la boucle d'UI.
+async fn prepare_file_image(
+    app: &mut App,
+    path: &str,
+) -> Option<(Vec<u8>, String, Option<String>)> {
     let label = Path::new(path)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned());
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            app.error(format!("Lecture de l'image impossible : {err}"));
-            return None;
+    let path_owned = path.to_owned();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(&path_owned)
+            .map_err(|err| RucherError::msg(format!("Lecture de l'image impossible : {err}")))?;
+        prepare_image_bytes(bytes)
+    })
+    .await;
+    match prepared {
+        Ok(Ok((bytes, mime))) => Some((bytes, mime, label)),
+        Ok(Err(err)) => {
+            app.error(err.to_string());
+            None
         }
-    };
-    match prepare_image_bytes(bytes) {
-        Ok((prepared, mime)) => Some((prepared, mime, label)),
         Err(err) => {
-            app.error(err);
+            app.error(format!("Préparation de l'image impossible : {err}"));
             None
         }
     }
@@ -517,7 +544,7 @@ pub(crate) async fn attach_image_file(app: &mut App, client: &Client, path: &str
         app.info("Images non prises en charge par ce modèle : le chemin est joint comme fichier.");
         return;
     }
-    if let Some((prepared, mime, label)) = prepare_file_image(app, path) {
+    if let Some((prepared, mime, label)) = prepare_file_image(app, path).await {
         let display_label = label.clone().unwrap_or_else(|| "image".to_owned());
         upload_and_chip(app, client, prepared, &mime, label, &display_label).await;
     }
@@ -537,7 +564,7 @@ pub(crate) async fn attach_image_paths_on_send(
     }
     let mut attached = false;
     for path in paths {
-        if let Some((prepared, mime, label)) = prepare_file_image(app, path) {
+        if let Some((prepared, mime, label)) = prepare_file_image(app, path).await {
             let display_label = label.clone().unwrap_or_else(|| "image".to_owned());
             if upload_and_chip(app, client, prepared, &mime, label, &display_label).await {
                 attached = true;
@@ -559,10 +586,17 @@ async fn attach_clipboard_image(
         app.error("Le modèle sélectionné ne prend pas en charge les images");
         return;
     }
-    let (prepared, mime) = match prepare_rgba_image(width, height, rgba) {
-        Ok(prepared) => prepared,
+    // Compression de l'image du presse-papiers hors de la boucle d'UI.
+    let prepared =
+        tokio::task::spawn_blocking(move || prepare_rgba_image(width, height, rgba)).await;
+    let (prepared, mime) = match prepared {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(err)) => {
+            app.error(err.to_string());
+            return;
+        }
         Err(err) => {
-            app.error(err);
+            app.error(format!("Préparation de l'image impossible : {err}"));
             return;
         }
     };
@@ -583,7 +617,7 @@ pub async fn paste_image_clipboard(app: &mut App, client: &Client) {
         Ok(crate::clipboard::ClipboardPayload::Empty) => {
             app.info("Presse-papiers vide");
         }
-        Err(err) => app.error(err),
+        Err(err) => app.error(err.to_string()),
     }
 }
 
@@ -688,6 +722,10 @@ mod tests {
     #[test]
     fn prepare_unknown_magic_is_rejected() {
         let err = prepare_image_bytes(b"ceci n'est pas une image".to_vec()).unwrap_err();
-        assert!(err.contains("format d'image non pris en charge"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("format d'image non pris en charge"),
+            "{err}"
+        );
     }
 }

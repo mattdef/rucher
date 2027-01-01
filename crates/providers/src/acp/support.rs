@@ -3,6 +3,7 @@
 use serde_json::Value;
 
 use crate::error::ProviderError;
+use crate::jsonrpc_session::rpc_error;
 use crate::jsonrpc_stdio::{JsonRpcError, RpcClient};
 
 use super::{AUTH_BROWSER_TIMEOUT, AcpFlavor, wire};
@@ -156,7 +157,7 @@ async fn request_authenticate_impl(
         if is_auth_required(&err) {
             auth_required_error("authenticate", &err, flavor)
         } else {
-            rpc_error("authenticate", err)
+            rpc_error("ACP", "authenticate", err)
         }
     })
 }
@@ -261,7 +262,7 @@ pub(super) async fn request_session_new(
                         if is_auth_required(&err) {
                             auth_required_error("session/new", &err, flavor)
                         } else {
-                            rpc_error("session/new", err)
+                            rpc_error("ACP", "session/new", err)
                         }
                     })
             } else {
@@ -271,7 +272,7 @@ pub(super) async fn request_session_new(
         Err(err) if is_auth_required(&err) || is_flavor_auth_text_error(&err, flavor) => {
             Err(auth_required_error("session/new", &err, flavor))
         }
-        Err(err) => Err(rpc_error("session/new", err)),
+        Err(err) => Err(rpc_error("ACP", "session/new", err)),
     }
 }
 
@@ -295,17 +296,31 @@ pub(super) async fn open_new_session(
 /// si annoncé, puis `session/load` si annoncé, puis `NotFound` (repli
 /// `session/new`). Une authentification requise ou une connexion morte n'est
 /// jamais convertie en repli silencieux.
-#[allow(clippy::too_many_arguments)]
+/// Paramètres de [`try_resume_session`].
+pub(super) struct TryResumeParams<'a> {
+    pub(super) client: &'a RpcClient,
+    pub(super) init: &'a Value,
+    pub(super) resume_id: &'a str,
+    pub(super) cwd: &'a str,
+    pub(super) resume_supported: bool,
+    pub(super) load_supported: bool,
+    pub(super) flavor: AcpFlavor,
+    pub(super) env_gemini_api_key: bool,
+}
+
 pub(super) async fn try_resume_session(
-    client: &RpcClient,
-    init: &Value,
-    resume_id: &str,
-    cwd: &str,
-    resume_supported: bool,
-    load_supported: bool,
-    flavor: AcpFlavor,
-    env_gemini_api_key: bool,
+    params: TryResumeParams<'_>,
 ) -> Result<ResumeOutcome, ProviderError> {
+    let TryResumeParams {
+        client,
+        init,
+        resume_id,
+        cwd,
+        resume_supported,
+        load_supported,
+        flavor,
+        env_gemini_api_key,
+    } = params;
     let mut methods: Vec<&'static str> = Vec::new();
     if resume_supported {
         methods.push(wire::SESSION_RESUME);
@@ -336,7 +351,7 @@ pub(super) async fn try_resume_session(
                 return Err(auth_required_error(method, &err, flavor));
             }
             Err(err) if is_transport_failure(&err) => {
-                return Err(rpc_error(method, err));
+                return Err(rpc_error("ACP", method, err));
             }
             Err(err) => {
                 tracing::debug!(%err, method, "ACP reprise de session échouée");
@@ -344,8 +359,4 @@ pub(super) async fn try_resume_session(
         }
     }
     Ok(ResumeOutcome::NotFound)
-}
-
-pub(super) fn rpc_error(what: &str, err: JsonRpcError) -> ProviderError {
-    ProviderError::Protocol(format!("ACP {what}: {err}"))
 }

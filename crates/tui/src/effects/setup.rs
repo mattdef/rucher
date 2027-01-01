@@ -6,7 +6,7 @@ use super::*;
 use crate::state::{CatalogTarget, SetupEditor, SetupState, SetupTab};
 
 /// Charge le snapshot de configuration depuis le serveur.
-async fn fetch_config_snapshot(client: &Client) -> Result<ConfigSnapshot, String> {
+async fn fetch_config_snapshot(client: &Client) -> Result<ConfigSnapshot, RucherError> {
     fetch_json(client, Method::ConfigGet, Some(json!({}))).await
 }
 
@@ -30,6 +30,7 @@ pub async fn open_setup_if_first_run(app: &mut App, client: &Client) {
 }
 
 fn open_setup_snapshot(app: &mut App, mut snapshot: ConfigSnapshot, first_run: bool) {
+    apply_notifications_snapshot(app, &snapshot);
     let mut activated = 0usize;
     let mut message = None;
     if first_run {
@@ -601,6 +602,7 @@ fn request_setup_catalog(app: &mut App, client: &Client, provider_id: &str) {
 async fn reload_setup(app: &mut App, client: &Client) {
     match fetch_config_snapshot(client).await {
         Ok(snapshot) => {
+            apply_notifications_snapshot(app, &snapshot);
             app.setup.snapshot = Some(snapshot);
             app.setup.editor = None;
             app.setup.dirty = false;
@@ -608,7 +610,7 @@ async fn reload_setup(app: &mut App, client: &Client) {
             app.setup.message = None;
             clamp_selected(app);
         }
-        Err(err) => app.setup.error = Some(err),
+        Err(err) => app.setup.error = Some(err.to_string()),
     }
 }
 
@@ -628,10 +630,13 @@ async fn save_setup(app: &mut App, client: &Client) {
     let params = build_config_update_params(&snapshot);
     app.setup.saving = true;
     app.setup.error = None;
-    let result =
-        fetch_json::<ConfigSnapshot>(client, Method::ConfigUpdate, params_value(&params)).await;
+    let result = match params_value(&params) {
+        Ok(value) => fetch_json::<ConfigSnapshot>(client, Method::ConfigUpdate, Some(value)).await,
+        Err(err) => Err(err),
+    };
     match result {
         Ok(new_snapshot) => {
+            apply_notifications_snapshot(app, &new_snapshot);
             app.setup.snapshot = Some(new_snapshot);
             app.setup.dirty = false;
             app.setup.error = None;
@@ -656,7 +661,7 @@ async fn save_setup(app: &mut App, client: &Client) {
         }
         Err(err) => {
             app.setup.saving = false;
-            app.setup.error = Some(err);
+            app.setup.error = Some(err.to_string());
             app.setup.message = None;
         }
     }
@@ -710,6 +715,7 @@ mod tests {
                 model_variant: None,
                 runtime_mode: None,
             }],
+            notifications: rucher_protocol::NotificationsConfig::default(),
         }
     }
 
@@ -820,7 +826,7 @@ mod tests {
                     provider_id: "codex".to_owned(),
                 },
                 request_id: 6,
-                result: Err("boom".to_owned()),
+                result: Err(RucherError::msg("boom")),
             },
         );
         assert!(app.setup.catalog_error.is_none());
@@ -833,7 +839,7 @@ mod tests {
                     provider_id: "codex".to_owned(),
                 },
                 request_id: 7,
-                result: Err("RPC error: boom".to_owned()),
+                result: Err(RucherError::msg("RPC error: boom")),
             },
         );
         assert!(

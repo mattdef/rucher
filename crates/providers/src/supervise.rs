@@ -1,4 +1,3 @@
-#![allow(unsafe_code)]
 //! Supervision des process providers : arrêt gracieux puis kill de l'arbre entier.
 //!
 //! Windows : Job Objects (`win_job.rs`). Unix : groupe de process dédié
@@ -92,14 +91,26 @@ impl ProcessTree {
     }
 
     /// Tue le processus et tous ses descendants (idempotent).
+    #[allow(unsafe_code)]
     pub fn terminate(&self) {
         #[cfg(windows)]
         if let Some(job) = &self.job {
             job.terminate();
         }
         #[cfg(unix)]
-        if let Some(pgid) = self.pgid {
-            // SAFETY: `pgid` est le groupe de process de l'enfant ; ESRCH est ignoré.
+        if let Some(pgid) = self.pgid
+            && pgid > 0
+        {
+            // SAFETY: `pgid > 0` est le pid du chef du groupe dédié à
+            // l'enfant supervisé — groupe créé par `process_group(0)` au
+            // spawn (`child.id()`, `spawn_with_stderr_sink_and_env`), ou
+            // shell PTY passé à `from_group_leader` après `setsid`. Le
+            // groupe ne peut pas contenir le process appelant (`-pgid`
+            // cible le groupe dont `pgid` est le chef, pid strictement
+            // positif sans débordement pour `-pgid`). Si le groupe a déjà
+            // disparu, `kill` échoue en `ESRCH`, échec ignoré ici ; le
+            // `ProcessTree` propriétaire est conservé tant que l'enfant
+            // l'est, ce qui borne la fenêtre de réutilisation du pid.
             unsafe {
                 libc::kill(-pgid, libc::SIGKILL);
             }

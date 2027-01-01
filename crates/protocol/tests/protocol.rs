@@ -5,16 +5,17 @@ use rucher_protocol::{
     AgentConfigUpdate, Checkpoint, CheckpointId, ConfigGetParams, ConfigSnapshot,
     ConfigUpdateParams, DeltaKind, DiffScope, DiffSummary, ErrorCode, FileDiff, FileStatus,
     InitializeParams, InitializeResult, Message, MessageId, MessageRole, Method, ModelInfo,
-    ModelVariant, Notification, NotificationMethod, PermissionDecision, PermissionId,
-    PermissionRequest, PermissionResolved, PermissionRespondParams, PermissionRespondResult,
-    Project, ProjectAddParams, ProjectId, ProjectListResult, ProviderCapabilities,
-    ProviderConfigSnapshot, ProviderConfigUpdate, ProviderInfo, ProviderListResult,
-    ProviderModelsParams, ProviderModelsResult, Request, RequestId, Response, Run, RunCompleted,
-    RunDelta, RunId, RunStarted, RunStatus, RuntimeMode, SendMode, ServerStopping,
-    ThreadCommitParams, ThreadCommitResult, ThreadCreateParams, ThreadDetail, ThreadDiffParams,
-    ThreadGetParams, ThreadId, ThreadListParams, ThreadListResult, ThreadPrParams, ThreadPrResult,
-    ThreadPushParams, ThreadPushResult, ThreadRollbackParams, ThreadSendParams, ThreadSendResult,
-    ThreadStatus, ThreadStopParams, ThreadSummary, Usage, WorktreeInfo,
+    ModelVariant, Notification, NotificationMethod, NotificationsConfig, PermissionDecision,
+    PermissionId, PermissionRequest, PermissionResolved, PermissionRespondParams,
+    PermissionRespondResult, Project, ProjectAddParams, ProjectId, ProjectListResult,
+    ProviderCapabilities, ProviderConfigSnapshot, ProviderConfigUpdate, ProviderInfo,
+    ProviderListResult, ProviderModelsParams, ProviderModelsResult, Request, RequestId, Response,
+    Run, RunCompleted, RunDelta, RunId, RunStarted, RunStatus, RuntimeMode, SendMode,
+    ServerStopping, ThreadCommitParams, ThreadCommitResult, ThreadCreateParams, ThreadDetail,
+    ThreadDiffParams, ThreadGetParams, ThreadId, ThreadListParams, ThreadListResult,
+    ThreadPrParams, ThreadPrResult, ThreadPushParams, ThreadPushResult, ThreadRollbackParams,
+    ThreadSendParams, ThreadSendResult, ThreadStatus, ThreadStopParams, ThreadSummary, Usage,
+    WorktreeInfo,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -661,6 +662,12 @@ fn config_methods_and_dtos_round_trip() {
             model_variant: Some("high".to_owned()),
             runtime_mode: Some(RuntimeMode::Auto),
         }],
+        notifications: NotificationsConfig {
+            desktop: false,
+            long_run_seconds: 7,
+            slack_url: Some("https://slack.example/hook".to_owned()),
+            ..NotificationsConfig::default()
+        },
     });
     // Variantes vides/absentes tolerées à la désérialisation.
     let minimal: ConfigSnapshot = serde_json::from_value(json!({
@@ -670,10 +677,23 @@ fn config_methods_and_dtos_round_trip() {
     }))
     .unwrap();
     assert_eq!(minimal.parse_error, None);
+    // `notifications` absent du JSON → défauts du schéma partagé.
+    assert_eq!(minimal.notifications, NotificationsConfig::default());
     assert!(minimal.providers[0].command.is_none());
     assert!(minimal.providers[0].args.is_empty());
     assert!(minimal.providers[0].models.is_empty());
     assert!(minimal.agents.is_empty());
+
+    // Charge utile `notifications` explicite (camelCase du protocole).
+    let with_notifications: ConfigSnapshot = serde_json::from_value(json!({
+        "path": "config.toml",
+        "exists": true,
+        "notifications": { "desktop": false, "longRunSeconds": 120, "notifyPermission": false }
+    }))
+    .unwrap();
+    assert!(!with_notifications.notifications.desktop);
+    assert_eq!(with_notifications.notifications.long_run_seconds, 120);
+    assert!(!with_notifications.notifications.notify_permission);
 
     assert_round_trip(&ConfigUpdateParams {
         providers: vec![ProviderConfigUpdate {
@@ -881,7 +901,6 @@ fn v2_types_and_methods_round_trip() {
         name: "explorer".to_owned(),
         status: SubagentStatus::Running,
         summary: Some("analyse".to_owned()),
-        transcript: Vec::new(),
     });
     // Nouveaux types : plan, commandes, export et opérations fs.
     assert_eq!(rucher_protocol::DEFAULT_THREAD_TITLE, "Nouveau thread");

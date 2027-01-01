@@ -11,7 +11,7 @@ use rucher_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, value::StrDeserializer};
 use serde_json::Value;
 
 use crate::error::StoreError;
@@ -80,6 +80,32 @@ pub struct Projections {
     pub activity: Vec<ActivityEntry>,
 }
 
+/// Métadonnées d'atelier d'un thread, lues dans la seule table `threads`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadWorkspaceInfo {
+    pub project_id: ProjectId,
+    pub worktree_path: Option<String>,
+    pub pending_restore: bool,
+    pub archived: bool,
+}
+
+/// Métadonnées Git d'un thread, lues dans la seule table `threads`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadGitInfo {
+    pub project_id: ProjectId,
+    pub worktree: Option<WorktreeInfo>,
+    pub pending_restore: bool,
+    pub archived: bool,
+}
+
+/// Métadonnées minimales pour décider d'un envoi sur un thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadSendInfo {
+    pub project_id: ProjectId,
+    pub title: String,
+    pub has_user_message: bool,
+}
+
 pub(crate) fn enum_to_db<T: Serialize>(value: &T) -> Result<String, StoreError> {
     match serde_json::to_value(value)? {
         Value::String(text) => Ok(text),
@@ -90,7 +116,11 @@ pub(crate) fn enum_to_db<T: Serialize>(value: &T) -> Result<String, StoreError> 
 }
 
 pub(crate) fn enum_from_db<T: DeserializeOwned>(value: &str) -> Result<T, StoreError> {
-    serde_json::from_value(Value::String(value.to_owned())).map_err(StoreError::from)
+    // Désérialisation directe de la chaîne stockée, sans allocation d'un
+    // `serde_json::Value::String` intermédiaire.
+    let deserializer = StrDeserializer::<serde_json::Error>::new(value);
+    T::deserialize(deserializer)
+        .map_err(|err| StoreError::InvalidStoredValue(format!("invalid enum '{value}': {err}")))
 }
 
 fn parse_id<T>(value: &str) -> Result<T, StoreError>
@@ -870,7 +900,7 @@ fn finish_running_subagents(
     // Lignes effectivement modifiées : capturées avant la mise à jour, pour
     // ne renvoyer (et donc notifier) que les sous-agents qui ont changé.
     let changed_ids: Vec<String> = {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id FROM subagents WHERE thread_id = ?1 AND parent_run_id = ?2 AND status = ?3",
         )?;
         let rows = stmt.query_map(

@@ -54,76 +54,42 @@ pub fn find_in_path(program: &str) -> Option<PathBuf> {
     None
 }
 
-fn resolve_explicit(command: &str) -> Result<ResolvedCommand, String> {
-    let command = command.trim();
-    let path = Path::new(command);
-    if command.contains('/') || command.contains('\\') || path.is_absolute() {
-        if path.is_file() {
-            return Ok(ResolvedCommand {
-                program: command.to_owned(),
-                source: "config",
-            });
-        }
-        return Err(format!("binaire Codex introuvable: {command}"));
-    }
-    if let Some(found) = find_in_path(command) {
-        return Ok(ResolvedCommand {
-            program: found.to_string_lossy().into_owned(),
-            source: "config",
-        });
-    }
-    Err(format!("binaire Codex introuvable: {command}"))
-}
-
 /// Résout le binaire Codex.
 ///
 /// `configured` : chemin/nom explicite, ou `None`/`"auto"` pour l'auto-détection.
 /// En mode auto : `PATH` → alias `WindowsApps\codex.exe` → package Store
 /// `OpenAI.Codex` (version la plus récente) → bundles macOS.
 pub fn resolve_codex_command(configured: Option<&str>) -> Result<ResolvedCommand, String> {
-    if let Some(command) = configured
-        .map(str::trim)
-        .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"))
-    {
-        return resolve_explicit(command);
+    if let Some(resolved) = resolve_explicit_binary(configured, "Codex") {
+        return resolved;
     }
-
     let mut attempts: Vec<&str> = Vec::new();
-    if let Some(found) = find_in_path("codex") {
-        return Ok(ResolvedCommand {
-            program: found.to_string_lossy().into_owned(),
-            source: "path",
-        });
-    }
     attempts.push("PATH");
-
+    if let Some(resolved) = path_candidate("codex", "path") {
+        return Ok(resolved);
+    }
     #[cfg(windows)]
     {
+        attempts.push("alias WindowsApps");
         if let Some(resolved) = resolve_windows_alias() {
             return Ok(resolved);
         }
-        attempts.push("alias WindowsApps");
+        attempts.push("package Store OpenAI.Codex");
         if let Some(exe) = discover_windows_store_codex() {
             return Ok(ResolvedCommand {
                 program: exe.to_string_lossy().into_owned(),
                 source: "windows-store",
             });
         }
-        attempts.push("package Store OpenAI.Codex");
     }
-
     #[cfg(target_os = "macos")]
     {
+        attempts.push("bundles macOS");
         if let Some(resolved) = resolve_macos_bundle() {
             return Ok(resolved);
         }
-        attempts.push("bundles macOS");
     }
-
-    Err(format!(
-        "binaire Codex introuvable (essayé : {})",
-        attempts.join(", ")
-    ))
+    Err(auto_not_found("Codex", &attempts))
 }
 
 /// Résout `vibe-acp` (Mistral Vibe en mode ACP).
@@ -132,48 +98,22 @@ pub fn resolve_codex_command(configured: Option<&str>) -> Result<ResolvedCommand
 /// `PATH` → shims `uv` (`~/.local/bin/vibe-acp`, `%APPDATA%\uv\tools\mistral-vibe\...`).
 /// (Le `vibe-app-server` du bundle Desktop n'est pas un agent ACP.)
 pub fn resolve_vibe_acp_command(configured: Option<&str>) -> Result<ResolvedCommand, String> {
-    if let Some(command) = configured
-        .map(str::trim)
-        .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"))
-    {
-        let path = Path::new(command);
-        if command.contains('/') || command.contains('\\') || path.is_absolute() {
-            if path.is_file() {
-                return Ok(ResolvedCommand {
-                    program: command.to_owned(),
-                    source: "config",
-                });
-            }
-            return Err(format!("binaire Vibe (vibe-acp) introuvable: {command}"));
-        }
-        if let Some(found) = find_in_path(command) {
-            return Ok(ResolvedCommand {
-                program: found.to_string_lossy().into_owned(),
-                source: "config",
-            });
-        }
-        return Err(format!("binaire Vibe (vibe-acp) introuvable: {command}"));
+    if let Some(resolved) = resolve_explicit_binary(configured, "Vibe (vibe-acp)") {
+        return resolved;
     }
-
     let mut attempts: Vec<&str> = Vec::new();
-    if let Some(found) = find_in_path("vibe-acp") {
-        return Ok(ResolvedCommand {
-            program: found.to_string_lossy().into_owned(),
-            source: "path",
-        });
-    }
     attempts.push("PATH");
+    if let Some(resolved) = path_candidate("vibe-acp", "path") {
+        return Ok(resolved);
+    }
+    attempts.push("uv tools (~/.local/bin)");
     if let Some(found) = discover_vibe_uv_acp() {
         return Ok(ResolvedCommand {
             program: found.to_string_lossy().into_owned(),
             source: "uv-tools",
         });
     }
-    attempts.push("uv tools (~/.local/bin)");
-    Err(format!(
-        "binaire Vibe (vibe-acp) introuvable (essayé : {})",
-        attempts.join(", ")
-    ))
+    Err(auto_not_found("Vibe (vibe-acp)", &attempts))
 }
 
 /// Résout le binaire OpenCode (commande `opencode acp`).
@@ -181,30 +121,11 @@ pub fn resolve_vibe_acp_command(configured: Option<&str>) -> Result<ResolvedComm
 /// En mode auto : installation npm globale Windows (`node_modules/@opencode/cli/bin/opencode.exe`
 /// pointée par un shim `opencode.cmd` dans le `PATH`) → `PATH` → `~/.opencode/bin`.
 pub fn resolve_opencode_command(configured: Option<&str>) -> Result<ResolvedCommand, String> {
-    if let Some(command) = configured
-        .map(str::trim)
-        .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"))
-    {
-        let path = Path::new(command);
-        if command.contains('/') || command.contains('\\') || path.is_absolute() {
-            if path.is_file() {
-                return Ok(ResolvedCommand {
-                    program: command.to_owned(),
-                    source: "config",
-                });
-            }
-            return Err(format!("binaire OpenCode introuvable: {command}"));
-        }
-        if let Some(found) = find_in_path(command) {
-            return Ok(ResolvedCommand {
-                program: found.to_string_lossy().into_owned(),
-                source: "config",
-            });
-        }
-        return Err(format!("binaire OpenCode introuvable: {command}"));
+    if let Some(resolved) = resolve_explicit_binary(configured, "OpenCode") {
+        return resolved;
     }
-
     let mut attempts: Vec<&str> = Vec::new();
+    attempts.push("npm global");
     #[cfg(windows)]
     if let Some(exe) = discover_opencode_npm_exe() {
         return Ok(ResolvedCommand {
@@ -212,14 +133,12 @@ pub fn resolve_opencode_command(configured: Option<&str>) -> Result<ResolvedComm
             source: "npm",
         });
     }
-    attempts.push("npm global");
-    if let Some(found) = find_in_path("opencode") {
-        return Ok(ResolvedCommand {
-            program: found.to_string_lossy().into_owned(),
-            source: "path",
-        });
-    }
     attempts.push("PATH");
+    if let Some(resolved) = path_candidate("opencode", "path") {
+        return Ok(resolved);
+    }
+    attempts.push("~/.opencode/bin");
+    let mut candidates: Vec<PathBuf> = Vec::new();
     for key in ["USERPROFILE", "HOME"] {
         if let Some(home) = std::env::var_os(key) {
             let dir = PathBuf::from(home).join(".opencode").join("bin");
@@ -229,21 +148,14 @@ pub fn resolve_opencode_command(configured: Option<&str>) -> Result<ResolvedComm
                 &["opencode"]
             };
             for name in names {
-                let candidate = dir.join(name);
-                if candidate.is_file() {
-                    return Ok(ResolvedCommand {
-                        program: candidate.to_string_lossy().into_owned(),
-                        source: "user-install",
-                    });
-                }
+                candidates.push(dir.join(name));
             }
         }
     }
-    attempts.push("~/.opencode/bin");
-    Err(format!(
-        "binaire OpenCode introuvable (essayé : {})",
-        attempts.join(", ")
-    ))
+    if let Some(resolved) = first_existing_candidate(candidates, "user-install") {
+        return Ok(resolved);
+    }
+    Err(auto_not_found("OpenCode", &attempts))
 }
 
 /// Résout le binaire de l'adaptateur ACP officiel pour Claude Code
@@ -255,52 +167,19 @@ pub fn resolve_opencode_command(configured: Option<&str>) -> Result<ResolvedComm
 /// Claude Code CLI n'a pas de mode ACP natif : c'est cet adaptateur qui
 /// parle ACP à Rucher.
 pub fn resolve_claude_command(configured: Option<&str>) -> Result<ResolvedCommand, String> {
-    if let Some(command) = configured
-        .map(str::trim)
-        .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"))
-    {
-        let path = Path::new(command);
-        if command.contains('/') || command.contains('\\') || path.is_absolute() {
-            if path.is_file() {
-                return Ok(ResolvedCommand {
-                    program: command.to_owned(),
-                    source: "config",
-                });
-            }
-            return Err(format!(
-                "binaire Claude CLI (claude-agent-acp) introuvable: {command}"
-            ));
-        }
-        if let Some(found) = find_in_path(command) {
-            return Ok(ResolvedCommand {
-                program: found.to_string_lossy().into_owned(),
-                source: "config",
-            });
-        }
-        return Err(format!(
-            "binaire Claude CLI (claude-agent-acp) introuvable: {command}"
-        ));
+    if let Some(resolved) = resolve_explicit_binary(configured, "Claude CLI (claude-agent-acp)") {
+        return resolved;
     }
-
     let mut attempts: Vec<&str> = Vec::new();
-    if let Some(found) = find_in_path("claude-agent-acp") {
-        return Ok(ResolvedCommand {
-            program: found.to_string_lossy().into_owned(),
-            source: "path",
-        });
-    }
     attempts.push("PATH (claude-agent-acp)");
-    if let Some(found) = find_in_path("claude-code-acp") {
-        return Ok(ResolvedCommand {
-            program: found.to_string_lossy().into_owned(),
-            source: "path",
-        });
+    if let Some(resolved) = path_candidate("claude-agent-acp", "path") {
+        return Ok(resolved);
     }
     attempts.push("PATH (claude-code-acp)");
-    Err(format!(
-        "binaire Claude CLI (claude-agent-acp) introuvable (essayé : {})",
-        attempts.join(", ")
-    ))
+    if let Some(resolved) = path_candidate("claude-code-acp", "path") {
+        return Ok(resolved);
+    }
+    Err(auto_not_found("Claude CLI (claude-agent-acp)", &attempts))
 }
 
 /// Candidats d'installation DeepSeek Harness (`dsh`) hors `PATH`, dont le
@@ -388,75 +267,41 @@ pub fn deepseek_install_candidates(
 /// `dsh --profile acp` (arguments par défaut du provider, pas de cette
 /// résolution).
 pub fn resolve_deepseek_command(configured: Option<&str>) -> Result<ResolvedCommand, String> {
-    if let Some(command) = configured
-        .map(str::trim)
-        .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"))
-    {
-        let path = Path::new(command);
-        if command.contains('/') || command.contains('\\') || path.is_absolute() {
-            if path.is_file() {
-                return Ok(ResolvedCommand {
-                    program: command.to_owned(),
-                    source: "config",
-                });
-            }
-            return Err(format!(
-                "binaire DeepSeek Harness (dsh) introuvable: {command}"
-            ));
-        }
-        if let Some(found) = find_in_path(command) {
-            return Ok(ResolvedCommand {
-                program: found.to_string_lossy().into_owned(),
-                source: "config",
-            });
-        }
-        return Err(format!(
-            "binaire DeepSeek Harness (dsh) introuvable: {command}"
-        ));
+    if let Some(resolved) = resolve_explicit_binary(configured, "DeepSeek Harness (dsh)") {
+        return resolved;
     }
-
     let mut attempts: Vec<&str> = Vec::new();
-    if let Some(found) = find_in_path("dsh") {
-        return Ok(ResolvedCommand {
-            program: found.to_string_lossy().into_owned(),
-            source: "path",
-        });
-    }
     attempts.push("PATH (dsh)");
-    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    for candidate in deepseek_install_candidates(home_dir().as_deref(), local_app_data.as_deref()) {
-        if candidate.is_file() {
-            return Ok(ResolvedCommand {
-                program: candidate.to_string_lossy().into_owned(),
-                source: "desktop",
-            });
-        }
+    if let Some(resolved) = path_candidate("dsh", "path") {
+        return Ok(resolved);
     }
     #[cfg(windows)]
     attempts.push("Desktop (%LOCALAPPDATA%\\Programs\\DeepSeek Harness\\...\\dsh.cmd)");
     #[cfg(not(windows))]
     attempts.push("~/.local/bin/dsh, ~/Applications/DeepSeek Harness.app/.../dsh");
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    if let Some(resolved) = first_existing_candidate(
+        deepseek_install_candidates(home_dir().as_deref(), local_app_data.as_deref()),
+        "desktop",
+    ) {
+        return Ok(resolved);
+    }
     #[cfg(target_os = "macos")]
     {
-        for candidate in [
-            PathBuf::from("/usr/local/bin/dsh"),
-            PathBuf::from(
-                "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
-            ),
-        ] {
-            if candidate.is_file() {
-                return Ok(ResolvedCommand {
-                    program: candidate.to_string_lossy().into_owned(),
-                    source: "desktop",
-                });
-            }
-        }
         attempts.push("/usr/local/bin/dsh, /Applications/DeepSeek Harness.app/.../dsh");
+        if let Some(resolved) = first_existing_candidate(
+            [
+                PathBuf::from("/usr/local/bin/dsh"),
+                PathBuf::from(
+                    "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
+                ),
+            ],
+            "desktop",
+        ) {
+            return Ok(resolved);
+        }
     }
-    Err(format!(
-        "binaire DeepSeek Harness (dsh) introuvable (essayé : {})",
-        attempts.join(", ")
-    ))
+    Err(auto_not_found("DeepSeek Harness (dsh)", &attempts))
 }
 
 /// Indentation (espaces) d'une ligne YAML.
@@ -785,6 +630,53 @@ fn resolve_explicit_binary(
     })
 }
 
+/// Premier candidat `PATH` pour `program`, avec la provenance `source`.
+fn path_candidate(program: &str, source: &'static str) -> Option<ResolvedCommand> {
+    find_in_path(program).map(|found| ResolvedCommand {
+        program: found.to_string_lossy().into_owned(),
+        source,
+    })
+}
+
+/// Premier candidat existant parmi `candidates`, avec la provenance `source`.
+fn first_existing_candidate(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    source: &'static str,
+) -> Option<ResolvedCommand> {
+    candidates.into_iter().find_map(|candidate| {
+        candidate.is_file().then(|| ResolvedCommand {
+            program: candidate.to_string_lossy().into_owned(),
+            source,
+        })
+    })
+}
+
+/// Premier candidat existant parmi des paires `(chemin, source)`.
+fn first_existing_with_source(candidates: Vec<(PathBuf, &'static str)>) -> Option<ResolvedCommand> {
+    candidates.into_iter().find_map(|(candidate, source)| {
+        candidate.is_file().then(|| ResolvedCommand {
+            program: candidate.to_string_lossy().into_owned(),
+            source,
+        })
+    })
+}
+
+/// Message d'échec d'auto-détection : candidats essayés, dans l'ordre.
+fn auto_not_found(display_name: &str, attempts: &[&str]) -> String {
+    format!(
+        "binaire {display_name} introuvable (essayé : {})",
+        attempts.join(", ")
+    )
+}
+
+/// [`auto_not_found`] avec un suffixe actionnable (ex. installation du pont ZCode).
+fn auto_not_found_with_suffix(display_name: &str, attempts: &[&str], suffix: &str) -> String {
+    format!(
+        "binaire {display_name} introuvable (essayé : {}){suffix}",
+        attempts.join(", ")
+    )
+}
+
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -840,29 +732,20 @@ pub fn resolve_grok_command(configured: Option<&str>) -> Result<ResolvedCommand,
         return resolved;
     }
     let mut attempts: Vec<&str> = Vec::new();
-    if let Some(found) = find_in_path("grok") {
-        return Ok(ResolvedCommand {
-            program: found.to_string_lossy().into_owned(),
-            source: "path",
-        });
-    }
     attempts.push("PATH (grok)");
-    for candidate in grok_install_candidates(
-        env_non_empty_path("GROK_HOME").as_deref(),
-        home_dir().as_deref(),
-    ) {
-        if candidate.is_file() {
-            return Ok(ResolvedCommand {
-                program: candidate.to_string_lossy().into_owned(),
-                source: "user-install",
-            });
-        }
+    if let Some(resolved) = path_candidate("grok", "path") {
+        return Ok(resolved);
     }
     attempts.push("$GROK_HOME/bin/grok, ~/.grok/bin/grok");
-    Err(format!(
-        "binaire Grok Build (grok) introuvable (essayé : {})",
-        attempts.join(", ")
-    ))
+    let grok_home = env_non_empty_path("GROK_HOME");
+    let home = home_dir();
+    if let Some(resolved) = first_existing_candidate(
+        grok_install_candidates(grok_home.as_deref(), home.as_deref()),
+        "user-install",
+    ) {
+        return Ok(resolved);
+    }
+    Err(auto_not_found("Grok Build (grok)", &attempts))
 }
 
 /// Candidats d'installation utilisateur de Kimi Code (`kimi`) hors `PATH` :
@@ -905,31 +788,22 @@ pub fn resolve_kimi_command(configured: Option<&str>) -> Result<ResolvedCommand,
         return resolved;
     }
     let mut attempts: Vec<&str> = Vec::new();
-    if let Some(found) = find_in_path("kimi") {
-        return Ok(ResolvedCommand {
-            program: found.to_string_lossy().into_owned(),
-            source: "path",
-        });
-    }
     attempts.push("PATH (kimi)");
-    for candidate in kimi_install_candidates(
-        env_non_empty_path("KIMI_INSTALL_DIR").as_deref(),
-        home_dir().as_deref(),
-    ) {
-        if candidate.is_file() {
-            return Ok(ResolvedCommand {
-                program: candidate.to_string_lossy().into_owned(),
-                source: "user-install",
-            });
-        }
+    if let Some(resolved) = path_candidate("kimi", "path") {
+        return Ok(resolved);
     }
     attempts.push("$KIMI_INSTALL_DIR/bin/kimi, ~/.kimi-code/bin/kimi");
     #[cfg(not(windows))]
     attempts.push("~/.local/bin/kimi");
-    Err(format!(
-        "binaire Kimi Code (kimi) introuvable (essayé : {})",
-        attempts.join(", ")
-    ))
+    let install_dir = env_non_empty_path("KIMI_INSTALL_DIR");
+    let home = home_dir();
+    if let Some(resolved) = first_existing_candidate(
+        kimi_install_candidates(install_dir.as_deref(), home.as_deref()),
+        "user-install",
+    ) {
+        return Ok(resolved);
+    }
+    Err(auto_not_found("Kimi Code (kimi)", &attempts))
 }
 
 /// Candidats d'installation utilisateur de Muse Code (`muse`, Meta) hors
@@ -991,36 +865,29 @@ pub fn resolve_muse_command(configured: Option<&str>) -> Result<ResolvedCommand,
         return resolved;
     }
     let mut attempts: Vec<&str> = Vec::new();
-    if let Some(found) = find_in_path("muse") {
-        return Ok(ResolvedCommand {
-            program: found.to_string_lossy().into_owned(),
-            source: "path",
-        });
-    }
     attempts.push("PATH (muse)");
-    for candidate in muse_install_candidates(
-        env_non_empty_path("MUSE_INSTALL_DIR").as_deref(),
-        home_dir().as_deref(),
-        std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .as_deref(),
-    ) {
-        if candidate.is_file() {
-            return Ok(ResolvedCommand {
-                program: candidate.to_string_lossy().into_owned(),
-                source: "user-install",
-            });
-        }
+    if let Some(resolved) = path_candidate("muse", "path") {
+        return Ok(resolved);
     }
     attempts.push("$MUSE_INSTALL_DIR/muse, $MUSE_INSTALL_DIR/bin/muse");
     #[cfg(windows)]
     attempts.push("%LOCALAPPDATA%\\Programs\\muse\\muse.exe");
     #[cfg(not(windows))]
     attempts.push("~/.local/bin/muse");
-    Err(format!(
-        "binaire Muse Code (muse) introuvable (essayé : {})",
-        attempts.join(", ")
-    ))
+    let install_dir = env_non_empty_path("MUSE_INSTALL_DIR");
+    let home = home_dir();
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    if let Some(resolved) = first_existing_candidate(
+        muse_install_candidates(
+            install_dir.as_deref(),
+            home.as_deref(),
+            local_app_data.as_deref(),
+        ),
+        "user-install",
+    ) {
+        return Ok(resolved);
+    }
+    Err(auto_not_found("Muse Code (muse)", &attempts))
 }
 
 /// Candidats d'installation utilisateur de GitHub Copilot CLI (`copilot`)
@@ -1049,28 +916,20 @@ pub fn resolve_copilot_command(configured: Option<&str>) -> Result<ResolvedComma
     if let Some(resolved) = resolve_explicit_binary(configured, "GitHub Copilot (copilot)") {
         return resolved;
     }
-    let mut attempts: Vec<&str> = Vec::new();
-    if let Some(found) = find_in_path("copilot") {
-        return Ok(ResolvedCommand {
-            program: found.to_string_lossy().into_owned(),
-            source: "path",
-        });
+    let mut attempts: Vec<&str> = vec!["PATH (copilot)"];
+    if let Some(resolved) = path_candidate("copilot", "path") {
+        return Ok(resolved);
     }
-    attempts.push("PATH (copilot)");
-    for candidate in copilot_install_candidates(home_dir().as_deref()) {
-        if candidate.is_file() {
-            return Ok(ResolvedCommand {
-                program: candidate.to_string_lossy().into_owned(),
-                source: "user-install",
-            });
-        }
+    if cfg!(not(windows)) {
+        attempts.push("~/.local/bin/copilot");
     }
-    #[cfg(not(windows))]
-    attempts.push("~/.local/bin/copilot");
-    Err(format!(
-        "binaire GitHub Copilot (copilot) introuvable (essayé : {})",
-        attempts.join(", ")
-    ))
+    let home = home_dir();
+    if let Some(resolved) =
+        first_existing_candidate(copilot_install_candidates(home.as_deref()), "user-install")
+    {
+        return Ok(resolved);
+    }
+    Err(auto_not_found("GitHub Copilot (copilot)", &attempts))
 }
 
 /// Candidats d'installation du pont ACP ZCode (`zcode-acp-server`) hors
@@ -1133,31 +992,25 @@ pub fn resolve_zcode_command(configured: Option<&str>) -> Result<ResolvedCommand
         return resolved;
     }
     let mut attempts: Vec<&str> = Vec::new();
-    if let Some(found) = find_in_path("zcode-acp-server") {
-        return Ok(ResolvedCommand {
-            program: found.to_string_lossy().into_owned(),
-            source: "path",
-        });
-    }
     attempts.push("PATH (zcode-acp-server)");
-    for (candidate, source) in zcode_bridge_candidates(
-        std::env::var_os("APPDATA").map(PathBuf::from).as_deref(),
-        home_dir().as_deref(),
-    ) {
-        if candidate.is_file() {
-            return Ok(ResolvedCommand {
-                program: candidate.to_string_lossy().into_owned(),
-                source,
-            });
-        }
+    if let Some(resolved) = path_candidate("zcode-acp-server", "path") {
+        return Ok(resolved);
     }
     #[cfg(windows)]
     attempts.push("%APPDATA%\\npm\\zcode-acp-server.cmd");
     #[cfg(not(windows))]
     attempts.push("~/.local/bin/zcode-acp-server");
-    Err(format!(
-        "binaire Z.ai ZCode (zcode-acp-server) introuvable (essayé : {}) ; installer le pont avec `npm install -g zcode-acp-server` (Node.js >= 24, ZCode Desktop/CLI requis en dessous)",
-        attempts.join(", ")
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    let home = home_dir();
+    if let Some(resolved) =
+        first_existing_with_source(zcode_bridge_candidates(appdata.as_deref(), home.as_deref()))
+    {
+        return Ok(resolved);
+    }
+    Err(auto_not_found_with_suffix(
+        "Z.ai ZCode (zcode-acp-server)",
+        &attempts,
+        " ; installer le pont avec `npm install -g zcode-acp-server` (Node.js >= 24, ZCode Desktop/CLI requis en dessous)",
     ))
 }
 
@@ -1210,61 +1063,26 @@ pub fn antigravity_install_candidates(
 /// N'utilise jamais l'application de bureau (`Antigravity.exe`) ni le pont de
 /// langage `language_server.exe`/`agentapi.bat`, qui ne sont pas des serveurs ACP.
 pub fn resolve_antigravity_command(configured: Option<&str>) -> Result<ResolvedCommand, String> {
-    if let Some(command) = configured
-        .map(str::trim)
-        .filter(|command| !command.is_empty() && !command.eq_ignore_ascii_case("auto"))
-    {
-        let path = Path::new(command);
-        if command.contains('/') || command.contains('\\') || path.is_absolute() {
-            if path.is_file() {
-                return Ok(ResolvedCommand {
-                    program: command.to_owned(),
-                    source: "config",
-                });
-            }
-            return Err(format!(
-                "binaire Antigravity CLI (agy) introuvable: {command}"
-            ));
-        }
-        if let Some(found) = find_in_path(command) {
-            return Ok(ResolvedCommand {
-                program: found.to_string_lossy().into_owned(),
-                source: "config",
-            });
-        }
-        return Err(format!(
-            "binaire Antigravity CLI (agy) introuvable: {command}"
-        ));
+    if let Some(resolved) = resolve_explicit_binary(configured, "Antigravity CLI (agy)") {
+        return resolved;
     }
-
     let mut attempts: Vec<&str> = Vec::new();
-    if let Some(found) = find_in_path("agy") {
-        return Ok(ResolvedCommand {
-            program: found.to_string_lossy().into_owned(),
-            source: "path",
-        });
-    }
     attempts.push("PATH (agy)");
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from);
-    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    for candidate in antigravity_install_candidates(home.as_deref(), local_app_data.as_deref()) {
-        if candidate.is_file() {
-            return Ok(ResolvedCommand {
-                program: candidate.to_string_lossy().into_owned(),
-                source: "user-install",
-            });
-        }
+    if let Some(resolved) = path_candidate("agy", "path") {
+        return Ok(resolved);
     }
     #[cfg(windows)]
     attempts.push("%LOCALAPPDATA%\\agy\\bin\\agy.exe");
     #[cfg(not(windows))]
     attempts.push("~/.local/bin/agy");
-    Err(format!(
-        "binaire Antigravity CLI (agy) introuvable (essayé : {})",
-        attempts.join(", ")
-    ))
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    if let Some(resolved) = first_existing_candidate(
+        antigravity_install_candidates(home_dir().as_deref(), local_app_data.as_deref()),
+        "user-install",
+    ) {
+        return Ok(resolved);
+    }
+    Err(auto_not_found("Antigravity CLI (agy)", &attempts))
 }
 
 #[cfg(windows)]
@@ -2175,6 +1993,71 @@ mod tests {
         assert_eq!(
             remap_deepseek_account_model("deepseek-flash"),
             "deepseek-flash"
+        );
+    }
+
+    #[test]
+    fn generic_resolution_helpers_pick_first_existing_and_format_attempts() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing = dir.path().join("absent-stub");
+        let present = dir.path().join("present-stub");
+        std::fs::write(&present, b"stub").unwrap();
+        let present_str = present.to_string_lossy().into_owned();
+
+        // Premier candidat existant gagne, avec sa provenance.
+        let resolved = first_existing_candidate(
+            [missing.clone(), present.clone(), missing.clone()],
+            "user-install",
+        )
+        .expect("candidat existant");
+        assert_eq!(resolved.program, present_str);
+        assert_eq!(resolved.source, "user-install");
+        assert_eq!(
+            first_existing_candidate([missing.clone()], "user-install"),
+            None
+        );
+        // Paires (chemin, source) : la source du candidat retenu est conservée.
+        let resolved = first_existing_with_source(vec![
+            (missing.clone(), "npm"),
+            (present.clone(), "user-install"),
+        ])
+        .expect("candidat existant");
+        assert_eq!(resolved.program, present_str);
+        assert_eq!(resolved.source, "user-install");
+
+        // Format des messages d'auto-détection (ordre des tentatives conservé).
+        assert_eq!(
+            auto_not_found("Exemple (ex)", &["PATH", "npm global"]),
+            "binaire Exemple (ex) introuvable (essayé : PATH, npm global)"
+        );
+        assert_eq!(
+            auto_not_found_with_suffix("Exemple (ex)", &["PATH"], " ; installer"),
+            "binaire Exemple (ex) introuvable (essayé : PATH) ; installer"
+        );
+
+        // Commande explicite : None/auto/vide → auto-détection (None ici) ;
+        // explicite existante → source `config` ; explicite absente → erreur
+        // au nom du provider.
+        assert_eq!(resolve_explicit_binary(None, "Exemple (ex)"), None);
+        assert_eq!(resolve_explicit_binary(Some(""), "Exemple (ex)"), None);
+        assert_eq!(resolve_explicit_binary(Some("  "), "Exemple (ex)"), None);
+        assert_eq!(resolve_explicit_binary(Some("auto"), "Exemple (ex)"), None);
+        assert_eq!(
+            resolve_explicit_binary(Some("  AUTO "), "Exemple (ex)"),
+            None
+        );
+        assert_eq!(
+            resolve_explicit_binary(Some(&present_str), "Exemple (ex)"),
+            Some(Ok(ResolvedCommand {
+                program: present_str.clone(),
+                source: "config",
+            }))
+        );
+        assert_eq!(
+            resolve_explicit_binary(Some("exemple-inexistant-xyz"), "Exemple (ex)"),
+            Some(Err(
+                "binaire Exemple (ex) introuvable: exemple-inexistant-xyz".to_owned()
+            ))
         );
     }
 

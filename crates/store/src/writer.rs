@@ -1,17 +1,20 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rucher_core::{Effect, Event, ThreadState};
 use rucher_protocol::{
-    ActivityEntry, CheckpointId, Project, ProjectId, RestoreId, RunId, SubagentInfo, ThreadDetail,
-    ThreadId, ThreadSearchResult, ThreadSummary,
+    ActivityEntry, Checkpoint, CheckpointId, Project, ProjectId, QueuedTurn, RestoreId, Run, RunId,
+    SubagentInfo, ThreadDetail, ThreadId, ThreadSearchResult, ThreadSummary,
 };
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::error::StoreError;
 use crate::outbox::{self, Lane, OutboxItem, RetryOutcome};
-use crate::projections::{self, CommitBatch, NewActivity, Projections};
+use crate::projections::{
+    self, CommitBatch, NewActivity, Projections, ThreadGitInfo, ThreadSendInfo, ThreadWorkspaceInfo,
+};
 use crate::schema;
 
 /// Nombre d'événements conservés par thread dans le log.
@@ -64,6 +67,35 @@ enum Request {
         thread_id: ThreadId,
         reply: Reply<Option<ThreadDetail>>,
     },
+    GetThreadSummary {
+        thread_id: ThreadId,
+        reply: Reply<Option<ThreadSummary>>,
+    },
+    GetRun {
+        thread_id: ThreadId,
+        run_id: RunId,
+        reply: Reply<Option<Run>>,
+    },
+    LoadQueue {
+        thread_id: ThreadId,
+        reply: Reply<Option<Vec<QueuedTurn>>>,
+    },
+    ListCheckpoints {
+        thread_id: ThreadId,
+        reply: Reply<Option<Vec<Checkpoint>>>,
+    },
+    ThreadWorkspaceInfo {
+        thread_id: ThreadId,
+        reply: Reply<Option<ThreadWorkspaceInfo>>,
+    },
+    ThreadGitInfo {
+        thread_id: ThreadId,
+        reply: Reply<Option<ThreadGitInfo>>,
+    },
+    ThreadSendInfo {
+        thread_id: ThreadId,
+        reply: Reply<Option<ThreadSendInfo>>,
+    },
     CancelSubagents {
         thread_id: ThreadId,
         run_id: RunId,
@@ -82,6 +114,7 @@ enum Request {
     },
     ListThreads {
         include_archived: bool,
+        project_id: Option<ProjectId>,
         reply: Reply<Vec<ThreadSummary>>,
     },
     SearchThreads {
@@ -149,6 +182,10 @@ enum Request {
     PurgeOutbox {
         reply: Reply<usize>,
     },
+    PurgeActivity {
+        max_per_thread: usize,
+        reply: Reply<usize>,
+    },
     #[cfg(test)]
     FailNextCommit {
         reply: Reply<()>,
@@ -160,6 +197,7 @@ enum Request {
 pub struct Store {
     tx: mpsc::Sender<Request>,
     data_dir: PathBuf,
+    outbox_notifier: Arc<Notify>,
 }
 
 impl Store {
@@ -186,6 +224,8 @@ impl Store {
 
         let (request_tx, request_rx) = mpsc::channel::<Request>(256);
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), StoreError>>(1);
+        let outbox_notifier = Arc::new(Notify::new());
+        let writer_notifier = Arc::clone(&outbox_notifier);
 
         std::thread::Builder::new()
             .name("rucher-store".to_owned())
@@ -200,7 +240,7 @@ impl Store {
                         return;
                     }
                 };
-                run_writer(&mut conn, request_rx, &options);
+                run_writer(&mut conn, request_rx, &options, &writer_notifier);
             })
             .map_err(StoreError::Io)?;
 
@@ -208,6 +248,7 @@ impl Store {
             Ok(Ok(())) => Ok(Self {
                 tx: request_tx,
                 data_dir,
+                outbox_notifier,
             }),
             Ok(Err(err)) => Err(err),
             Err(_) => Err(StoreError::Closed),
@@ -217,6 +258,15 @@ impl Store {
     /// Répertoire de données déduit du chemin de la base (parent).
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// Notifieur réveillé après chaque commit réussi portant des effets
+    /// outbox : un worker en attente sur `notified()` peut réclamer sans
+    /// polling. `notify_waiters` réveille tous les attenteurs enregistrés
+    /// (les deux voies) sans conserver de permis : l'appelant doit
+    /// enregistrer son `notified()` (via `enable()`) AVANT de réclamer.
+    pub fn outbox_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.outbox_notifier)
     }
 
     async fn request<T>(&self, build: impl FnOnce(Reply<T>) -> Request) -> Result<T, StoreError> {
@@ -273,6 +323,74 @@ impl Store {
             .await
     }
 
+    /// Résumé d'un thread par requête SQL dédiée (sans charger le détail).
+    pub async fn get_thread_summary(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Option<ThreadSummary>, StoreError> {
+        self.request(|reply| Request::GetThreadSummary { thread_id, reply })
+            .await
+    }
+
+    /// Un run précis d'un thread, par requête ciblée.
+    pub async fn get_run(
+        &self,
+        thread_id: ThreadId,
+        run_id: RunId,
+    ) -> Result<Option<Run>, StoreError> {
+        self.request(|reply| Request::GetRun {
+            thread_id,
+            run_id,
+            reply,
+        })
+        .await
+    }
+
+    /// File d'attente du thread (`None` si le thread n'existe pas).
+    pub async fn load_queue(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Option<Vec<QueuedTurn>>, StoreError> {
+        self.request(|reply| Request::LoadQueue { thread_id, reply })
+            .await
+    }
+
+    /// Checkpoints du thread (`None` si le thread n'existe pas).
+    pub async fn list_checkpoints(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Option<Vec<Checkpoint>>, StoreError> {
+        self.request(|reply| Request::ListCheckpoints { thread_id, reply })
+            .await
+    }
+
+    /// Métadonnées d'atelier (table `threads` uniquement).
+    pub async fn thread_workspace_info(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Option<ThreadWorkspaceInfo>, StoreError> {
+        self.request(|reply| Request::ThreadWorkspaceInfo { thread_id, reply })
+            .await
+    }
+
+    /// Métadonnées Git (table `threads` uniquement).
+    pub async fn thread_git_info(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Option<ThreadGitInfo>, StoreError> {
+        self.request(|reply| Request::ThreadGitInfo { thread_id, reply })
+            .await
+    }
+
+    /// Titre + existence d'un message utilisateur (requête ciblée).
+    pub async fn thread_send_info(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<Option<ThreadSendInfo>, StoreError> {
+        self.request(|reply| Request::ThreadSendInfo { thread_id, reply })
+            .await
+    }
+
     /// Passe en `cancelled` les sous-agents encore actifs d'un run arrêté/échoué.
     pub async fn cancel_subagents(
         &self,
@@ -317,13 +435,16 @@ impl Store {
         .await
     }
 
-    /// Liste les résumés de threads (archivés inclus si demandé).
+    /// Liste les résumés de threads par requête SQL dédiée ; filtres
+    /// `archived` et projet appliqués en SQL, ordre `created_at, rowid`.
     pub async fn list_threads(
         &self,
         include_archived: bool,
+        project_id: Option<ProjectId>,
     ) -> Result<Vec<ThreadSummary>, StoreError> {
         self.request(|reply| Request::ListThreads {
             include_archived,
+            project_id,
             reply,
         })
         .await
@@ -461,6 +582,16 @@ impl Store {
         self.request(|reply| Request::PurgeOutbox { reply }).await
     }
 
+    /// Borne le journal d'activité : conserve les `max_per_thread` dernières
+    /// entrées par thread et retourne le nombre de lignes supprimées.
+    pub async fn purge_activity(&self, max_per_thread: usize) -> Result<usize, StoreError> {
+        self.request(|reply| Request::PurgeActivity {
+            max_per_thread,
+            reply,
+        })
+        .await
+    }
+
     /// Test uniquement : fait échouer le prochain commit avant toute écriture.
     #[cfg(test)]
     pub(crate) async fn fail_next_commit(&self) {
@@ -470,10 +601,21 @@ impl Store {
     }
 }
 
-fn run_writer(conn: &mut Connection, mut rx: mpsc::Receiver<Request>, options: &StoreOptions) {
+fn run_writer(
+    conn: &mut Connection,
+    mut rx: mpsc::Receiver<Request>,
+    options: &StoreOptions,
+    outbox_notifier: &Notify,
+) {
     let mut fail_next_commit = false;
     while let Some(request) = rx.blocking_recv() {
-        handle_request(conn, request, options, &mut fail_next_commit);
+        handle_request(
+            conn,
+            request,
+            options,
+            &mut fail_next_commit,
+            outbox_notifier,
+        );
     }
 }
 
@@ -482,10 +624,21 @@ fn handle_request(
     request: Request,
     options: &StoreOptions,
     fail_next_commit: &mut bool,
+    outbox_notifier: &Notify,
 ) {
     match request {
         Request::Commit { batch, reply } => {
-            let _ = reply.send(handle_commit(conn, batch, options, fail_next_commit));
+            let has_effects = !batch.effects.is_empty();
+            let result = handle_commit(conn, batch, options, fail_next_commit);
+            let succeeded = result.is_ok();
+            let _ = reply.send(result);
+            if succeeded && has_effects {
+                // Réveille TOUTES les voies enregistrées (provider + vcs) :
+                // chaque worker enregistre son `notified()` avant de
+                // réclamer, donc aucun réveil n'est perdu entre le claim
+                // à vide et l'attente.
+                outbox_notifier.notify_waiters();
+            }
         }
         Request::InsertProject { project, reply } => {
             let _ = reply.send(projections::insert_project(conn, &project));
@@ -507,6 +660,31 @@ fn handle_request(
         }
         Request::LoadThreadDetail { thread_id, reply } => {
             let _ = reply.send(projections::load_thread_detail(conn, thread_id));
+        }
+        Request::GetThreadSummary { thread_id, reply } => {
+            let _ = reply.send(projections::get_thread_summary(conn, thread_id));
+        }
+        Request::GetRun {
+            thread_id,
+            run_id,
+            reply,
+        } => {
+            let _ = reply.send(projections::load_run(conn, thread_id, run_id));
+        }
+        Request::LoadQueue { thread_id, reply } => {
+            let _ = reply.send(projections::load_queue(conn, thread_id));
+        }
+        Request::ListCheckpoints { thread_id, reply } => {
+            let _ = reply.send(projections::list_checkpoints(conn, thread_id));
+        }
+        Request::ThreadWorkspaceInfo { thread_id, reply } => {
+            let _ = reply.send(projections::thread_workspace_info(conn, thread_id));
+        }
+        Request::ThreadGitInfo { thread_id, reply } => {
+            let _ = reply.send(projections::thread_git_info(conn, thread_id));
+        }
+        Request::ThreadSendInfo { thread_id, reply } => {
+            let _ = reply.send(projections::thread_send_info(conn, thread_id));
         }
         Request::CancelSubagents {
             thread_id,
@@ -534,9 +712,14 @@ fn handle_request(
         }
         Request::ListThreads {
             include_archived,
+            project_id,
             reply,
         } => {
-            let _ = reply.send(projections::list_thread_summaries(conn, include_archived));
+            let _ = reply.send(projections::list_thread_summaries(
+                conn,
+                include_archived,
+                project_id,
+            ));
         }
         Request::SearchThreads {
             query,
@@ -640,6 +823,12 @@ fn handle_request(
         }
         Request::PurgeOutbox { reply } => {
             let _ = reply.send(outbox::purge_finished(conn));
+        }
+        Request::PurgeActivity {
+            max_per_thread,
+            reply,
+        } => {
+            let _ = reply.send(projections::purge_activity(conn, max_per_thread));
         }
         #[cfg(test)]
         Request::FailNextCommit { reply } => {

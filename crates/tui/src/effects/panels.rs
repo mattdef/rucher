@@ -20,10 +20,10 @@ pub(super) async fn handle_sidebar_key(app: &mut App, key: KeyEvent, client: &Cl
             app.composer.focused = true;
         }
         KeyCode::Char(' ') => {
-            if let Some(thread) = app.selected_thread()
-                && !app.marked.insert(thread.id)
+            if let Some(thread_id) = app.selected_thread().map(|thread| thread.id)
+                && !app.marked.insert(thread_id)
             {
-                app.marked.remove(&thread.id);
+                app.marked.remove(&thread_id);
             }
         }
         KeyCode::Char(ch) => {
@@ -77,7 +77,7 @@ pub(super) async fn handle_transcript_key(app: &mut App, key: KeyEvent, client: 
             app.transcript.scroll = 0;
         }
         KeyCode::Char('/') => {
-            app.transcript_search_input = app.transcript.search.clone().unwrap_or_default();
+            app.transcript.search_input = app.transcript.search.clone().unwrap_or_default();
             app.overlay = Overlay::TranscriptSearch;
         }
         KeyCode::Char('n') => {
@@ -327,10 +327,7 @@ pub(super) async fn load_checkpoint_diff(
         thread_id: thread.id,
         checkpoint_id: checkpoint,
     };
-    match client
-        .call(Method::ThreadCheckpointDiff, params_value(&params))
-        .await
-    {
+    match call_with_params(app, client, Method::ThreadCheckpointDiff, &params).await {
         Ok(value) => match serde_json::from_value::<DiffSummary>(value) {
             Ok(diff) => {
                 app.diff.set_summary(diff);
@@ -549,7 +546,7 @@ async fn handle_files_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
         }
         KeyCode::Char('d') | KeyCode::Delete => {
             if let Some((path, is_dir)) = file_target(app) {
-                let Some(thread) = app.selected_thread() else {
+                let Some(thread_id) = app.selected_thread().map(|thread| thread.id) else {
                     app.error("Aucun thread sélectionné");
                     return;
                 };
@@ -561,7 +558,7 @@ async fn handle_files_panel_key(app: &mut App, key: KeyEvent, client: &Client) {
                         if is_dir { " (dossier et contenu)" } else { "" }
                     ),
                     action: ConfirmAction::DeleteFile {
-                        thread_id: thread.id,
+                        thread_id,
                         path,
                         recursive: is_dir,
                     },
@@ -675,7 +672,7 @@ pub(super) async fn run_file_search(app: &mut App, client: &Client) {
         regex: true,
         max_results: Some(200),
     };
-    match client.call(Method::FsSearch, params_value(&params)).await {
+    match call_with_params(app, client, Method::FsSearch, &params).await {
         Ok(value) => match serde_json::from_value::<FsSearchResult>(value) {
             Ok(result) => {
                 app.files.search_results = result.matches;
@@ -800,31 +797,34 @@ pub(super) fn resolve_file_link_path(app: &App, target: &FileLinkTarget) -> Opti
 pub(crate) fn safe_join(
     root: &std::path::Path,
     relative: &str,
-) -> Result<std::path::PathBuf, String> {
+) -> Result<std::path::PathBuf, RucherError> {
     use std::path::Component;
     let relative_path = std::path::Path::new(relative);
     if relative_path.is_absolute() {
-        return Err("chemin absolu refusé".to_owned());
+        return Err(RucherError::msg("chemin absolu refusé"));
     }
     let mut joined = root.to_path_buf();
     for component in relative_path.components() {
         match component {
             Component::Normal(part) => joined.push(part),
             Component::CurDir => {}
-            _ => return Err("chemin invalide".to_owned()),
+            _ => return Err(RucherError::msg("chemin invalide")),
         }
     }
     if !joined.is_file() {
-        return Err(format!("fichier introuvable : {}", joined.display()));
+        return Err(RucherError::msg(format!(
+            "fichier introuvable : {}",
+            joined.display()
+        )));
     }
     Ok(joined)
 }
 
 /// Ouvre un fichier du workspace avec l'application système par défaut
 /// (preview externe pour images/PDF/HTML sans embarquer de navigateur).
-fn open_external(app: &App, relative: &str) -> Result<(), String> {
-    let root =
-        file_workspace_root(app).ok_or_else(|| "répertoire du thread introuvable".to_owned())?;
+fn open_external(app: &App, relative: &str) -> Result<(), RucherError> {
+    let root = file_workspace_root(app)
+        .ok_or_else(|| RucherError::msg("répertoire du thread introuvable"))?;
     let path = safe_join(&root, relative)?;
     let mut command = if cfg!(target_os = "windows") {
         let mut command = std::process::Command::new("cmd");
@@ -845,7 +845,7 @@ fn open_external(app: &App, relative: &str) -> Result<(), String> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .map(|_| ())
-        .map_err(|err| format!("lancement impossible : {err}"))
+        .map_err(|err| RucherError::msg(format!("lancement impossible : {err}")))
 }
 
 pub(super) async fn handle_file_edit_key(app: &mut App, key: KeyEvent, client: &Client) {
@@ -1018,14 +1018,14 @@ async fn handle_terminal_panel_key(app: &mut App, key: KeyEvent, client: &Client
         }
         KeyCode::Char('x') => {
             if let Some(terminal) = app.terminals.terminals.get(app.terminals.selected).cloned()
-                && let Some(thread) = app.selected_thread()
+                && let Some(thread_id) = app.selected_thread().map(|thread| thread.id)
             {
                 app.overlay = Overlay::Confirm;
                 app.confirm = Some(ConfirmState {
                     title: "Fermer le terminal".to_owned(),
                     message: format!("Fermer {} ?", terminal.title),
                     action: ConfirmAction::CloseTerminal {
-                        thread_id: thread.id,
+                        thread_id,
                         terminal_id: terminal.id,
                     },
                 });
@@ -1056,10 +1056,7 @@ pub(super) async fn handle_terminal_input(app: &mut App, key: KeyEvent, client: 
         terminal_id,
         data,
     };
-    if let Err(err) = client
-        .call(Method::TerminalInput, params_value(&params))
-        .await
-    {
+    if let Err(err) = call_with_params(app, client, Method::TerminalInput, &params).await {
         app.error(format!("Terminal: {err}"));
     }
 }

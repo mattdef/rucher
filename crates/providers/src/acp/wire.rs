@@ -615,16 +615,26 @@ fn mode_surface(result: &Value) -> Option<(ModeChannel, String, Vec<String>)> {
 /// ou valeur non proposée) est une erreur explicite ; sinon aucun candidat
 /// applicable donne `value: None` (surface présente) ou `None` (surface
 /// absente). La valeur n'est proposée que si elle diffère de la courante.
-#[allow(clippy::too_many_arguments)]
-fn select_mode_change(
-    result: &Value,
-    preferred: &[&str],
-    fallback: &[&str],
-    fallback_warning: Option<&str>,
+struct SelectModeParams<'a> {
+    result: &'a Value,
+    preferred: &'a [&'a str],
+    fallback: &'a [&'a str],
+    fallback_warning: Option<&'a str>,
     required: bool,
-    missing_surface_error: &str,
-    missing_value_error: &str,
-) -> Result<Option<ModeChange>, String> {
+    missing_surface_error: &'a str,
+    missing_value_error: &'a str,
+}
+
+fn select_mode_change(params: SelectModeParams<'_>) -> Result<Option<ModeChange>, String> {
+    let SelectModeParams {
+        result,
+        preferred,
+        fallback,
+        fallback_warning,
+        required,
+        missing_surface_error,
+        missing_value_error,
+    } = params;
     let Some((channel, current, available)) = mode_surface(result) else {
         if required {
             return Err(missing_surface_error.to_owned());
@@ -681,15 +691,15 @@ pub fn select_grok_mode(
             RuntimeMode::Auto => (&["default"], &["ask", "agent"], None, false),
             RuntimeMode::FullAccess => (&["bypassPermissions"], &[], None, false),
         };
-    select_mode_change(
+    select_mode_change(SelectModeParams {
         result,
         preferred,
         fallback,
-        warning,
+        fallback_warning: warning,
         required,
-        "Grok Build: surface de modes absente (ni configOptions.mode ni modes) ; impossible de garantir le mode lecture seule (plan).",
-        "Grok Build: mode `plan` (lecture seule) non proposé par l'agent.",
-    )
+        missing_surface_error: "Grok Build: surface de modes absente (ni configOptions.mode ni modes) ; impossible de garantir le mode lecture seule (plan).",
+        missing_value_error: "Grok Build: mode `plan` (lecture seule) non proposé par l'agent.",
+    })
 }
 
 /// Choisit le mode ACP de Kimi Code en repli sûr :
@@ -713,15 +723,15 @@ pub fn select_kimi_mode(
             ),
             RuntimeMode::FullAccess => (&["auto"], &["yolo"], None, false),
         };
-    select_mode_change(
+    select_mode_change(SelectModeParams {
         result,
         preferred,
         fallback,
-        warning,
+        fallback_warning: warning,
         required,
-        "Kimi Code: surface de modes absente (ni configOptions.mode ni modes) ; impossible de garantir le mode lecture seule (plan).",
-        "Kimi Code: mode `plan` (lecture seule) non proposé par l'agent.",
-    )
+        missing_surface_error: "Kimi Code: surface de modes absente (ni configOptions.mode ni modes) ; impossible de garantir le mode lecture seule (plan).",
+        missing_value_error: "Kimi Code: mode `plan` (lecture seule) non proposé par l'agent.",
+    })
 }
 
 /// Choisit le mode ACP de Muse Code (Meta) :
@@ -739,24 +749,24 @@ pub fn select_muse_mode(
     runtime_mode: RuntimeMode,
 ) -> Result<Option<ModeChange>, String> {
     match runtime_mode {
-        RuntimeMode::Auto => select_mode_change(
+        RuntimeMode::Auto => select_mode_change(SelectModeParams {
             result,
-            &["onRequest"],
-            &["promptUnmatched", "askFirst", "agent"],
-            None,
-            false,
-            "",
-            "",
-        ),
-        RuntimeMode::FullAccess => select_mode_change(
+            preferred: &["onRequest"],
+            fallback: &["promptUnmatched", "askFirst", "agent"],
+            fallback_warning: None,
+            required: false,
+            missing_surface_error: "",
+            missing_value_error: "",
+        }),
+        RuntimeMode::FullAccess => select_mode_change(SelectModeParams {
             result,
-            &["allowAll"],
-            &["yolo"],
-            None,
-            true,
-            "Muse Code: surface de modes absente (ni configOptions.mode ni modes) ; impossible d'activer FullAccess (allowAll).",
-            "Muse Code: mode `allowAll` (FullAccess) non proposé par l'agent.",
-        ),
+            preferred: &["allowAll"],
+            fallback: &["yolo"],
+            fallback_warning: None,
+            required: true,
+            missing_surface_error: "Muse Code: surface de modes absente (ni configOptions.mode ni modes) ; impossible d'activer FullAccess (allowAll).",
+            missing_value_error: "Muse Code: mode `allowAll` (FullAccess) non proposé par l'agent.",
+        }),
         RuntimeMode::ReadOnly | RuntimeMode::AutoAcceptEdits => Err(format!(
             "Muse Code: mode Rucher {runtime_mode:?} non supporté (Muse n'expose ni lecture seule/plan ni mode édition spécifique ; seuls Auto et FullAccess le sont)."
         )),
@@ -917,13 +927,13 @@ pub fn select_zcode_mode(
         RuntimeMode::Auto => (&["build"], &["guarded"], false),
         RuntimeMode::FullAccess => (&["yolo"], &[], true),
     };
-    select_mode_change(
+    select_mode_change(SelectModeParams {
         result,
         preferred,
         fallback,
-        None,
+        fallback_warning: None,
         required,
-        match runtime_mode {
+        missing_surface_error: match runtime_mode {
             RuntimeMode::ReadOnly => {
                 "Z.ai ZCode: surface de modes absente (ni configOptions.mode ni modes) ; impossible de garantir le mode lecture seule (plan)."
             }
@@ -931,13 +941,13 @@ pub fn select_zcode_mode(
                 "Z.ai ZCode: surface de modes absente (ni configOptions.mode ni modes) ; impossible d'activer FullAccess (yolo)."
             }
         },
-        match runtime_mode {
+        missing_value_error: match runtime_mode {
             RuntimeMode::ReadOnly => {
                 "Z.ai ZCode: mode `plan` (lecture seule) non proposé par l'agent."
             }
             _ => "Z.ai ZCode: mode `yolo` (FullAccess) non proposé par l'agent.",
         },
-    )
+    })
 }
 
 pub fn extract_session_id(result: &Value) -> Option<String> {
@@ -995,14 +1005,15 @@ pub fn map_session_update(update: &Value, flavor: AcpFlavor) -> Vec<ProviderEven
             let name = string_at(update, &["kind"])
                 .or_else(|| string_at(update, &["title"]))
                 .unwrap_or_else(|| "tool".to_owned());
-            let summary = string_at(update, &["title"]).unwrap_or_else(|| id.clone());
+            let summary =
+                truncate_summary(&string_at(update, &["title"]).unwrap_or_else(|| id.clone()));
             let mut events = Vec::new();
             if let Some((child_id, child_name)) = child_session {
                 events.push(ProviderEvent::SubagentUpdated {
                     id: child_id,
                     name: child_name,
                     status: SubagentStatus::Running,
-                    summary: string_at(update, &["title"]),
+                    summary: truncate_summary_opt(string_at(update, &["title"])),
                 });
             }
             events.push(ProviderEvent::ToolCallStarted { id, name, summary });
@@ -1015,9 +1026,11 @@ pub fn map_session_update(update: &Value, flavor: AcpFlavor) -> Vec<ProviderEven
                     let id = string_at(update, &["toolCallId"])
                         .or_else(|| string_at(update, &["id"]))
                         .unwrap_or_default();
-                    let summary = string_at(update, &["title"])
-                        .or_else(|| content_text(update.get("content")))
-                        .unwrap_or_else(|| status.unwrap_or_default().to_owned());
+                    let summary = truncate_summary(
+                        &string_at(update, &["title"])
+                            .or_else(|| content_text(update.get("content")))
+                            .unwrap_or_else(|| status.unwrap_or_default().to_owned()),
+                    );
                     vec![ProviderEvent::ToolCallFinished {
                         id,
                         ok: status == Some("completed"),
@@ -1149,9 +1162,12 @@ pub struct SubagentUpdateFields {
 /// Extrait les champs d'une `sessionUpdate: subagent_update`.
 pub fn parse_subagent_update(update: &Value) -> Option<SubagentUpdateFields> {
     let id = string_at(update, &["sessionId"]).filter(|id| !id.trim().is_empty())?;
-    let title = string_at(update, &["title"]).filter(|title| !title.trim().is_empty());
-    let description =
-        string_at(update, &["description"]).filter(|description| !description.trim().is_empty());
+    let title = truncate_summary_opt(
+        string_at(update, &["title"]).filter(|title| !title.trim().is_empty()),
+    );
+    let description = truncate_summary_opt(
+        string_at(update, &["description"]).filter(|description| !description.trim().is_empty()),
+    );
     let state = string_at(update, &["state", "state"]);
     let stop_reason = string_at(update, &["state", "stopReason"]);
     let error = string_at(update, &["state", "error", "message"]);
@@ -1184,6 +1200,20 @@ pub fn subagent_status_for(
         Some("unknown") => SubagentStatus::Running,
         _ => previous,
     }
+}
+
+/// Longueur maximale (caractères) des résumés d'outils/permissions/
+/// sous-agents tronqués à la source (préfixe conservé, frontière UTF-8).
+/// Les chunks de texte assistant (`agent_message_chunk`/`agent_thought_chunk`)
+/// ne sont PAS tronqués : le flux complet doit rester intact.
+const MAX_SUMMARY_CHARS: usize = 1_000;
+
+fn truncate_summary(text: &str) -> String {
+    text.chars().take(MAX_SUMMARY_CHARS).collect()
+}
+
+fn truncate_summary_opt(text: Option<String>) -> Option<String> {
+    text.map(|text| truncate_summary(&text))
 }
 
 fn content_text(content: Option<&Value>) -> Option<String> {
@@ -1231,7 +1261,7 @@ pub fn permission_tool_and_detail(params: &Value) -> (String, String) {
         .or_else(|| string_at(params, &["toolCall", "rawInput", "file_path"]))
         .or_else(|| string_at(params, &["toolCallId"]))
         .unwrap_or_else(|| "permission demandée".to_owned());
-    (tool, detail)
+    (truncate_summary(&tool), truncate_summary(&detail))
 }
 
 /// Construit la réponse JSON-RPC à `session/request_permission` selon la décision.
@@ -2817,5 +2847,85 @@ mod tests {
             }
         }));
         assert_eq!(detail, "diff: README.md");
+    }
+
+    #[test]
+    fn tool_summaries_and_permission_detail_are_truncated_but_text_deltas_are_intact() {
+        // Titre d'outil > 1000 caractères (multibyte) : préfixe de
+        // 1000 caractères conservé, coupure propre sur frontière UTF-8.
+        let long_title = "é".repeat(1_500);
+        let events = map_session_update(
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-long",
+                "title": long_title,
+                "kind": "read"
+            }),
+            AcpFlavor::Generic,
+        );
+        assert_eq!(
+            events,
+            vec![ProviderEvent::ToolCallStarted {
+                id: "call-long".to_owned(),
+                name: "read".to_owned(),
+                summary: "é".repeat(1_000),
+            }]
+        );
+
+        // Finition sans titre : le fallback `content` est tronqué aussi.
+        let long_content = "x".repeat(1_500);
+        let events = map_session_update(
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-long",
+                "status": "completed",
+                "content": long_content
+            }),
+            AcpFlavor::Generic,
+        );
+        assert_eq!(
+            events,
+            vec![ProviderEvent::ToolCallFinished {
+                id: "call-long".to_owned(),
+                ok: true,
+                summary: "x".repeat(1_000),
+            }]
+        );
+
+        // Le flux assistant complet ne doit jamais être tronqué.
+        let long_text = "y".repeat(1_500);
+        assert_eq!(
+            map_session_update(
+                &json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": long_text }
+                }),
+                AcpFlavor::Generic,
+            ),
+            vec![ProviderEvent::TextDelta("y".repeat(1_500))]
+        );
+        assert_eq!(
+            map_session_update(
+                &json!({
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": long_text }
+                }),
+                AcpFlavor::Generic,
+            ),
+            vec![ProviderEvent::ThinkingDelta("y".repeat(1_500))]
+        );
+
+        // Permission : outil et détail tronqués à la source, préfixe gardé.
+        let (tool, detail) = permission_tool_and_detail(&json!({
+            "toolCall": {
+                "toolCallId": "call-9",
+                "title": "t".repeat(1_500),
+                "rawInput": {"command": "c".repeat(1_500)}
+            }
+        }));
+        assert_eq!(tool, "t".repeat(1_000));
+        assert_eq!(tool.chars().count(), 1_000);
+        assert_eq!(detail, "c".repeat(1_000));
+        assert_eq!(detail.chars().count(), 1_000);
     }
 }

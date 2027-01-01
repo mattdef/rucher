@@ -4,76 +4,15 @@
 use std::time::Duration;
 
 use rucher_protocol::{
-    Message, MessageRole, NotificationMethod, PermissionRequest, Run, RunCompleted, RunStatus,
-    ThreadSummary,
+    Message, MessageRole, NotificationMethod, NotificationsConfig, PermissionRequest, Run,
+    RunCompleted, RunStatus, ThreadSummary, format_duration_ms, run_duration_ms, run_status_label,
+    truncate_chars,
 };
 use rucher_store::Store;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::Orchestrator;
-
-/// Configuration de la section `[notifications]` de `config.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
-#[serde(default)]
-pub struct NotificationsConfig {
-    /// Notifications bureau (utilisées côté TUI, parsées ici aussi).
-    pub desktop: bool,
-    /// Seuil (secondes) au-delà duquel la fin d'un run est notifiée ; `0` = tous les runs.
-    pub long_run_seconds: u64,
-    /// Notifier les demandes de permission.
-    pub notify_permission: bool,
-    pub slack_url: Option<String>,
-    pub discord_url: Option<String>,
-    pub telegram_bot_token: Option<String>,
-    pub telegram_chat_id: Option<String>,
-    /// Base ntfy ; défaut `https://ntfy.sh` si un topic est présent.
-    pub ntfy_url: Option<String>,
-    pub ntfy_topic: Option<String>,
-    /// Jeton ntfy optionnel (`Authorization: Bearer …`).
-    pub ntfy_token: Option<String>,
-}
-
-impl Default for NotificationsConfig {
-    fn default() -> Self {
-        Self {
-            desktop: true,
-            long_run_seconds: 30,
-            notify_permission: true,
-            slack_url: None,
-            discord_url: None,
-            telegram_bot_token: None,
-            telegram_chat_id: None,
-            ntfy_url: None,
-            ntfy_topic: None,
-            ntfy_token: None,
-        }
-    }
-}
-
-/// Wrapper de désérialisation : seule la section `[notifications]` est lue,
-/// les autres sections du fichier sont ignorées par serde.
-#[derive(Debug, Default, serde::Deserialize)]
-struct FileConfig {
-    #[serde(default)]
-    notifications: NotificationsConfig,
-}
-
-impl NotificationsConfig {
-    /// Parse la section `[notifications]` d'un `config.toml` complet.
-    pub fn from_toml_str(source: &str) -> Result<Self, String> {
-        let parsed: FileConfig = toml::from_str(source).map_err(|err| err.to_string())?;
-        Ok(parsed.notifications)
-    }
-
-    /// Vrai si au moins un webhook est configuré.
-    pub fn has_webhooks(&self) -> bool {
-        non_empty(&self.slack_url)
-            || non_empty(&self.discord_url)
-            || (non_empty(&self.telegram_bot_token) && non_empty(&self.telegram_chat_id))
-            || non_empty(&self.ntfy_topic)
-    }
-}
 
 fn non_empty(value: &Option<String>) -> bool {
     value
@@ -83,14 +22,6 @@ fn non_empty(value: &Option<String>) -> bool {
 
 fn non_empty_str(value: &str) -> bool {
     !value.trim().is_empty()
-}
-
-/// Durée d'un run en millisecondes : `finished_at - started_at`, avec repli
-/// sur `created_at` pour le début et sur `now_ms` pour la fin.
-pub(crate) fn run_duration_ms(run: &Run, now_ms: i64) -> i64 {
-    let end = run.finished_at.unwrap_or(now_ms);
-    let start = run.started_at.unwrap_or(run.created_at);
-    (end - start).max(0)
 }
 
 /// Vrai si la fin d'un run doit être notifiée : run terminal et durée au
@@ -107,38 +38,6 @@ pub(crate) fn should_notify_run(
         return true;
     }
     i128::from(duration_ms.max(0)) >= i128::from(long_run_seconds).saturating_mul(1_000)
-}
-
-fn format_duration_ms(duration_ms: i64) -> String {
-    let total_seconds = u64::try_from(duration_ms.max(0) / 1_000).unwrap_or(0);
-    if total_seconds < 60 {
-        format!("{total_seconds} s")
-    } else {
-        let minutes = total_seconds / 60;
-        let seconds = total_seconds % 60;
-        if seconds == 0 {
-            format!("{minutes} min")
-        } else {
-            format!("{minutes} min {seconds} s")
-        }
-    }
-}
-
-fn run_status_label(status: RunStatus) -> &'static str {
-    match status {
-        RunStatus::Queued => "en attente",
-        RunStatus::Running => "en cours",
-        RunStatus::WaitingPermission => "en attente de permission",
-        RunStatus::Completed => "terminé",
-        RunStatus::Failed => "échoué",
-        RunStatus::Cancelled => "annulé",
-        RunStatus::Interrupted => "interrompu",
-    }
-}
-
-/// Tronque à `max` caractères (frontières unicode respectées).
-fn truncate_chars(text: &str, max: usize) -> String {
-    text.chars().take(max).collect()
 }
 
 /// Extrait une ligne : retours à la ligne remplacés par des espaces, extrémités
@@ -545,113 +444,6 @@ mod tests {
             risk: None,
             created_at: 0,
         }
-    }
-
-    #[test]
-    fn default_config_values() {
-        let config = NotificationsConfig::default();
-        assert!(config.desktop);
-        assert_eq!(config.long_run_seconds, 30);
-        assert!(config.notify_permission);
-        assert_eq!(config.slack_url, None);
-        assert_eq!(config.discord_url, None);
-        assert_eq!(config.telegram_bot_token, None);
-        assert_eq!(config.telegram_chat_id, None);
-        assert_eq!(config.ntfy_url, None);
-        assert_eq!(config.ntfy_topic, None);
-        assert_eq!(config.ntfy_token, None);
-        assert!(!config.has_webhooks());
-    }
-
-    #[test]
-    fn parse_partial_notifications_ignores_other_sections() {
-        let source = "\
-[server]\nhost = \"127.0.0.1\"\nport = 7878\n\n\
-[providers.fake]\nenabled = true\n\n\
-[notifications]\nslack_url = \"https://hooks.slack.com/services/xxx\"\n";
-        let config = NotificationsConfig::from_toml_str(source).unwrap();
-        assert!(config.desktop);
-        assert_eq!(config.long_run_seconds, 30);
-        assert!(config.notify_permission);
-        assert_eq!(
-            config.slack_url.as_deref(),
-            Some("https://hooks.slack.com/services/xxx")
-        );
-        assert_eq!(config.discord_url, None);
-        assert!(config.has_webhooks());
-    }
-
-    #[test]
-    fn parse_complete_notifications() {
-        let source = "\
-[notifications]\ndesktop = false\nlong_run_seconds = 0\nnotify_permission = false\n\
-slack_url = \"https://slack.example/hook\"\ndiscord_url = \"https://discord.example/hook\"\n\
-telegram_bot_token = \"123:abc\"\ntelegram_chat_id = \"42\"\n\
-ntfy_url = \"https://ntfy.example/\"\nntfy_topic = \"rucher-alerts\"\nntfy_token = \"tk_secret\"\n";
-        let config = NotificationsConfig::from_toml_str(source).unwrap();
-        assert!(!config.desktop);
-        assert_eq!(config.long_run_seconds, 0);
-        assert!(!config.notify_permission);
-        assert_eq!(
-            config.slack_url.as_deref(),
-            Some("https://slack.example/hook")
-        );
-        assert_eq!(
-            config.discord_url.as_deref(),
-            Some("https://discord.example/hook")
-        );
-        assert_eq!(config.telegram_bot_token.as_deref(), Some("123:abc"));
-        assert_eq!(config.telegram_chat_id.as_deref(), Some("42"));
-        assert_eq!(config.ntfy_url.as_deref(), Some("https://ntfy.example/"));
-        assert_eq!(config.ntfy_topic.as_deref(), Some("rucher-alerts"));
-        assert_eq!(config.ntfy_token.as_deref(), Some("tk_secret"));
-        assert!(config.has_webhooks());
-    }
-
-    #[test]
-    fn parse_without_notifications_section_uses_defaults() {
-        let config = NotificationsConfig::from_toml_str("[server]\nport = 7878\n").unwrap();
-        assert_eq!(config, NotificationsConfig::default());
-        let empty = NotificationsConfig::from_toml_str("").unwrap();
-        assert_eq!(empty, NotificationsConfig::default());
-    }
-
-    #[test]
-    fn parse_invalid_toml_is_an_error() {
-        assert!(NotificationsConfig::from_toml_str("[notifications\n").is_err());
-    }
-
-    #[test]
-    fn has_webhooks_cases() {
-        let mut config = NotificationsConfig::default();
-        assert!(!config.has_webhooks());
-
-        config.slack_url = Some(String::new());
-        assert!(!config.has_webhooks());
-        config.slack_url = Some("  ".to_owned());
-        assert!(!config.has_webhooks());
-        config.slack_url = Some("https://slack.example/hook".to_owned());
-        assert!(config.has_webhooks());
-        config.slack_url = None;
-
-        config.discord_url = Some("https://discord.example/hook".to_owned());
-        assert!(config.has_webhooks());
-        config.discord_url = None;
-
-        // Telegram exige le jeton ET le chat_id.
-        config.telegram_bot_token = Some("123:abc".to_owned());
-        assert!(!config.has_webhooks());
-        config.telegram_chat_id = Some("42".to_owned());
-        assert!(config.has_webhooks());
-        config.telegram_bot_token = None;
-        assert!(!config.has_webhooks());
-        config.telegram_chat_id = None;
-
-        // ntfy exige un topic (l'URL seule ne suffit pas).
-        config.ntfy_url = Some("https://ntfy.example".to_owned());
-        assert!(!config.has_webhooks());
-        config.ntfy_topic = Some("rucher-alerts".to_owned());
-        assert!(config.has_webhooks());
     }
 
     #[test]

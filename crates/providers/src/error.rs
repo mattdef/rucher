@@ -1,3 +1,5 @@
+use rucher_protocol::RucherError;
+
 /// Erreurs de la couche providers.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProviderError {
@@ -17,4 +19,10 @@ pub enum ProviderError {
     UnknownPermission(String),
     #[error("config error: {0}")]
     Config(String),
+}
+
+impl From<ProviderError> for RucherError {
+    fn from(err: ProviderError) -> Self {
+        Self::Message(err.to_string())
+    }
 }

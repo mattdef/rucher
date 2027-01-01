@@ -324,3 +324,428 @@ pub async fn handle_mouse(app: &mut App, mouse: MouseEvent, client: &Client) {
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::layout::Rect;
+    use ratatui::text::Line;
+    use rucher_protocol::{
+        ActivityKind, ActivityListResult, FileContent, FileDiff, FileEntry, FileStatus,
+    };
+
+    use super::*;
+    use crate::effects::test_support::{activity_entry, app_with_threads, detail_for, start_mock};
+    use crate::markdown::FileLinkTarget;
+    use crate::selection::RenderedRow;
+    use crate::state::{ActivityFilter, DiffState};
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn down(column: u16, row: u16) -> MouseEvent {
+        mouse(MouseEventKind::Down(MouseButton::Left), column, row)
+    }
+
+    async fn mock() -> (Client, crate::effects::test_support::MockServer) {
+        // Les détails renvoyés sont reconstruits par les tests via
+        // `mock_with_details` quand le contenu importe.
+        mock_with_details(Vec::new()).await
+    }
+
+    async fn mock_with_details(
+        details: Vec<ThreadDetail>,
+    ) -> (Client, crate::effects::test_support::MockServer) {
+        let by_id: std::collections::HashMap<ThreadId, ThreadDetail> =
+            details.iter().map(|d| (d.summary.id, d.clone())).collect();
+        start_mock(Arc::new(move |method, params| match method {
+            "thread.get" => {
+                let raw = params.get("threadId").and_then(Value::as_str).unwrap_or("");
+                match by_id
+                    .values()
+                    .find(|d| d.summary.id.to_string() == raw)
+                    .or_else(|| by_id.values().next())
+                {
+                    Some(detail) => Ok(serde_json::to_value(detail).unwrap()),
+                    None => Err("aucun thread factice".to_owned()),
+                }
+            }
+            "activity.list" => Ok(serde_json::to_value(ActivityListResult {
+                entries: Vec::new(),
+            })
+            .unwrap()),
+            "thread.organize" => Ok(Value::Null),
+            "fs.read" => Ok(serde_json::to_value(FileContent {
+                path: "src/lib.rs".to_owned(),
+                content: "fn main() {}".to_owned(),
+                truncated: false,
+                binary: false,
+                hash: None,
+            })
+            .unwrap()),
+            other => Err(format!("méthode inattendue: {other}")),
+        }))
+        .await
+    }
+
+    #[test]
+    fn scroll_transcript_follows_and_unfollows_at_bounds() {
+        let mut app = App::new();
+        app.transcript.max_scroll = 10;
+        app.transcript.follow = true;
+        // Défilement vers le bas en mode suivi : aucun effet.
+        scroll_transcript_by(&mut app, 3);
+        assert!(app.transcript.follow);
+        assert_eq!(app.transcript.scroll, 0);
+
+        scroll_transcript_by(&mut app, -3);
+        assert!(!app.transcript.follow);
+        assert_eq!(app.transcript.scroll, 7);
+
+        scroll_transcript_by(&mut app, -30);
+        assert_eq!(app.transcript.scroll, 0);
+        assert!(!app.transcript.follow);
+
+        // Assez de défilement vers le bas : retour au suivi.
+        scroll_transcript_by(&mut app, 30);
+        assert!(app.transcript.follow);
+        assert_eq!(app.transcript.scroll, 0);
+
+        // Hauteur nulle : toujours en suivi.
+        app.transcript.max_scroll = 0;
+        app.transcript.follow = false;
+        app.transcript.scroll = 4;
+        scroll_transcript_by(&mut app, -1);
+        assert!(app.transcript.follow);
+        assert_eq!(app.transcript.scroll, 0);
+    }
+
+    #[test]
+    fn panel_scroll_dispatches_by_panel_and_sets_focus() {
+        let mut app = App::new();
+        app.composer.focused = true;
+
+        // Diff : défilement propre du patch.
+        app.panel = Panel::Diff;
+        app.diff.scroll = 5;
+        handle_panel_scroll(&mut app, 2);
+        assert_eq!(app.diff.scroll, 7);
+        assert_eq!(app.focus, Focus::Panel);
+        assert!(!app.composer.focused);
+        handle_panel_scroll(&mut app, -20);
+        assert_eq!(app.diff.scroll, 0);
+
+        // Fichiers sans contenu ouvert : la sélection navigue, bornée.
+        app.panel = Panel::Files;
+        app.files.entries = vec![FileEntry {
+            name: "a.rs".to_owned(),
+            path: "a.rs".to_owned(),
+            is_dir: false,
+            size: 1,
+            ignored: false,
+        }];
+        app.files.selected = 0;
+        handle_panel_scroll(&mut app, 3);
+        assert_eq!(app.files.selected, 1);
+        handle_panel_scroll(&mut app, 3);
+        assert_eq!(app.files.selected, 1, "borné à la dernière ligne");
+        handle_panel_scroll(&mut app, -3);
+        assert_eq!(app.files.selected, 0);
+
+        // Fichiers avec contenu ouvert : défilement du contenu.
+        app.files.content = Some(FileContent {
+            path: "a.rs".to_owned(),
+            content: "x".to_owned(),
+            truncated: false,
+            binary: false,
+            hash: None,
+        });
+        app.files.scroll = 2;
+        handle_panel_scroll(&mut app, 4);
+        assert_eq!(app.files.scroll, 6);
+        assert_eq!(app.files.selected, 0);
+
+        // Activité : la sélection suit la molette.
+        app.panel = Panel::Activity;
+        let thread_id = ThreadId::new();
+        app.activity.set_entries(vec![
+            activity_entry(thread_id, ActivityKind::Tool, "un"),
+            activity_entry(thread_id, ActivityKind::Tool, "deux"),
+        ]);
+        app.activity.selected = 0;
+        handle_panel_scroll(&mut app, 3);
+        assert_eq!(app.activity.selected, 1);
+        handle_panel_scroll(&mut app, -3);
+        assert_eq!(app.activity.selected, 0);
+
+        // Autre panneau : aucun effet (focus conservé).
+        app.panel = Panel::Terminal;
+        app.focus = Focus::Composer;
+        handle_panel_scroll(&mut app, 3);
+        assert_eq!(app.focus, Focus::Composer);
+    }
+
+    #[test]
+    fn apply_panel_target_filters_and_normalizes() {
+        let mut app = App::new();
+        let diff = DiffState::default();
+        app.diff = diff;
+        app.diff.summary = Some(rucher_protocol::DiffSummary {
+            files: vec![
+                FileDiff {
+                    path: "src/a.rs".to_owned(),
+                    old_path: None,
+                    status: FileStatus::Modified,
+                    additions: 1,
+                    deletions: 0,
+                    binary: false,
+                    patch: Some("+a".to_owned()),
+                    truncated: false,
+                },
+                FileDiff {
+                    path: "src/b.rs".to_owned(),
+                    old_path: None,
+                    status: FileStatus::Modified,
+                    additions: 1,
+                    deletions: 0,
+                    binary: false,
+                    patch: Some("+b".to_owned()),
+                    truncated: false,
+                },
+            ],
+            total_additions: 2,
+            total_deletions: 0,
+        });
+        app.diff.set_find(Some("b.rs".to_owned()));
+        // Cible masquée par le filtre : ignorée, sélection recalée sur b.rs.
+        assert_eq!(
+            apply_panel_target(&mut app, PanelTarget::DiffFile(0)),
+            PanelMouseAction::None
+        );
+        assert_eq!(app.diff.selected_file, 1);
+        assert_eq!(
+            apply_panel_target(&mut app, PanelTarget::DiffScope),
+            PanelMouseAction::CycleDiffScope
+        );
+        assert_eq!(
+            apply_panel_target(&mut app, PanelTarget::FilesEntry(2)),
+            PanelMouseAction::OpenFile(2)
+        );
+        assert_eq!(app.files.selected, 2);
+
+        // Activité : entrée masquée par le filtre ignorée.
+        let thread_id = ThreadId::new();
+        app.activity.set_entries(vec![
+            activity_entry(thread_id, ActivityKind::Tool, "outil"),
+            activity_entry(thread_id, ActivityKind::Error, "erreur"),
+        ]);
+        app.activity.filter = ActivityFilter::Errors;
+        app.activity.selected = 1;
+        assert_eq!(
+            apply_panel_target(&mut app, PanelTarget::ActivityEntry(0)),
+            PanelMouseAction::None
+        );
+        assert_eq!(app.activity.selected, 1);
+        assert_eq!(
+            apply_panel_target(&mut app, PanelTarget::ActivityEntry(1)),
+            PanelMouseAction::ActivateActivity(1)
+        );
+        assert_eq!(
+            apply_panel_target(&mut app, PanelTarget::ActivityTab(ActivityFilter::Tools)),
+            PanelMouseAction::None
+        );
+        assert_eq!(app.activity.filter, ActivityFilter::Tools);
+        // La sélection a été recalée sur l'entrée visible (outil).
+        assert_eq!(app.activity.selected, 0);
+    }
+
+    fn sidebar_layout(app: &mut App) {
+        app.layout.sidebar = Rect::new(0, 0, 12, 10);
+        app.layout.sidebar_inner = Rect::new(1, 1, 10, 8);
+        app.layout.sidebar_rows = vec![Some(0), Some(1)];
+        app.layout.sidebar_offset = 0;
+    }
+
+    #[tokio::test]
+    async fn sidebar_click_selects_thread_and_wheel_navigates() {
+        let (mut app, _alpha, first, second) = app_with_threads();
+        sidebar_layout(&mut app);
+        let (client, server) =
+            mock_with_details(vec![detail_for(&first), detail_for(&second)]).await;
+
+        // Clic sur la ligne du second thread : sélection + chargement.
+        handle_mouse(&mut app, down(2, 2), &client).await;
+        assert_eq!(app.focus, Focus::Sidebar);
+        assert_eq!(app.selected, 1);
+        assert!(!app.composer.focused);
+        assert_eq!(server.count("thread.get"), 1);
+        assert_eq!(server.count("thread.organize"), 1);
+
+        // Molette vers le haut dans la barre latérale : thread précédent.
+        handle_mouse(&mut app, mouse(MouseEventKind::ScrollUp, 2, 2), &client).await;
+        assert_eq!(app.selected, 0);
+
+        // Déjà en haut : la molette vers le haut ne change rien.
+        let before = server.count("thread.get");
+        handle_mouse(&mut app, mouse(MouseEventKind::ScrollUp, 2, 2), &client).await;
+        assert_eq!(app.selected, 0);
+        assert_eq!(server.count("thread.get"), before);
+    }
+
+    #[tokio::test]
+    async fn transcript_click_drag_and_release_starts_selection() {
+        let (mut app, _alpha, _first, _second) = app_with_threads();
+        app.layout.transcript = Rect::new(20, 0, 30, 10);
+        app.layout.transcript_text = crate::selection::RenderedTextArea {
+            rect: Rect::new(20, 0, 30, 10),
+            rows: vec![RenderedRow::from_line(
+                &Line::from("bonjour le monde"),
+                0,
+                "",
+            )],
+        };
+        let (client, _server) = mock().await;
+
+        handle_mouse(&mut app, down(21, 0), &client).await;
+        assert_eq!(app.focus, Focus::Transcript);
+        assert!(!app.composer.focused);
+        let selection = app.selection.expect("sélection démarrée");
+        assert_eq!(selection.area, SelectionArea::Transcript);
+
+        handle_mouse(
+            &mut app,
+            mouse(MouseEventKind::Drag(MouseButton::Left), 25, 0),
+            &client,
+        )
+        .await;
+        let selection = app.selection.expect("sélection prolongée");
+        assert!(!selection.is_click());
+
+        handle_mouse(
+            &mut app,
+            mouse(MouseEventKind::Up(MouseButton::Left), 25, 0),
+            &client,
+        )
+        .await;
+        // La copie peut réussir ou échouer selon l'environnement (presse-
+        // papiers), mais un retour doit être affiché dans les deux cas.
+        assert!(
+            app.status.contains("Sélection copiée") || app.status.contains("Copie impossible"),
+            "{}",
+            app.status
+        );
+
+        // Clic simple (sans glissement) : aucune sélection conservée.
+        handle_mouse(&mut app, down(21, 0), &client).await;
+        handle_mouse(
+            &mut app,
+            mouse(MouseEventKind::Up(MouseButton::Left), 21, 0),
+            &client,
+        )
+        .await;
+        assert!(app.selection.is_none());
+    }
+
+    #[tokio::test]
+    async fn composer_click_focuses_and_overlay_blocks_mouse() {
+        let (mut app, _alpha, _first, _second) = app_with_threads();
+        app.layout.composer = Rect::new(0, 20, 40, 3);
+        app.layout.composer_text = crate::selection::RenderedTextArea {
+            rect: Rect::new(0, 20, 40, 3),
+            rows: vec![RenderedRow::from_line(&Line::from("brouillon"), 0, "")],
+        };
+        let (client, _server) = mock().await;
+
+        handle_mouse(&mut app, down(1, 20), &client).await;
+        assert_eq!(app.focus, Focus::Composer);
+        assert!(app.composer.focused);
+        assert_eq!(app.selection.map(|s| s.area), Some(SelectionArea::Composer));
+
+        // Overlay ouvert : la souris est ignorée.
+        app.overlay = Overlay::Palette;
+        app.focus = Focus::Sidebar;
+        app.selection = None;
+        handle_mouse(&mut app, down(1, 20), &client).await;
+        assert_eq!(app.focus, Focus::Sidebar);
+        assert!(app.selection.is_none());
+    }
+
+    #[tokio::test]
+    async fn ctrl_click_file_link_opens_file_and_outside_workspace_errors() {
+        let (mut app, _alpha, _first, _second) = app_with_threads();
+        app.layout.transcript = Rect::new(20, 0, 30, 10);
+        let link_rect = Rect::new(21, 0, 10, 1);
+        app.layout.transcript_file_links = vec![(
+            link_rect,
+            FileLinkTarget {
+                path: "src/lib.rs".to_owned(),
+                line: Some(4),
+            },
+        )];
+        let (client, _server) = mock().await;
+        let ctrl_click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 22,
+            row: 0,
+            modifiers: KeyModifiers::CONTROL,
+        };
+
+        handle_mouse(&mut app, ctrl_click, &client).await;
+        assert_eq!(app.panel, Panel::Files);
+        assert_eq!(app.focus, Focus::Panel);
+        assert_eq!(app.files.path.as_deref(), Some("src/lib.rs"));
+        assert_eq!(app.files.scroll, 3, "ligne 4 - 1");
+
+        // Référence hors workspace : erreur affichée, panneau inchangé.
+        app.panel = Panel::None;
+        app.layout.transcript_file_links = vec![(
+            link_rect,
+            FileLinkTarget {
+                path: "C:/ailleurs/x.rs".to_owned(),
+                line: None,
+            },
+        )];
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                modifiers: KeyModifiers::CONTROL,
+                ..ctrl_click
+            },
+            &client,
+        )
+        .await;
+        assert_eq!(app.panel, Panel::None);
+        assert!(app.status.contains("hors du workspace"), "{}", app.status);
+    }
+
+    #[tokio::test]
+    async fn panel_click_on_file_entry_opens_it() {
+        let (mut app, _alpha, _first, _second) = app_with_threads();
+        app.layout.panel = Some(Rect::new(40, 0, 30, 10));
+        app.layout.panel_inner = Some(Rect::new(41, 1, 28, 8));
+        app.files.entries = vec![FileEntry {
+            name: "lib.rs".to_owned(),
+            path: "src/lib.rs".to_owned(),
+            is_dir: false,
+            size: 3,
+            ignored: false,
+        }];
+        let row = app.files.nav_count(); // première entrée réelle
+        app.layout.panel_targets = vec![(Rect::new(41, 1, 28, 1), PanelTarget::FilesEntry(row))];
+        let (client, server) = mock().await;
+
+        handle_mouse(&mut app, down(42, 1), &client).await;
+        assert_eq!(app.focus, Focus::Panel);
+        assert_eq!(app.files.selected, row);
+        assert!(app.files.content.is_some());
+        assert_eq!(server.count("fs.read"), 1);
+    }
+}

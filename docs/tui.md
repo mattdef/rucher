@@ -355,10 +355,16 @@ La TUI couvre le cœur du pilotage d'agents :
   fin du tour. Les protocoles qui n'émettent pas d'événement de sous-agent (ex. Vibe)
   n'affichent simplement rien.
 - Rendu Markdown du transcript avec coloration syntaxique des blocs de code
-  (`pulldown-cmark` + `syntect`), blocs non fermés gérés, cache de rendu par message et
-  virtualisation des lignes visibles (`transcript::virtualize` / `window`).
+  (`pulldown-cmark` + `syntect`), blocs non fermés gérés. Le rendu est fenêtré par
+  blocs avec hauteurs visuelles mises en cache (`transcript::virtualize_rows_window`) :
+  seule la fenêtre visible est matérialisée à chaque frame. Les caches Markdown sont
+  des LRU bornés clé par empreinte du contenu et du thème (invalidés au rechargement
+  à chaud du thème), le Markdown en streaming est incrémental et les blocs sans
+  langage n'empruntent pas syntect ; le parser vt100 d'un terminal est libéré à sa
+  fermeture (`TerminalExited`).
 - Streaming throttlé : les deltas `run.delta` sont bufferisés et appliqués au tick TUI
-  (120 ms), et le message en cours est mis en cache Markdown par run ; un burst de
+  (120 ms, intervalle fixe ; un `RunDelta` seul ne déclenche pas de redraw avant le
+  tick), et le message en cours est mis en cache Markdown par run ; un burst de
   deltas ne déclenche plus un re-parsing complet par delta.
 - Rewind / rollback (time travel unifié) : `rewind` et `rollback` passent par la même
   restauration côté serveur et la TUI n'affiche le succès qu'après la réponse RPC (qui

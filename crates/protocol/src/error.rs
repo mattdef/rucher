@@ -121,6 +121,38 @@ pub struct RpcError {
     pub data: Option<Value>,
 }
 
+/// Erreur commune aux frontières (client, serveur, TUI, CLI) : chaque
+/// variante affiche exactement le message de l'erreur d'origine (`{0}`),
+/// afin que les chaînes affichées restent identiques aux anciennes erreurs
+/// `String`/`Box<dyn Error>` qu'elle remplace.
+#[derive(Debug, thiserror::Error)]
+pub enum RucherError {
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Json(#[from] serde_json::Error),
+    #[error("{0}")]
+    Rpc(#[from] RpcError),
+    #[error("{0}")]
+    TomlDe(#[from] toml::de::Error),
+    #[error("{0}")]
+    Message(String),
+}
+
+impl RucherError {
+    /// Construit une erreur à partir d'un message libre (texte déjà formaté
+    /// par l'appelant, identique à l'ancien `String` d'erreur).
+    pub fn msg(message: impl Into<String>) -> Self {
+        Self::Message(message.into())
+    }
+}
+
+impl From<crate::config::ConfigPathError> for RucherError {
+    fn from(err: crate::config::ConfigPathError) -> Self {
+        Self::Message(err.to_string())
+    }
+}
+
 impl RpcError {
     /// Construit une erreur sans données additionnelles.
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
@@ -144,6 +176,43 @@ impl RpcError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rucher_error_display_preserves_original_messages() {
+        // Message libre : identique à l'ancienne chaîne `String`.
+        assert_eq!(RucherError::msg("boom").to_string(), "boom");
+        assert_eq!(
+            RucherError::msg(format!("préfixe: {0}", "détail")).to_string(),
+            "préfixe: détail"
+        );
+        // Conversions `#[from]` : le texte affiché est celui de l'erreur source.
+        let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "fichier absent");
+        let io_expected = io_err.to_string();
+        let rucher_io: RucherError = io_err.into();
+        assert_eq!(rucher_io.to_string(), io_expected);
+        assert!(matches!(rucher_io, RucherError::Io(_)));
+
+        let json_err = serde_json::from_str::<serde_json::Value>("{oups").unwrap_err();
+        let json_expected = json_err.to_string();
+        let rucher_json: RucherError = json_err.into();
+        assert_eq!(rucher_json.to_string(), json_expected);
+        assert!(matches!(rucher_json, RucherError::Json(_)));
+
+        let rpc_err = RpcError::new(ErrorCode::NotFound, "introuvable");
+        let rucher_rpc: RucherError = rpc_err.into();
+        assert_eq!(rucher_rpc.to_string(), "introuvable");
+        assert!(matches!(rucher_rpc, RucherError::Rpc(_)));
+
+        let toml_err = toml::from_str::<toml::Value>("cles = [").unwrap_err();
+        let toml_expected = toml_err.to_string();
+        let rucher_toml: RucherError = toml_err.into();
+        assert_eq!(rucher_toml.to_string(), toml_expected);
+        assert!(matches!(rucher_toml, RucherError::TomlDe(_)));
+
+        // `ConfigPathError` : même chaîne que son `Display` d'origine.
+        let config_err: RucherError = crate::config::ConfigPathError::HomeDirUnavailable.into();
+        assert_eq!(config_err.to_string(), "home directory unavailable");
+    }
 
     #[test]
     fn error_code_round_trips_unknown_values() {

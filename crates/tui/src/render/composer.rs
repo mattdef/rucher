@@ -160,7 +160,7 @@ fn build_composer_lines(
 
 pub(super) fn draw_composer(frame: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::Composer;
-    let title = if app.queue_edit_run.is_some() {
+    let title = if app.queue_state.edit_run.is_some() {
         Line::from(Span::styled(
             " Édition message en file ",
             Style::default()

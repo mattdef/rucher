@@ -141,23 +141,48 @@ async fn lane_loop<E: EffectExecutor>(
     lane: Lane,
     shutdown: CancellationToken,
 ) {
+    let notifier = worker.store.outbox_notifier();
+    let base = worker.config.poll_interval;
+    // Backoff idle progressif : base (25 ms par défaut) doublée à chaque
+    // attente pleine, jusqu'à 500 ms (au moins la base configurée).
+    let max_idle = Duration::from_millis(500).max(base);
+    let mut idle = base;
     loop {
         if shutdown.is_cancelled() {
             break;
         }
+        // Enregistrer l'attente AVANT le claim : un commit survenant
+        // pendant `process_next` réveille ce futur déjà enregistré
+        // (`notify_waiters`), aucun réveil perdu entre claim à vide et attente.
+        let notified = notifier.notified();
+        tokio::pin!(notified);
+        let _ = notified.as_mut().enable();
         match worker.process_next(lane).await {
-            Ok(true) => continue,
+            Ok(true) => {
+                idle = base;
+                continue;
+            }
             Ok(false) => {
                 tokio::select! {
                     () = shutdown.cancelled() => break,
-                    () = tokio::time::sleep(worker.config.poll_interval) => {}
+                    _ = &mut notified => {
+                        idle = base;
+                    }
+                    () = tokio::time::sleep(idle) => {
+                        idle = idle.checked_mul(2).unwrap_or(max_idle).min(max_idle);
+                    }
                 }
             }
             Err(err) => {
                 error!(%lane, error = %err, "outbox worker error");
                 tokio::select! {
                     () = shutdown.cancelled() => break,
-                    () = tokio::time::sleep(worker.config.poll_interval) => {}
+                    _ = &mut notified => {
+                        idle = base;
+                    }
+                    () = tokio::time::sleep(idle) => {
+                        idle = idle.checked_mul(2).unwrap_or(max_idle).min(max_idle);
+                    }
                 }
             }
         }

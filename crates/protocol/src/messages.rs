@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::PROTOCOL_VERSION;
+use crate::config::NotificationsConfig;
 use crate::error::{ErrorCode, RpcError};
 use crate::ids::{CheckpointId, MessageId, PermissionId, ProjectId, RunId, ThreadId};
 use crate::types::{
@@ -686,6 +687,10 @@ pub struct ConfigSnapshot {
     pub providers: Vec<ProviderConfigSnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<AgentConfigSnapshot>,
+    /// Section `[notifications]` effectivement lue dans `config.toml`
+    /// (défauts si absente ou illisible) : consommée par la TUI au démarrage.
+    #[serde(default)]
+    pub notifications: NotificationsConfig,
 }
 
 /// Provider tel que décrit par `config.toml`, complété de la détection du

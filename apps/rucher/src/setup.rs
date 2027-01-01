@@ -1,7 +1,8 @@
 //! Commande `rucher setup` : détection des agents et écriture de `config.toml`.
 
-use std::error::Error;
 use std::path::Path;
+
+use rucher_protocol::RucherError;
 
 use rucher_store::resolve_config_path;
 
@@ -143,7 +144,7 @@ pub(super) fn apply_setup(
     toml_text: &str,
     dry_run: bool,
     force: bool,
-) -> Result<SetupOutcome, Box<dyn Error>> {
+) -> Result<SetupOutcome, RucherError> {
     if path.exists() && !force {
         return Ok(SetupOutcome::AlreadyExists);
     }
@@ -154,7 +155,7 @@ pub(super) fn apply_setup(
     Ok(SetupOutcome::Written)
 }
 
-fn write_config_atomic(path: &Path, content: &str) -> Result<(), Box<dyn Error>> {
+fn write_config_atomic(path: &Path, content: &str) -> Result<(), RucherError> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -195,7 +196,7 @@ fn write_config_atomic(path: &Path, content: &str) -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
-pub(super) fn cmd_setup(args: SetupArgs) -> Result<(), Box<dyn Error>> {
+pub(super) fn cmd_setup(args: SetupArgs) -> Result<(), RucherError> {
     let detected = detect_setup_providers();
     if detected.is_empty() {
         println!(

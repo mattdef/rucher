@@ -1,4 +1,4 @@
-use super::load::{list_thread_ids, load_projects};
+use super::load::{list_thread_ids_filtered, load_projects};
 use super::*;
 
 pub(crate) fn append_activity(
@@ -34,21 +34,23 @@ pub(crate) fn load_activity(
     limit: Option<u32>,
 ) -> Result<Vec<ActivityEntry>, StoreError> {
     let thread_param = thread_id.map(|id| id.to_string());
-    let base = "SELECT id, thread_id, run_id, kind, message, created_at FROM activity \
-                WHERE (?1 IS NULL OR thread_id = ?1)";
     let mut entries = Vec::new();
     let limit = limit.map(i64::from);
 
     let raw_rows: Vec<ActivityRow> = match limit {
         Some(limit) => {
-            let sql = format!("{base} ORDER BY id DESC LIMIT ?2");
-            let mut stmt = conn.prepare(&sql)?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, thread_id, run_id, kind, message, created_at FROM activity \
+                 WHERE (?1 IS NULL OR thread_id = ?1) ORDER BY id DESC LIMIT ?2",
+            )?;
             let rows = stmt.query_map(params![thread_param, limit], map_activity_row)?;
             rows.collect::<Result<Vec<_>, _>>()?
         }
         None => {
-            let sql = format!("{base} ORDER BY id ASC");
-            let mut stmt = conn.prepare(&sql)?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, thread_id, run_id, kind, message, created_at FROM activity \
+                 WHERE (?1 IS NULL OR thread_id = ?1) ORDER BY id ASC",
+            )?;
             let rows = stmt.query_map(params![thread_param], map_activity_row)?;
             rows.collect::<Result<Vec<_>, _>>()?
         }
@@ -68,6 +70,24 @@ pub(crate) fn load_activity(
         entries.reverse();
     }
     Ok(entries)
+}
+
+/// Purge bornée : ne conserve que les `max_per_thread` dernières entrées
+/// (par `id` décroissant) de chaque thread ; les entrées sans thread
+/// (`thread_id` NULL) forment un groupe unique. Retourne le nombre supprimé.
+pub(crate) fn purge_activity(
+    conn: &Connection,
+    max_per_thread: usize,
+) -> Result<usize, StoreError> {
+    let keep = max_per_thread.min(i64::MAX as usize) as i64;
+    let deleted = conn.execute(
+        "DELETE FROM activity WHERE id IN (\
+         SELECT id FROM (\
+         SELECT id, ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY id DESC) AS rn \
+         FROM activity) WHERE rn > ?1)",
+        params![keep],
+    )?;
+    Ok(deleted)
 }
 
 type ActivityRow = (i64, Option<String>, Option<String>, String, String, i64);
@@ -98,13 +118,10 @@ pub(crate) fn search_threads(
     if needle.is_empty() {
         return Ok(ThreadSearchResult { threads, hits });
     }
-    for thread_id in list_thread_ids(conn, include_archived)? {
+    for thread_id in list_thread_ids_filtered(conn, include_archived, project_id)? {
         let Some(detail) = load_thread_detail(conn, thread_id)? else {
             continue;
         };
-        if project_id.is_some_and(|id| detail.summary.project_id != id) {
-            continue;
-        }
         let mut matched = false;
         if detail.summary.title.to_lowercase().contains(&needle) {
             matched = true;
@@ -141,11 +158,14 @@ pub(crate) fn search_threads(
             });
         }
         for message in &detail.messages {
-            if message.content.to_lowercase().contains(&needle) {
+            // Un seul `to_lowercase()` par message, réutilisé pour le test
+            // et pour la position — convertie en caractères (pas en octets)
+            // avant de découper le contenu original.
+            let lower = message.content.to_lowercase();
+            if let Some(pos) = lower.find(&needle) {
                 matched = true;
-                let lower = message.content.to_lowercase();
-                let pos = lower.find(&needle).unwrap_or(0);
-                let start = pos.saturating_sub(40);
+                let char_pos = lower[..pos].chars().count();
+                let start = char_pos.saturating_sub(40);
                 let snippet: String = message
                     .content
                     .chars()

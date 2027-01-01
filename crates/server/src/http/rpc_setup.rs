@@ -4,18 +4,18 @@
 //! échouer sur un fichier absent ou illisible (l'erreur de parse est
 //! rapportée dans le snapshot). `config.update` applique les changements
 //! à la table TOML existante (sections inconnues préservées), valide le
-//! résultat, l'écrit atomiquement, puis recharge le registre à chaud.
+//! résultat, l'écrit de manière atomique, puis recharge le registre à chaud.
+//! Les deux handlers délèguent tout l'I/O fichier à `spawn_blocking`.
 
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rucher_protocol::{AgentConfigSnapshot, ConfigSnapshot, ModelInfo, ProviderConfigSnapshot};
+use rucher_protocol::{
+    AgentConfigSnapshot, ConfigSnapshot, ModelInfo, NotificationsConfig, ProviderConfigSnapshot,
+};
 use rucher_providers::{
-    AgentCatalog, AgentConfig, ProviderConfig, ProviderRegistry, ProvidersConfig, find_in_path,
-    resolve_antigravity_command, resolve_claude_command, resolve_codex_command,
-    resolve_copilot_command, resolve_deepseek_command, resolve_grok_command, resolve_kimi_command,
-    resolve_muse_command, resolve_opencode_command, resolve_vibe_acp_command,
-    resolve_zcode_command,
+    AgentCatalog, AgentConfig, PROVIDER_DESCRIPTORS, ProviderConfig, ProviderDescriptor,
+    ProviderRegistry, ProvidersConfig, find_in_path, provider_descriptor,
 };
 
 use super::*;
@@ -34,12 +34,24 @@ pub(super) async fn dispatch(
             check_scopes(scopes, Scopes::READ)?;
             let _params: ConfigGetParams =
                 optional_params::<ConfigGetParams>(request)?.unwrap_or_default();
-            to_value(&snapshot(state)?)
+            // Lecture/parse du fichier + détection des binaires : thread
+            // bloquant, jamais le runtime async.
+            let state = Arc::clone(state);
+            let snap = tokio::task::spawn_blocking(move || snapshot(&state))
+                .await
+                .map_err(|err| blocking_join_error("config.get", err))??;
+            to_value(&snap)
         }
         Method::ConfigUpdate => {
             check_scopes(scopes, Scopes::OPERATE)?;
             let params: ConfigUpdateParams = parse_params(request)?;
-            to_value(&apply_update(state, &params)?)
+            // Lecture/application/écriture du fichier + rebuild du registre
+            // (hot-swap sur le thread bloquant, sémantique inchangée).
+            let state = Arc::clone(state);
+            let snap = tokio::task::spawn_blocking(move || apply_update(&state, &params))
+                .await
+                .map_err(|err| blocking_join_error("config.update", err))??;
+            to_value(&snap)
         }
         _ => Err(protocol_error(
             ErrorCode::InvalidRequest,
@@ -91,6 +103,7 @@ struct LoadedConfig {
     parse_error: Option<String>,
     providers: ProvidersConfig,
     agents: rucher_providers::AgentsConfig,
+    notifications: NotificationsConfig,
 }
 
 fn load_config(path: &Path) -> LoadedConfig {
@@ -102,6 +115,7 @@ fn load_config(path: &Path) -> LoadedConfig {
                 parse_error: None,
                 providers: ProvidersConfig::default(),
                 agents: Default::default(),
+                notifications: NotificationsConfig::default(),
             };
         }
         Err(err) => {
@@ -110,6 +124,7 @@ fn load_config(path: &Path) -> LoadedConfig {
                 parse_error: Some(format!("lecture de config impossible: {err}")),
                 providers: ProvidersConfig::default(),
                 agents: Default::default(),
+                notifications: NotificationsConfig::default(),
             };
         }
     };
@@ -119,6 +134,7 @@ fn load_config(path: &Path) -> LoadedConfig {
             parse_error: Some(err.to_string()),
             providers: ProvidersConfig::default(),
             agents: Default::default(),
+            notifications: NotificationsConfig::default(),
         };
     }
     let mut parse_error = None;
@@ -138,108 +154,33 @@ fn load_config(path: &Path) -> LoadedConfig {
             Default::default()
         }
     };
+    // `[notifications]` : même repli best-effort que les autres sections —
+    // défauts sur fichier absent/illisible, erreur consignée si aucun autre
+    // parse n'a déjà échoué.
+    let notifications = match NotificationsConfig::from_toml_str(&source) {
+        Ok(notifications) => notifications,
+        Err(err) => {
+            if parse_error.is_none() {
+                parse_error = Some(err.to_string());
+            }
+            NotificationsConfig::default()
+        }
+    };
     LoadedConfig {
         exists: true,
         parse_error,
         providers,
         agents,
+        notifications,
     }
 }
 
-/// Métadonnées codées côté serveur des providers connus, dans l'ordre.
-struct KnownProvider {
-    id: &'static str,
-    label: &'static str,
-    description: &'static str,
-    default_args: &'static [&'static str],
-}
-
-const KNOWN_PROVIDERS: &[KnownProvider] = &[
-    KnownProvider {
-        id: "codex",
-        label: "Codex CLI",
-        description: "Codex app-server",
-        default_args: &["app-server"],
-    },
-    KnownProvider {
-        id: "opencode",
-        label: "OpenCode",
-        description: "OpenCode ACP (opencode acp)",
-        default_args: &["acp"],
-    },
-    KnownProvider {
-        id: "vibe",
-        label: "Mistral Vibe",
-        description: "Mistral Vibe ACP (vibe-acp)",
-        default_args: &[],
-    },
-    KnownProvider {
-        id: "antigravity",
-        label: "Google Antigravity",
-        description: "Google Antigravity CLI (agy acp)",
-        default_args: &["acp"],
-    },
-    KnownProvider {
-        id: "claude",
-        label: "Claude CLI",
-        description: "Claude Agent ACP (claude-agent-acp)",
-        default_args: &[],
-    },
-    KnownProvider {
-        id: "deepseek",
-        label: "DeepSeek Harness",
-        description: "DeepSeek Harness ACP (dsh --profile acp)",
-        default_args: &["--profile", "acp"],
-    },
-    KnownProvider {
-        id: "grok",
-        label: "Grok Build",
-        description: "Grok Build ACP (grok agent stdio)",
-        default_args: &["agent", "stdio"],
-    },
-    KnownProvider {
-        id: "kimi",
-        label: "Kimi Code",
-        description: "Kimi Code CLI ACP (kimi acp)",
-        default_args: &["acp"],
-    },
-    KnownProvider {
-        id: "muse",
-        label: "Muse Code",
-        description: "Muse Code ACP (muse acp)",
-        default_args: &["acp"],
-    },
-    KnownProvider {
-        id: "copilot",
-        label: "GitHub Copilot",
-        description: "GitHub Copilot CLI ACP (copilot --acp --stdio)",
-        default_args: &["--acp", "--stdio"],
-    },
-    KnownProvider {
-        id: "zcode",
-        label: "Z.ai ZCode",
-        description: "Z.ai ZCode ACP (zcode-acp-server)",
-        default_args: &[],
-    },
-];
-
 /// Détection du binaire d'un provider connu, même désactivé.
-fn detected_for_known(id: &str, configured: Option<&str>) -> (Option<String>, Option<String>) {
-    let resolved = match id {
-        "codex" => resolve_codex_command(configured),
-        "opencode" => resolve_opencode_command(configured),
-        "vibe" => resolve_vibe_acp_command(configured),
-        "antigravity" => resolve_antigravity_command(configured),
-        "claude" => resolve_claude_command(configured),
-        "deepseek" => resolve_deepseek_command(configured),
-        "grok" => resolve_grok_command(configured),
-        "kimi" => resolve_kimi_command(configured),
-        "muse" => resolve_muse_command(configured),
-        "copilot" => resolve_copilot_command(configured),
-        "zcode" => resolve_zcode_command(configured),
-        _ => return (None, None),
-    };
-    match resolved {
+fn detected_for_descriptor(
+    descriptor: &ProviderDescriptor,
+    configured: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    match (descriptor.resolve)(configured) {
         Ok(resolved) => (Some(resolved.program), Some(resolved.source.to_owned())),
         Err(_) => (None, None),
     }
@@ -329,16 +270,16 @@ fn snapshot(state: &AppState) -> Result<ConfigSnapshot, RpcError> {
     let loaded = load_config(&path);
 
     let mut providers: Vec<ProviderConfigSnapshot> = Vec::new();
-    for known in KNOWN_PROVIDERS {
-        let file_config = loaded.providers.providers.get(known.id);
+    for descriptor in PROVIDER_DESCRIPTORS {
+        let file_config = loaded.providers.providers.get(descriptor.id);
         let command = file_config.and_then(|config| normalized_command(config.command.as_deref()));
-        let detected = detected_for_known(known.id, command.as_deref());
+        let detected = detected_for_descriptor(descriptor, command.as_deref());
         providers.push(provider_snapshot(
             state,
-            known.id,
-            known.label,
-            known.description,
-            known.default_args,
+            descriptor.id,
+            descriptor.label,
+            descriptor.description,
+            descriptor.default_args,
             file_config,
             detected,
         ));
@@ -346,7 +287,7 @@ fn snapshot(state: &AppState) -> Result<ConfigSnapshot, RpcError> {
     // Autres identifiants présents dans `[providers]` du fichier, triés
     // (`BTreeMap`) : métadonnées minimales et détection générique.
     for (id, file_config) in &loaded.providers.providers {
-        if KNOWN_PROVIDERS.iter().any(|known| known.id == id) {
+        if provider_descriptor(id).is_some() {
             continue;
         }
         let command = normalized_command(file_config.command.as_deref());
@@ -415,6 +356,7 @@ fn snapshot(state: &AppState) -> Result<ConfigSnapshot, RpcError> {
         parse_error: loaded.parse_error,
         providers,
         agents,
+        notifications: loaded.notifications,
     })
 }
 

@@ -116,15 +116,25 @@ pub(crate) fn claim_outbox(
     lease_ms: i64,
 ) -> Result<Option<OutboxItem>, StoreError> {
     let tx = conn.transaction()?;
-    tx.execute(
-        "UPDATE outbox \
-         SET state = CASE WHEN attempts >= ?1 THEN 'dead' ELSE 'pending' END, \
-             available_at = ?2, \
-             lease_until = NULL, \
-             last_error = COALESCE(last_error, 'lease expired') \
-         WHERE state = 'leased' AND lease_until IS NOT NULL AND lease_until <= ?2",
-        params![i64::from(MAX_OUTBOX_ATTEMPTS), now],
+    // À vide (cas écrasant du polling), éviter un UPDATE systématique :
+    // on ne touche aux baux expirés que s'il y en a réellement.
+    let has_expired_lease: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM outbox WHERE state = 'leased' \
+         AND lease_until IS NOT NULL AND lease_until <= ?1)",
+        params![now],
+        |row| row.get(0),
     )?;
+    if has_expired_lease {
+        tx.execute(
+            "UPDATE outbox \
+             SET state = CASE WHEN attempts >= ?1 THEN 'dead' ELSE 'pending' END, \
+                 available_at = ?2, \
+                 lease_until = NULL, \
+                 last_error = COALESCE(last_error, 'lease expired') \
+             WHERE state = 'leased' AND lease_until IS NOT NULL AND lease_until <= ?2",
+            params![i64::from(MAX_OUTBOX_ATTEMPTS), now],
+        )?;
+    }
 
     let raw = tx
         .query_row(
@@ -258,8 +268,9 @@ pub(crate) fn discard_run_effects(
     run_id: RunId,
 ) -> Result<usize, StoreError> {
     let pending: Vec<(i64, String)> = {
-        let mut stmt = conn
-            .prepare("SELECT id, payload FROM outbox WHERE state = 'pending' AND thread_id = ?1")?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, payload FROM outbox WHERE state = 'pending' AND thread_id = ?1",
+        )?;
         let rows = stmt.query_map(params![thread_id.to_string()], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -291,7 +302,7 @@ pub(crate) fn discard_restore_effects(
     restore_id: RestoreId,
 ) -> Result<usize, StoreError> {
     let pending: Vec<i64> = {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id FROM outbox WHERE state IN ('pending', 'leased') AND thread_id = ?1",
         )?;
         let rows = stmt.query_map(params![thread_id.to_string()], |row| row.get::<_, i64>(0))?;

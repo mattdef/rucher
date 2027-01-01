@@ -7,9 +7,9 @@ use std::time::Duration;
 use rucher_protocol::{PermissionDecision, SubagentStatus, Usage};
 use serde_json::Value;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 
 use crate::error::ProviderError;
+use crate::jsonrpc_session::{JsonRpcSessionCore, id_key, rpc_error};
 use crate::jsonrpc_stdio::{Incoming, RpcClient, RpcConnection};
 use crate::supervise::SupervisedChild;
 use crate::traits::{
@@ -19,7 +19,7 @@ use crate::traits::{
 use super::config::apply_acp_config;
 use super::support::{
     ResumeOutcome, SessionOpen, auth_required_message, authenticate_if_needed, is_auth_required,
-    open_new_session, rpc_error, try_resume_session,
+    open_new_session, try_resume_session,
 };
 use super::{AcpFlavor, wire};
 
@@ -46,30 +46,39 @@ struct AcpState {
 
 /// Session ACP active ; le protocole est porté par un acteur d'événements.
 pub struct AcpSession {
-    client: RpcClient,
-    events: mpsc::UnboundedSender<ProviderEvent>,
+    core: JsonRpcSessionCore,
     state: Arc<Mutex<AcpState>>,
-    resume_id: String,
     flavor: AcpFlavor,
     supports_images: bool,
     close_session: bool,
-    supervisor: tokio::sync::Mutex<Option<SupervisedChild>>,
-    event_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+}
+
+/// Paramètres de [`AcpSession::connect`].
+pub(super) struct AcpConnectParams<'a> {
+    pub(super) conn: RpcConnection,
+    pub(super) supervisor: Option<SupervisedChild>,
+    pub(super) events: mpsc::UnboundedSender<ProviderEvent>,
+    pub(super) params: &'a StartSessionParams,
+    pub(super) default_model_id: &'a str,
+    pub(super) flavor: AcpFlavor,
+    pub(super) auth_method: Option<&'a str>,
+    pub(super) env_gemini_api_key: bool,
+    pub(super) image_capability: Arc<Mutex<Option<bool>>>,
 }
 
 impl AcpSession {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn connect(
-        conn: RpcConnection,
-        supervisor: Option<SupervisedChild>,
-        events: mpsc::UnboundedSender<ProviderEvent>,
-        params: &StartSessionParams,
-        default_model_id: &str,
-        flavor: AcpFlavor,
-        auth_method: Option<&str>,
-        env_gemini_api_key: bool,
-        image_capability: Arc<Mutex<Option<bool>>>,
-    ) -> Result<Self, ProviderError> {
+    pub(super) async fn connect(params: AcpConnectParams<'_>) -> Result<Self, ProviderError> {
+        let AcpConnectParams {
+            conn,
+            supervisor,
+            events,
+            params,
+            default_model_id,
+            flavor,
+            auth_method,
+            env_gemini_api_key,
+            image_capability,
+        } = params;
         let RpcConnection {
             client,
             mut incoming,
@@ -82,7 +91,7 @@ impl AcpSession {
                 wire::initialize_params_with(flavor.announces_subagents()),
             )
             .await
-            .map_err(|err| rpc_error("initialize", err))?;
+            .map_err(|err| rpc_error("ACP", "initialize", err))?;
 
         authenticate_if_needed(&client, &init, flavor, auth_method).await?;
         let supports_images = wire::supports_images(&init);
@@ -94,16 +103,16 @@ impl AcpSession {
 
         let op = match params.resume_id.clone() {
             Some(resume_id) => {
-                match try_resume_session(
-                    &client,
-                    &init,
-                    &resume_id,
-                    &cwd,
+                match try_resume_session(super::support::TryResumeParams {
+                    client: &client,
+                    init: &init,
+                    resume_id: &resume_id,
+                    cwd: &cwd,
                     resume_supported,
                     load_supported,
                     flavor,
                     env_gemini_api_key,
-                )
+                })
                 .await?
                 {
                     ResumeOutcome::Resumed(setup) => SessionOpen::Resumed { resume_id, setup },
@@ -124,16 +133,16 @@ impl AcpSession {
             SessionOpen::Resumed { resume_id, setup } => (resume_id, setup, true),
             SessionOpen::Created { session_id, setup } => (session_id, setup, false),
         };
-        apply_acp_config(
-            &client,
-            &session_id,
-            &setup,
+        apply_acp_config(super::config::ApplyAcpConfigParams {
+            client: &client,
+            session_id: &session_id,
+            initial: &setup,
             params,
             default_model_id,
             flavor,
-            resumed,
-            &events,
-        )
+            allow_missing_options: resumed,
+            events: &events,
+        })
         .await?;
 
         // `session/load` rejoue l'historique de la session via des notifications
@@ -170,23 +179,21 @@ impl AcpSession {
             .await;
         });
 
+        let core = JsonRpcSessionCore::new(client, events, session_id, supervisor);
+        core.set_event_task(handle).await;
         Ok(Self {
-            client,
-            events,
+            core,
             state,
-            resume_id: session_id,
             flavor,
             supports_images,
             close_session: close_supported,
-            supervisor: tokio::sync::Mutex::new(supervisor),
-            event_task: tokio::sync::Mutex::new(Some(handle)),
         })
     }
 }
 
 impl ProviderSession for AcpSession {
     fn resume_id(&self) -> Option<String> {
-        Some(self.resume_id.clone())
+        Some(self.core.resume_id_owned())
     }
 
     fn send_turn(&self, prompt: TurnPrompt) -> ProviderFuture<'_, Result<(), ProviderError>> {
@@ -201,8 +208,8 @@ impl ProviderSession for AcpSession {
         // Construire les paramètres (lecture des images) avant de spawner.
         let peek_session_id = crate::lock_mutex(&self.state).session_id.clone();
         let prompt_params = wire::prompt_params(&peek_session_id, &prompt);
-        let client = self.client.clone();
-        let events = self.events.clone();
+        let client = self.core.client().clone();
+        let events = self.core.events().clone();
         let state = Arc::clone(&self.state);
         let flavor = self.flavor;
         Box::pin(async move {
@@ -262,7 +269,7 @@ impl ProviderSession for AcpSession {
         request_id: &str,
         decision: PermissionDecision,
     ) -> ProviderFuture<'_, Result<(), ProviderError>> {
-        let client = self.client.clone();
+        let client = self.core.client().clone();
         let state = Arc::clone(&self.state);
         let request_id = request_id.to_owned();
         Box::pin(async move {
@@ -273,12 +280,12 @@ impl ProviderSession for AcpSession {
             let response = wire::permission_response(&pending.options, decision);
             client
                 .respond(pending.rpc_id, response)
-                .map_err(|err| rpc_error("respond_permission", err))
+                .map_err(|err| rpc_error("ACP", "respond_permission", err))
         })
     }
 
     fn cancel(&self) -> ProviderFuture<'_, Result<(), ProviderError>> {
-        let client = self.client.clone();
+        let client = self.core.client().clone();
         let state = Arc::clone(&self.state);
         Box::pin(async move {
             let session_id = {
@@ -295,7 +302,7 @@ impl ProviderSession for AcpSession {
                     wire::SESSION_CANCEL,
                     wire::session_cancel_params(&session_id),
                 )
-                .map_err(|err| rpc_error("session/cancel", err))
+                .map_err(|err| rpc_error("ACP", "session/cancel", err))
         })
     }
 
@@ -307,7 +314,7 @@ impl ProviderSession for AcpSession {
                 guard.pending_permissions.clear();
                 guard.session_id.clone()
             };
-            let _ = self.client.notify(
+            let _ = self.core.client().notify(
                 wire::SESSION_CANCEL,
                 wire::session_cancel_params(&session_id),
             );
@@ -315,7 +322,8 @@ impl ProviderSession for AcpSession {
                 // Best-effort : laisse l'agent libérer la session (et flusher son
                 // état persisté) avant l'arrêt du processus.
                 let _ = self
-                    .client
+                    .core
+                    .client()
                     .request_timeout(
                         wire::SESSION_CLOSE,
                         wire::session_close_params(&session_id),
@@ -323,21 +331,9 @@ impl ProviderSession for AcpSession {
                     )
                     .await;
             }
-            if let Some(handle) = self.event_task.lock().await.take() {
-                handle.abort();
-            }
-            if let Some(supervisor) = self.supervisor.lock().await.take() {
-                let _ = supervisor.shutdown(Duration::from_secs(2)).await;
-            }
+            self.core.shutdown(Duration::from_secs(2)).await;
             Ok(())
         })
-    }
-}
-
-fn id_key(id: &Value) -> String {
-    match id {
-        Value::String(value) => value.clone(),
-        other => other.to_string(),
     }
 }
 

@@ -1,5 +1,76 @@
 # Changelog
 
+## 0.4.5 - 2027-01-01 - Optimisations, performances et maintenabilité
+
+Mise en œuvre des Étapes 0 à 5 de `docs/TODO_OPTIMIZATIONS.md` (mesures dans
+`docs/PERF_BASELINE.md`, dont la section « Après optimisations »). Aucun
+changement de schéma SQLite ni d'événements persistés.
+
+- **Étape 0 — Mesure** : bench store large (100 threads × 200 messages ~4 Ko),
+  bench de rendu TUI (`cargo bench -p rucher-tui --bench render`, 2 000 messages,
+  harnais `render_bench`), test de latence RPC `#[ignore]`
+  (`crates/server/tests/perf_load.rs`), scripts RSS Windows/Linux
+  (`scripts/measure-rss.ps1`/`.sh`) et `docs/PERF_BASELINE.md`.
+- **Étape 1 — Serveur/store** : plus de clone profond de `ThreadState` dans
+  l'orchestrateur, `check_invariants` en debug uniquement ; requêtes SQL ciblées
+  (`list_thread_summaries`, `get_thread_summary`, `get_run`, `load_queue`,
+  `list_checkpoints`, `thread_*_info`, `ThreadSend`, `queue_result`,
+  `publish_for_events`), `prepare_cached`, parsing direct des enums, index de
+  recherche en caractères ; outbox réveillée par `Notify` avec backoff idle
+  progressif (25 ms → 500 ms) et bail mis à jour seulement si nécessaire.
+  Comportement borné de l'activité : `activity.list` vaut 500 par défaut
+  (1 000 max côté serveur, limite TUI 500), plafond d'activités d'outils racine
+  par run (500), résumés tronqués à la source (1 000 caractères), purge à la
+  reprise des 2 000 dernières entrées par thread.
+- **Étape 2 — TUI** : tick à intervalle fixe (120 ms, `Skip`) et redraw
+  conditionnel (un `RunDelta` seul ne redessine pas avant le tick) ; rendu
+  transcript fenêtré par blocs à hauteurs visuelles cachées
+  (`virtualize_rows_window`, seule la fenêtre visible est matérialisée) ;
+  caches Markdown LRU clé par contenu + thème (invalidés au rechargement à chaud),
+  Markdown streaming incrémental, blocs sans langage sans syntect, un seul thème
+  syntect retenu, parser vt100 libéré à la fermeture d'un terminal ; images en
+  `spawn_blocking`, chargements notification/activité asynchrones séquencés.
+  Bench de rendu (2 000 messages) : ~88,8 ms → ~1,07 ms sans code,
+  ~1,394 s → ~1,41 ms avec blocs Rust.
+- **Étape 3 — Protocole, providers, dépendances** : désérialisation empruntée
+  à zéro clone (variantes owned explicites) ; trames de notification
+  WebSocket pré-sérialisées une seule fois (`subscribe_frames`) ; timeout client
+  configurable (défaut 120 s, garde RAII sur `pending`, `RpcError.data`
+  préservé, trames rejetées journalisées) ; `attachment.upload` et I/O
+  config/images en `spawn_blocking` ; sonde catalogue au `thread.create`
+  bornée (4 s, repli `None`) et cache catalogue multi-`cwd` à TTL borné ;
+  caches/optimized VCS (`git_common_dir`, diff groupé, lectures bornées,
+  requêtes checkpoint ciblées). Dépendances : `tungstenite`/`tokio-tungstenite`
+  0.29 alignés sur axum, syntect restreint à
+  `default-syntaxes`/`default-themes`/`regex-fancy` (retrait de `yaml-rust`),
+  ratatui sans `macros`/`all-widgets`, deps workspace inutilisées retirées,
+  profil release `strip = true` ; `Cargo.lock` 469 → 461 packages, binaire
+  release final 21 580 800 o (voir `docs/PERF_BASELINE.md`).
+- **Étape 4 — Maintenabilité** : schéma et chemins de config unifiés dans
+  `rucher-protocol` (`NotificationsConfig`, `ConfigSnapshot.notifications`
+  consommé par la TUI et `config.get`/`config.update`) ; sous Windows, le
+  chemin canonique `~/.config/rucher` prime, avec repli lecture/écriture sur
+  l'ancien `%APPDATA%\rucher` sans migration automatique (voir
+  `docs/config.md`). Table de descripteurs providers (11 providers) et
+  résolveurs binaires génériques, squelette de session JSON-RPC partagé
+  ACP/Codex, `provider_runtime` et `fs_ops` découpés en modules, handlers RPC
+  nommés (49), tables de méthodes RPC générées par macro, helpers de
+  présentation partagés, erreur commune `RucherError`, `ClientState` supprimé,
+  audit `unsafe` documenté (`docs/security.md`), découpage de l'état TUI en
+  sous-états (`QueueState`/`TerminalState`/`TranscriptState`) et des panneaux/
+  Markdown ; nombreux tests ajoutés (TUI, client, sécurité). Changement de
+  protocole : le champ `SubagentInfo.transcript` est retiré du protocole (il
+  n'était plus ni chargé ni persisté) ; la colonne SQLite
+  `subagents.transcript` est conservée pour compatibilité.
+- **Étape 5 — État allégé** : `ThreadState` ne conserve plus en RAM serveur le
+  contenu des messages, leurs pièces jointes ni l'usage (événements et SQLite
+  inchangés), index `RunId -> index` en O(1) (avec repli) et
+  `load_thread_states` réécrit sans `build_detail` (bench large :
+  ~210,9 ms → ~32,7 ms). Les chantiers optionnels (connexions SQLite read-only
+  dédiées, pool de sessions provider chaudes, sharding/protocole binaire) ont
+  été évalués et non retenus au vu des mesures — voir
+  `docs/TODO_OPTIMIZATIONS.md` §5.
+
 ## 0.4.4 - 2027-01-01 - Autocomplétion des mentions `@fichier`
 
 - TUI : taper `@` au début d'un mot dans le composer ouvre un menu

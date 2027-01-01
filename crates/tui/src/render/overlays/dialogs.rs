@@ -216,7 +216,7 @@ pub(super) fn transcript_search_view(app: &mut App) -> OverlayView {
     let accent = app.theme.accent;
     let bottom = |hints: &[(&str, &str)]| key_hints_spans(app, hints);
     {
-        let query = app.transcript_search_input.clone();
+        let query = app.transcript.search_input.clone();
         let cursor_col = UnicodeWidthStr::width(query.as_str()) as u16;
         OverlayView {
             title: "Rechercher dans le transcript".to_owned(),

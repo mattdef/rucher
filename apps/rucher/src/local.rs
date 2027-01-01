@@ -1,17 +1,15 @@
 //! Serveur local embarqué, commandes `serve`/`attach`/`pair`/`project` et jetons mémorisés.
 
-use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rucher_protocol::{Project, ProjectId};
+use rucher_protocol::{NotificationsConfig, Project, ProjectId, RucherError};
 use rucher_providers::{AgentCatalog, AgentsConfig, ProviderRegistry, ProvidersConfig};
 use rucher_server::{
-    AppState, AuthState, EffectWorker, InstanceLock, NotificationsConfig, Orchestrator,
-    ProviderRuntime, ServerInfo, SharedRegistry, VcsExecutor, WorkerConfig, now_ms,
-    publish_stopping, read_server_info, serve_with_shutdown, server_json_path,
-    spawn_webhook_dispatcher, write_server_info,
+    AppState, AuthState, EffectWorker, InstanceLock, Orchestrator, ProviderRuntime, ServerInfo,
+    SharedRegistry, VcsExecutor, WorkerConfig, now_ms, publish_stopping, read_server_info,
+    serve_with_shutdown, server_json_path, spawn_webhook_dispatcher, write_server_info,
 };
 use rucher_store::{Store, StoreError, database_path, resolve_config_path, resolve_data_dir};
 use rucher_vcs::Vcs;
@@ -38,7 +36,7 @@ struct FileConfig {
 
 fn load_server_defaults(
     path: &std::path::Path,
-) -> Result<(Option<String>, Option<u16>), Box<dyn Error>> {
+) -> Result<(Option<String>, Option<u16>), RucherError> {
     if !path.exists() {
         return Ok((None, None));
     }
@@ -65,7 +63,7 @@ async fn start_local_server(
     data_dir: PathBuf,
     host: String,
     port: u16,
-) -> Result<LocalServer, Box<dyn Error>> {
+) -> Result<LocalServer, RucherError> {
     let lock = InstanceLock::acquire(&data_dir)?;
     let config_path = resolve_config_path()?;
     // Le fichier de configuration est lu une seule fois et parsé pour les
@@ -109,7 +107,9 @@ async fn start_local_server(
 
     let store = Store::open(database_path(&data_dir))?;
     let vcs = Arc::new(Vcs::new(data_dir.join("worktrees")));
-    let orchestrator = Orchestrator::start(store.clone()).await?;
+    let orchestrator = Orchestrator::start(store.clone())
+        .await
+        .map_err(|err| RucherError::msg(err.to_string()))?;
     let webhook_handle =
         spawn_webhook_dispatcher(orchestrator.clone(), store.clone(), notifications_config);
     let runtime = Arc::new(ProviderRuntime::new(
@@ -153,7 +153,7 @@ async fn start_local_server(
         Err(err) if port != 0 && err.kind() == std::io::ErrorKind::AddrInUse => {
             TcpListener::bind((host.as_str(), 0)).await?
         }
-        Err(err) => return Err(Box::new(err)),
+        Err(err) => return Err(err.into()),
     };
     let addr = listener.local_addr()?;
     let info_path = server_json_path(&data_dir);
@@ -189,7 +189,7 @@ impl LocalServer {
         self.shutdown.clone()
     }
 
-    async fn run(self) -> Result<(), Box<dyn Error>> {
+    async fn run(self) -> Result<(), RucherError> {
         println!(
             "Rucher écoute sur http://{} (ws://{}/ws)",
             self.addr, self.addr
@@ -251,7 +251,7 @@ impl LocalServer {
     }
 }
 
-pub(super) async fn cmd_default() -> Result<(), Box<dyn Error>> {
+pub(super) async fn cmd_default() -> Result<(), RucherError> {
     let data_dir = resolve_data_dir()?;
     let info_path = server_json_path(&data_dir);
     if info_path.exists()
@@ -280,7 +280,7 @@ pub(super) async fn cmd_default() -> Result<(), Box<dyn Error>> {
     result
 }
 
-pub(super) async fn cmd_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
+pub(super) async fn cmd_serve(args: ServeArgs) -> Result<(), RucherError> {
     let data_dir = match args.data_dir {
         Some(path) => path,
         None => resolve_data_dir()?,
@@ -323,7 +323,7 @@ pub(super) async fn probe_existing_server(info_path: &Path) -> Option<(String, S
     None
 }
 
-pub(super) async fn cmd_pair(args: PairArgs) -> Result<(), Box<dyn Error>> {
+pub(super) async fn cmd_pair(args: PairArgs) -> Result<(), RucherError> {
     let data_dir = match args.data_dir {
         Some(path) => path,
         None => resolve_data_dir()?,
@@ -348,7 +348,7 @@ pub(super) async fn cmd_pair(args: PairArgs) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-pub(super) async fn cmd_attach(args: AttachArgs) -> Result<(), Box<dyn Error>> {
+pub(super) async fn cmd_attach(args: AttachArgs) -> Result<(), RucherError> {
     let token = if let Some(code) = args.pair {
         let (status, body) = http_post_json(
             &args.address,
@@ -379,11 +379,11 @@ pub(super) async fn cmd_attach(args: AttachArgs) -> Result<(), Box<dyn Error>> {
     rucher_tui::run_attach(&args.address, &token).await
 }
 
-fn tokens_path() -> Result<PathBuf, Box<dyn Error>> {
+fn tokens_path() -> Result<PathBuf, RucherError> {
     Ok(resolve_data_dir()?.join("tokens.json"))
 }
 
-fn load_stored_token(addr: &str) -> Result<Option<String>, Box<dyn Error>> {
+fn load_stored_token(addr: &str) -> Result<Option<String>, RucherError> {
     let path = tokens_path()?;
     if !path.exists() {
         return Ok(None);
@@ -393,7 +393,7 @@ fn load_stored_token(addr: &str) -> Result<Option<String>, Box<dyn Error>> {
     Ok(map.get(addr).cloned())
 }
 
-fn save_stored_token(addr: &str, token: &str) -> Result<(), Box<dyn Error>> {
+fn save_stored_token(addr: &str, token: &str) -> Result<(), RucherError> {
     let path = tokens_path()?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -409,7 +409,7 @@ fn save_stored_token(addr: &str, token: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-pub(super) async fn cmd_project(args: ProjectArgs) -> Result<(), Box<dyn Error>> {
+pub(super) async fn cmd_project(args: ProjectArgs) -> Result<(), RucherError> {
     match args.action {
         ProjectAction::Add { path, data_dir } => {
             let data_dir = match data_dir {

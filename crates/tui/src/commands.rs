@@ -1,6 +1,8 @@
+use std::hash::{Hash, Hasher};
+
 use rucher_protocol::ProviderCommand;
 
-use crate::state::{App, Focus, Overlay, PaletteItem, PaletteItemKind, PaletteMode};
+use crate::state::{App, Focus, Overlay, PaletteCache, PaletteItem, PaletteItemKind, PaletteMode};
 
 /// Registre central des commandes (source de vérité pour la palette et l'aide).
 pub const COMMANDS: &[(&str, &str)] = &[
@@ -265,7 +267,9 @@ pub fn slash_query(text: &str) -> Option<&str> {
 
 /// Requête du menu de commandes slash affiché au-dessus du composer, si actif.
 pub fn slash_menu_query(app: &App) -> Option<&str> {
-    if app.focus != Focus::Composer || app.overlay != Overlay::None || app.queue_edit_run.is_some()
+    if app.focus != Focus::Composer
+        || app.overlay != Overlay::None
+        || app.queue_state.edit_run.is_some()
     {
         return None;
     }
@@ -328,7 +332,9 @@ pub fn mention_query_at(text: &str, cursor: usize) -> Option<MentionQuery<'_>> {
 /// fournit les fichiers) et le token courant ne doit pas avoir été fermé par
 /// `Échap` (`mention_dismissed_at`).
 pub fn mention_menu_query(app: &App) -> Option<MentionQuery<'_>> {
-    if app.focus != Focus::Composer || app.overlay != Overlay::None || app.queue_edit_run.is_some()
+    if app.focus != Focus::Composer
+        || app.overlay != Overlay::None
+        || app.queue_state.edit_run.is_some()
     {
         return None;
     }
@@ -548,7 +554,73 @@ pub fn find_slash_command(name: &str) -> Option<&'static SlashCommand> {
     })
 }
 
-pub fn palette_items(app: &App) -> Vec<PaletteItem> {
+/// Empreinte du contexte déterminant les éléments de la palette (mode,
+/// requête, projets, threads affichés, résultats de recherche globale).
+fn palette_cache_key(app: &App) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match app.palette.mode {
+        PaletteMode::Commands => 0u8.hash(&mut hasher),
+        PaletteMode::Search => 1u8.hash(&mut hasher),
+    }
+    app.palette.query.hash(&mut hasher);
+    app.current_project_id.hash(&mut hasher);
+    app.projects.len().hash(&mut hasher);
+    for project in &app.projects {
+        project.id.hash(&mut hasher);
+        project.name.hash(&mut hasher);
+        project.path.hash(&mut hasher);
+        project.is_git.hash(&mut hasher);
+    }
+    app.threads.len().hash(&mut hasher);
+    for thread in &app.threads {
+        thread.id.hash(&mut hasher);
+        thread.title.hash(&mut hasher);
+        thread.provider_id.hash(&mut hasher);
+        thread.project_id.hash(&mut hasher);
+    }
+    if app.palette.mode == PaletteMode::Search {
+        match &app.search_result {
+            Some(result) => {
+                1u8.hash(&mut hasher);
+                for thread in &result.threads {
+                    thread.id.hash(&mut hasher);
+                    thread.title.hash(&mut hasher);
+                    thread.provider_id.hash(&mut hasher);
+                    thread.project_id.hash(&mut hasher);
+                }
+                result.hits.len().hash(&mut hasher);
+                for hit in &result.hits {
+                    hit.thread_id.hash(&mut hasher);
+                    hit.message_id.hash(&mut hasher);
+                    format!("{:?}", hit.kind).hash(&mut hasher);
+                    hit.snippet.hash(&mut hasher);
+                }
+            }
+            None => 0u8.hash(&mut hasher),
+        }
+    }
+    hasher.finish()
+}
+
+/// Éléments de la palette, mis en cache dans l'état de la palette : les
+/// appels répétés par frame ne reconstruisent la liste que si le contexte
+/// (mode, requête, projets, threads, recherche) a changé.
+pub fn palette_items(app: &mut App) -> &[PaletteItem] {
+    let key = palette_cache_key(app);
+    if app
+        .palette
+        .cache
+        .as_ref()
+        .is_some_and(|cache| cache.key == key)
+    {
+        return &app.palette.cache.as_ref().expect("cache palette").items;
+    }
+    let items = build_palette_items(app);
+    app.palette.cache = Some(PaletteCache { key, items });
+    &app.palette.cache.as_ref().expect("cache palette").items
+}
+
+fn build_palette_items(app: &App) -> Vec<PaletteItem> {
     let query = app.palette.query.trim().to_lowercase();
     let mut items = Vec::new();
     match app.palette.mode {

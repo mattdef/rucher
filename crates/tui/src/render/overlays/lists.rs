@@ -209,14 +209,38 @@ pub(super) fn help_view(app: &mut App) -> OverlayView {
 
 pub(super) fn palette_view(app: &mut App) -> OverlayView {
     let accent = app.theme.accent;
-    let bottom = |hints: &[(&str, &str)]| key_hints_spans(app, hints);
+    // Valeurs extraites avant l'emprunt du cache de la palette : les éléments
+    // mis en cache sont empruntés de façon exclusive pendant le rendu.
+    let is_search = app.palette.mode == PaletteMode::Search;
+    let prompt = if is_search { "⌕" } else { "❯" };
+    let query = app.palette.query.clone();
+    let text_color = app.theme.text;
+    let muted_style = app.theme.muted_style();
+    let separator_style = app.theme.muted_style().fg(app.theme.border);
+    let selected_style = app.theme.selected_style();
+    let palette_selected = app.palette.selected;
+    let enter_label = if is_search && app.search_result.is_none() {
+        "rechercher"
+    } else {
+        "ouvrir"
+    };
+    let mode_label = if is_search {
+        "Recherche globale"
+    } else {
+        "Palette de commandes"
+    };
+    let bottom_hints = key_hints_spans(
+        app,
+        &[
+            ("Tab", "commandes/recherche"),
+            ("↑↓", ""),
+            ("Entrée", enter_label),
+            ("Échap", ""),
+        ],
+    );
+    let query_w = UnicodeWidthStr::width(query.as_str()) as u16;
     {
         let items = palette_items(app);
-        let prompt = if app.palette.mode == PaletteMode::Commands {
-            "❯"
-        } else {
-            "⌕"
-        };
         let mut lines = Vec::new();
         lines.push(Line::from(vec![
             Span::styled(
@@ -224,20 +248,15 @@ pub(super) fn palette_view(app: &mut App) -> OverlayView {
                 Style::default().fg(accent).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                app.palette.query.clone(),
-                Style::default()
-                    .fg(app.theme.text)
-                    .add_modifier(Modifier::BOLD),
+                query,
+                Style::default().fg(text_color).add_modifier(Modifier::BOLD),
             ),
         ]));
-        lines.push(Line::from(Span::styled(
-            "─".repeat(70),
-            app.theme.muted_style().fg(app.theme.border),
-        )));
+        lines.push(Line::from(Span::styled("─".repeat(70), separator_style)));
 
         let max_rows = 12usize;
         let total = items.len();
-        let selected = app.palette.selected.min(total.saturating_sub(1));
+        let selected = palette_selected.min(total.saturating_sub(1));
         let start = if total <= max_rows {
             0
         } else {
@@ -246,18 +265,18 @@ pub(super) fn palette_view(app: &mut App) -> OverlayView {
         let end = (start + max_rows).min(total);
         if items.is_empty() {
             lines.push(Line::from(Span::styled(
-                if app.palette.mode == PaletteMode::Search {
+                if is_search {
                     "  Tapez une requête puis Entrée pour rechercher dans tous les projets."
                 } else {
                     "  Aucun résultat"
                 },
-                app.theme.muted_style(),
+                muted_style,
             )));
         } else {
             if start > 0 {
                 lines.push(Line::from(Span::styled(
                     format!("   ↑ {start} résultat(s) plus haut…"),
-                    app.theme.muted_style(),
+                    muted_style,
                 )));
             }
             for (index, item) in items[start..end].iter().enumerate() {
@@ -269,45 +288,39 @@ pub(super) fn palette_view(app: &mut App) -> OverlayView {
                     }
                     _ => item.detail.clone(),
                 };
-                let spans = vec![
+                let mut spans = vec![
+                    if selected_row {
+                        Span::styled("▎ ", Style::default().fg(accent))
+                    } else {
+                        Span::raw("  ")
+                    },
                     Span::styled(
                         truncate_width(&item.label, 48),
-                        Style::default().fg(app.theme.text),
+                        Style::default().fg(text_color),
                     ),
-                    Span::styled(format!("   {detail}"), app.theme.muted_style()),
+                    Span::styled(format!("   {detail}"), muted_style),
                 ];
-                lines.push(styled_selection_line(app, spans, 72, selected_row));
+                if selected_row {
+                    let used: usize = spans.iter().map(|span| span.width()).sum();
+                    if used < 72 {
+                        spans.push(Span::styled(" ".repeat(72 - used), selected_style));
+                    }
+                }
+                lines.push(Line::from(spans));
             }
             if end < total {
                 lines.push(Line::from(Span::styled(
                     format!("   ↓ {} résultat(s) plus bas…", total - end),
-                    app.theme.muted_style(),
+                    muted_style,
                 )));
             }
         }
 
-        let query_w = UnicodeWidthStr::width(app.palette.query.as_str()) as u16;
-        let enter_label = if app.palette.mode == PaletteMode::Search && app.search_result.is_none()
-        {
-            "rechercher"
-        } else {
-            "ouvrir"
-        };
-        let mode_label = if app.palette.mode == PaletteMode::Commands {
-            "Palette de commandes"
-        } else {
-            "Recherche globale"
-        };
         OverlayView {
             title: mode_label.to_owned(),
             border: accent,
             lines,
-            bottom_hints: bottom(&[
-                ("Tab", "commandes/recherche"),
-                ("↑↓", ""),
-                ("Entrée", enter_label),
-                ("Échap", ""),
-            ]),
+            bottom_hints,
             fixed_width: Some(80),
             fixed_height: None,
             cursor: Some((query_w + 3, 0)),
@@ -403,13 +416,13 @@ pub(super) fn queue_view(app: &mut App) -> OverlayView {
     let bottom = |hints: &[(&str, &str)]| key_hints_spans(app, hints);
     {
         let mut lines = Vec::new();
-        if app.queue.is_empty() {
+        if app.queue_state.turns.is_empty() {
             lines.push(Line::from(Span::styled(
                 " File vide",
                 app.theme.muted_style(),
             )));
         }
-        for (index, turn) in app.queue.iter().enumerate() {
+        for (index, turn) in app.queue_state.turns.iter().enumerate() {
             let content = truncate_width(&turn.message.content.replace('\n', " "), 64);
             lines.push(styled_selection_line(
                 app,
@@ -418,11 +431,11 @@ pub(super) fn queue_view(app: &mut App) -> OverlayView {
                     Span::raw(content),
                 ],
                 68,
-                index == app.queue_selected,
+                index == app.queue_state.selected,
             ));
         }
         OverlayView {
-            title: format!("File de messages ({})", app.queue.len()),
+            title: format!("File de messages ({})", app.queue_state.turns.len()),
             border: accent,
             lines,
             bottom_hints: bottom(&[

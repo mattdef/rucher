@@ -1,10 +1,9 @@
 //! Commande `rucher doctor` : rapport structuré et rendu texte.
 
-use std::error::Error;
 use std::path::Path;
 use std::process::Command;
 
-use rucher_protocol::RuntimeMode;
+use rucher_protocol::{RucherError, RuntimeMode};
 use rucher_providers::{
     AgentCatalog, AgentsConfig, CodexProvider, ProviderRegistry, ProvidersConfig,
 };
@@ -97,7 +96,7 @@ pub(super) struct DataDirReport {
     pub(super) exists: bool,
 }
 
-pub(super) async fn cmd_doctor(args: DoctorArgs) -> Result<(), Box<dyn Error>> {
+pub(super) async fn cmd_doctor(args: DoctorArgs) -> Result<(), RucherError> {
     let config_path = resolve_config_path()?;
     let report = build_doctor_report(&config_path).await?;
     if args.json {
@@ -191,7 +190,7 @@ pub(super) fn validate_agents_config(
     (None, reports, suggestions)
 }
 
-async fn build_doctor_report(config_path: &Path) -> Result<DoctorReport, Box<dyn Error>> {
+async fn build_doctor_report(config_path: &Path) -> Result<DoctorReport, RucherError> {
     let mut suggestions: Vec<String> = Vec::new();
 
     let mut tools = Vec::new();

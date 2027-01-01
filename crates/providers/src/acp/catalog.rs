@@ -10,7 +10,9 @@ use crate::error::ProviderError;
 use crate::jsonrpc_stdio::{RpcClient, RpcConnection, spawn_jsonrpc};
 use crate::supervise::SupervisedChild;
 
-use super::support::{authenticate_if_needed, request_session_new, rpc_error};
+use crate::jsonrpc_session::rpc_error;
+
+use super::support::{authenticate_if_needed, request_session_new};
 use super::{AcpFlavor, VARIANT_PROBE_TIMEOUT, wire};
 
 /// Lance une session ACP éphémère pour lire le catalogue de modèles/variants.
@@ -59,7 +61,7 @@ pub(super) async fn probe_catalog_session(
             wire::initialize_params_with(flavor.announces_subagents()),
         )
         .await
-        .map_err(|err| rpc_error("initialize", err))?;
+        .map_err(|err| rpc_error("ACP", "initialize", err))?;
     authenticate_if_needed(client, &init, flavor, auth_method).await?;
     let created = request_session_new(client, &init, &cwd, flavor, env_gemini_api_key).await?;
     let session_id = wire::extract_session_id(&created)
@@ -109,7 +111,7 @@ pub(super) async fn probe_catalog_session(
                     wire::session_set_config_option_params(&session_id, &config_id, &model.id),
                 )
                 .await
-                .map_err(|err| rpc_error("session/set_config_option(model)", err))?
+                .map_err(|err| rpc_error("ACP", "session/set_config_option(model)", err))?
         };
         model.variants = wire::parse_variants(&response);
     }

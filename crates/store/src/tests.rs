@@ -150,6 +150,18 @@ async fn complete_turn(harness: &mut Harness, content: &str) -> rucher_protocol:
         .expect("checkpoint")
 }
 
+async fn send_message(harness: &mut Harness, content: &str) -> RunId {
+    run_id_of(
+        &harness
+            .run(Command::SendMessage {
+                content: content.to_owned(),
+                attachments: Vec::new(),
+                mode: rucher_protocol::SendMode::Queue,
+            })
+            .await,
+    )
+}
+
 fn run_id_of(events: &[Event]) -> RunId {
     events
         .iter()
@@ -476,7 +488,6 @@ async fn upsert_subagent_ne_resurrecte_pas_un_statut_terminal() {
         name: "explorer".to_owned(),
         status: SubagentStatus::Running,
         summary: Some("en cours".to_owned()),
-        transcript: Vec::new(),
     };
     store
         .upsert_subagent(thread_id, base.clone(), T0)
@@ -853,8 +864,22 @@ async fn restore_with_queued_message_preserves_active_assistant_in_store() {
 
     let loaded = harness.store.load_thread_states().await.unwrap();
     assert_eq!(loaded[0], harness.state, "parité stricte apply/SQL");
-    let contents: Vec<&str> = harness
-        .state
+    // L'état RAM ne garde que les métadonnées ; les contenus restants sont
+    // ceux du détail complet relu depuis SQLite.
+    assert!(
+        harness
+            .state
+            .messages
+            .iter()
+            .all(|message| message.content.is_empty())
+    );
+    let detail = harness
+        .store
+        .load_thread_detail(harness.thread_id)
+        .await
+        .unwrap()
+        .expect("détail du thread");
+    let contents: Vec<&str> = detail
         .messages
         .iter()
         .map(|message| message.content.as_str())
@@ -866,6 +891,70 @@ async fn restore_with_queued_message_preserves_active_assistant_in_store() {
             .is_none_or(|run_id| harness.state.run(run_id).is_some())
     }));
     assert!(harness.state.run(run2).is_none());
+}
+
+#[tokio::test]
+async fn load_thread_states_drop_message_content_but_detail_keeps_it() {
+    // `load_thread_states` (état RAM) ne garde que les métadonnées des
+    // messages, en parité avec `ThreadState::apply` ; `load_thread_detail`
+    // continue de servir contenu, pièces jointes et usage complets.
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    let store = Store::open(&path).unwrap();
+    let project = new_project("/repos/states-lightweight");
+    store.insert_project(project.clone()).await.unwrap();
+    let mut harness = Harness::create(store.clone(), project.id).await;
+
+    let run_id = run_id_of(
+        &harness
+            .run(Command::SendMessage {
+                content: "Bonjour".to_owned(),
+                attachments: vec![rucher_protocol::MessageAttachment::File {
+                    path: "/tmp/piece.txt".to_owned(),
+                    label: Some("piece.txt".to_owned()),
+                }],
+                mode: rucher_protocol::SendMode::Queue,
+            })
+            .await,
+    );
+    harness.run(Command::RunStarted { run_id }).await;
+    harness
+        .run(Command::ProviderTurnCompleted {
+            run_id,
+            content: "Réponse complète".to_owned(),
+            usage: Some(rucher_protocol::Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+            }),
+        })
+        .await;
+
+    let loaded = harness.store.load_thread_states().await.unwrap();
+    assert_eq!(loaded[0], harness.state, "parité stricte apply/SQL");
+    assert_eq!(loaded[0].messages.len(), 2);
+    assert!(loaded[0].messages.iter().all(|message| {
+        message.content.is_empty() && message.attachments.is_empty() && message.usage.is_none()
+    }));
+
+    let detail = harness
+        .store
+        .load_thread_detail(harness.thread_id)
+        .await
+        .unwrap()
+        .expect("détail du thread");
+    assert_eq!(detail.messages.len(), 2);
+    assert_eq!(detail.messages[0].content, "Bonjour");
+    assert_eq!(detail.messages[0].attachments.len(), 1);
+    assert_eq!(detail.messages[1].content, "Réponse complète");
+    assert!(detail.messages[1].usage.is_some());
+    // Mêmes métadonnées, même ordre, dans les deux lectures.
+    for (light, full) in loaded[0].messages.iter().zip(&detail.messages) {
+        assert_eq!(light.id, full.id);
+        assert_eq!(light.thread_id, full.thread_id);
+        assert_eq!(light.run_id, full.run_id);
+        assert_eq!(light.role, full.role);
+        assert_eq!(light.created_at, full.created_at);
+    }
 }
 
 #[tokio::test]
@@ -1720,4 +1809,605 @@ async fn plan_and_commands_are_loaded_from_meta() {
         .expect("thread");
     assert!(detail.plan.is_empty());
     assert_eq!(detail.available_commands, commands);
+}
+
+#[test]
+fn enum_from_db_round_trips_all_stored_enums_without_value_string() {
+    use rucher_protocol::{ActivityKind, MessageRole, RunStatus, SubagentStatus};
+
+    use crate::projections::{enum_from_db, enum_to_db};
+
+    fn round_trip<T>(value: T)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let stored = enum_to_db(&value).unwrap();
+        assert_eq!(enum_from_db::<T>(&stored).unwrap(), value);
+    }
+
+    for mode in RuntimeMode::ALL {
+        round_trip(mode);
+    }
+    for status in [
+        RunStatus::Queued,
+        RunStatus::Running,
+        RunStatus::WaitingPermission,
+        RunStatus::Completed,
+        RunStatus::Failed,
+        RunStatus::Cancelled,
+        RunStatus::Interrupted,
+    ] {
+        round_trip(status);
+    }
+    for role in [
+        MessageRole::User,
+        MessageRole::Assistant,
+        MessageRole::System,
+    ] {
+        round_trip(role);
+    }
+    for kind in [
+        ActivityKind::Info,
+        ActivityKind::ProviderStderr,
+        ActivityKind::Effect,
+        ActivityKind::Checkpoint,
+        ActivityKind::Git,
+        ActivityKind::Permission,
+        ActivityKind::Tool,
+        ActivityKind::Error,
+    ] {
+        round_trip(kind);
+    }
+    for status in [
+        SubagentStatus::Running,
+        SubagentStatus::Completed,
+        SubagentStatus::Failed,
+        SubagentStatus::Cancelled,
+    ] {
+        round_trip(status);
+    }
+    assert!(matches!(
+        enum_from_db::<RunStatus>("pas-un-statut"),
+        Err(StoreError::InvalidStoredValue(_))
+    ));
+}
+
+#[tokio::test]
+async fn list_threads_filters_project_and_archived_in_sql() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(db_path(&dir)).unwrap();
+    let project_a = new_project("/repos/list-a");
+    let project_b = new_project("/repos/list-b");
+    store.insert_project(project_a.clone()).await.unwrap();
+    store.insert_project(project_b.clone()).await.unwrap();
+
+    let harness_a = Harness::create(store.clone(), project_a.id).await;
+    let harness_b = Harness::create(store.clone(), project_b.id).await;
+    let mut harness_c = Harness::create(store.clone(), project_a.id).await;
+    let (thread_a, thread_b, thread_c) = (
+        harness_a.thread_id,
+        harness_b.thread_id,
+        harness_c.thread_id,
+    );
+    harness_c.run(Command::ArchiveThread).await;
+
+    let all = store.list_threads(true, None).await.unwrap();
+    let all_ids: Vec<ThreadId> = all.iter().map(|summary| summary.id).collect();
+    assert_eq!(
+        all_ids,
+        vec![thread_a, thread_b, thread_c],
+        "ordre created_at, rowid"
+    );
+    assert!(all.iter().find(|s| s.id == thread_c).unwrap().archived);
+
+    // Même résultat qu'un filtrage en mémoire du plein listing.
+    let expected_a: Vec<_> = all
+        .iter()
+        .filter(|summary| summary.project_id == project_a.id)
+        .cloned()
+        .collect();
+    let filtered_a = store.list_threads(true, Some(project_a.id)).await.unwrap();
+    assert_eq!(filtered_a, expected_a);
+
+    let active_a = store.list_threads(false, Some(project_a.id)).await.unwrap();
+    assert_eq!(
+        active_a.iter().map(|s| s.id).collect::<Vec<_>>(),
+        vec![thread_a],
+        "les archivés sont exclus sans include_archived"
+    );
+    assert!(
+        store
+            .list_threads(true, Some(ProjectId::new()))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Le résumé unitaire suit la même sémantique, archivés inclus.
+    let summary_c = store
+        .get_thread_summary(thread_c)
+        .await
+        .unwrap()
+        .expect("thread archivé");
+    assert!(summary_c.archived);
+    assert_eq!(
+        store.get_thread_summary(ThreadId::new()).await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn get_thread_summary_matches_detail_and_total_usage_partial_null() {
+    use rucher_protocol::Usage;
+
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    let store = Store::open(&path).unwrap();
+    let project = new_project("/repos/summary-sql");
+    store.insert_project(project.clone()).await.unwrap();
+    let mut harness = Harness::create(store.clone(), project.id).await;
+    let thread_id = harness.thread_id;
+
+    // Thread frais : idle, aucun run actif, usage total nul.
+    let idle = store
+        .get_thread_summary(thread_id)
+        .await
+        .unwrap()
+        .expect("résumé");
+    assert_eq!(idle.status, rucher_protocol::ThreadStatus::Idle);
+    assert!(idle.active_run.is_none());
+    assert_eq!(idle.total_usage, None);
+    let detail = store
+        .load_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .expect("détail");
+    assert_eq!(idle, detail.summary);
+
+    let run1 = send_message(&mut harness, "premier").await;
+    harness.run(Command::RunStarted { run_id: run1 }).await;
+    harness
+        .run(Command::ProviderTurnCompleted {
+            run_id: run1,
+            content: "réponse un".to_owned(),
+            usage: Some(Usage {
+                input_tokens: 120,
+                output_tokens: 48,
+            }),
+        })
+        .await;
+    let run2 = send_message(&mut harness, "deuxième").await;
+    let run3 = send_message(&mut harness, "troisième").await;
+    harness.run(Command::RunStarted { run_id: run2 }).await;
+    harness
+        .run(Command::ProviderPermissionRequested {
+            run_id: run2,
+            tool: "shell".to_owned(),
+            detail: "cargo test".to_owned(),
+            risk: None,
+        })
+        .await;
+    let _ = run3;
+
+    let detail = store
+        .load_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .expect("détail");
+    let summary = store
+        .get_thread_summary(thread_id)
+        .await
+        .unwrap()
+        .expect("résumé");
+    assert_eq!(
+        summary, detail.summary,
+        "SQL dédié = résumé de build_detail"
+    );
+    assert_eq!(
+        summary.status,
+        rucher_protocol::ThreadStatus::WaitingPermission
+    );
+    assert_eq!(summary.active_run.as_ref().unwrap().id, run2);
+    assert_eq!(
+        summary.total_usage,
+        Some(Usage {
+            input_tokens: 120,
+            output_tokens: 48,
+        }),
+        "run2 encore actif sans usage : seuls les côtés non nuls comptent"
+    );
+    assert_eq!(
+        store.list_threads(false, Some(project.id)).await.unwrap(),
+        vec![summary.clone()]
+    );
+
+    // get_run ciblé : identique aux runs du détail, None sinon.
+    assert_eq!(
+        store.get_run(thread_id, run2).await.unwrap(),
+        detail.runs.iter().find(|run| run.id == run2).cloned()
+    );
+    assert_eq!(
+        store.get_run(thread_id, run1).await.unwrap(),
+        detail.runs.iter().find(|run| run.id == run1).cloned()
+    );
+    assert_eq!(store.get_run(thread_id, RunId::new()).await.unwrap(), None);
+    assert_eq!(
+        store.get_run(ThreadId::new(), run2).await.unwrap(),
+        None,
+        "un run d'un autre thread n'est pas visible"
+    );
+
+    // NULL partiel : SUM ignore les NULL par colonne ; run2/run3 n'ont aucun
+    // usage, donc annuler l'output de run1 rend SUM(output) = NULL alors que
+    // SUM(input) = 120 → total None (sémantique read_usage : les deux côtés
+    // agrégés doivent être non nuls).
+    let conn = raw_connection(&path);
+    conn.execute(
+        "UPDATE runs SET usage_output = NULL WHERE id = ?1",
+        rusqlite::params![run1.to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let summary = store
+        .get_thread_summary(thread_id)
+        .await
+        .unwrap()
+        .expect("résumé");
+    let detail = store
+        .load_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .expect("détail");
+    assert_eq!(summary.total_usage, None, "output agrégé nul → total None");
+    assert_eq!(summary, detail.summary);
+}
+
+#[tokio::test]
+async fn thread_info_queries_cover_workspace_git_send_and_missing() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(db_path(&dir)).unwrap();
+    let project = new_project("/repos/infos");
+    store.insert_project(project.clone()).await.unwrap();
+    let mut harness = Harness::create(store.clone(), project.id).await;
+    let thread_id = harness.thread_id;
+
+    assert_eq!(
+        store.thread_workspace_info(thread_id).await.unwrap(),
+        Some(ThreadWorkspaceInfo {
+            project_id: project.id,
+            worktree_path: Some("/worktrees/demo".to_owned()),
+            pending_restore: false,
+            archived: false,
+        })
+    );
+    assert_eq!(
+        store.thread_git_info(thread_id).await.unwrap(),
+        Some(ThreadGitInfo {
+            project_id: project.id,
+            worktree: Some(WorktreeInfo {
+                path: "/worktrees/demo".to_owned(),
+                branch: "rucher/demo".to_owned(),
+            }),
+            pending_restore: false,
+            archived: false,
+        })
+    );
+    assert_eq!(
+        store.thread_send_info(thread_id).await.unwrap(),
+        Some(ThreadSendInfo {
+            project_id: project.id,
+            title: "Thread de test".to_owned(),
+            has_user_message: false,
+        })
+    );
+
+    let unknown = ThreadId::new();
+    assert_eq!(store.thread_workspace_info(unknown).await.unwrap(), None);
+    assert_eq!(store.thread_git_info(unknown).await.unwrap(), None);
+    assert_eq!(store.thread_send_info(unknown).await.unwrap(), None);
+
+    send_message(&mut harness, "bonjour").await;
+    assert!(
+        store
+            .thread_send_info(thread_id)
+            .await
+            .unwrap()
+            .expect("info")
+            .has_user_message,
+        "EXISTS doit voir le message utilisateur"
+    );
+
+    // Archivage sur un thread libre (un run actif rend le thread occupé).
+    let mut archived_harness = Harness::create(store.clone(), project.id).await;
+    archived_harness.run(Command::ArchiveThread).await;
+    let workspace = store
+        .thread_workspace_info(archived_harness.thread_id)
+        .await
+        .unwrap()
+        .expect("info");
+    assert!(workspace.archived);
+    assert!(!workspace.pending_restore);
+
+    // pending_restore : colonne non nulle sur un second thread restauré.
+    let mut restoring = Harness::create(store.clone(), project.id).await;
+    let checkpoint = complete_turn(&mut restoring, "tour").await;
+    restoring
+        .run(Command::RestoreCheckpoint {
+            restore_id: RestoreId::new(),
+            checkpoint_id: checkpoint,
+            conversation_rollback: false,
+            agent_delegates: false,
+        })
+        .await;
+    let workspace = store
+        .thread_workspace_info(restoring.thread_id)
+        .await
+        .unwrap()
+        .expect("info");
+    assert!(workspace.pending_restore);
+    let git = store
+        .thread_git_info(restoring.thread_id)
+        .await
+        .unwrap()
+        .expect("info");
+    assert!(git.pending_restore);
+    assert!(git.worktree.is_some());
+}
+
+#[tokio::test]
+async fn load_queue_and_list_checkpoints_match_detail() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(db_path(&dir)).unwrap();
+    let project = new_project("/repos/queue-checkpoints");
+    store.insert_project(project.clone()).await.unwrap();
+    let mut harness = Harness::create(store.clone(), project.id).await;
+    let thread_id = harness.thread_id;
+
+    assert_eq!(store.load_queue(thread_id).await.unwrap(), Some(Vec::new()));
+    assert_eq!(
+        store.list_checkpoints(thread_id).await.unwrap(),
+        Some(Vec::new())
+    );
+
+    let checkpoint = complete_turn(&mut harness, "un").await;
+    send_message(&mut harness, "deux").await;
+    send_message(&mut harness, "trois").await;
+    send_message(&mut harness, "quatre").await;
+
+    let detail = store
+        .load_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .expect("détail");
+    assert!(!detail.queue.is_empty(), "au moins un tour en file");
+    assert_eq!(
+        store.load_queue(thread_id).await.unwrap(),
+        Some(detail.queue.clone()),
+        "requête ciblée = file construite par build_detail"
+    );
+    assert_eq!(
+        store.list_checkpoints(thread_id).await.unwrap(),
+        Some(detail.checkpoints.clone())
+    );
+    assert_eq!(detail.checkpoints[0].id, checkpoint);
+
+    let unknown = ThreadId::new();
+    assert_eq!(store.load_queue(unknown).await.unwrap(), None);
+    assert_eq!(store.list_checkpoints(unknown).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn purge_activity_keeps_newest_entries_per_thread() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(db_path(&dir)).unwrap();
+    let thread_a = ThreadId::new();
+    let thread_b = ThreadId::new();
+
+    let append = |thread_id, message: String, created_at: i64| {
+        let store = store.clone();
+        async move {
+            store
+                .append_activity(NewActivity {
+                    thread_id,
+                    run_id: None,
+                    kind: ActivityKind::Info,
+                    message,
+                    created_at,
+                })
+                .await
+                .unwrap()
+        }
+    };
+    for index in 0..5 {
+        append(Some(thread_a), format!("a{index}"), T0 + index).await;
+    }
+    for index in 0..3 {
+        append(Some(thread_b), format!("b{index}"), T0 + 10 + index).await;
+    }
+    for index in 0..4 {
+        append(None, format!("n{index}"), T0 + 20 + index).await;
+    }
+
+    // 5→2 (a), 3→2 (b), 4→2 (sans thread, groupe unique) : 3+1+2 suppressions.
+    assert_eq!(store.purge_activity(2).await.unwrap(), 6);
+
+    let remaining = store.list_activity(None, None).await.unwrap();
+    let messages_of = |thread_id: Option<ThreadId>| -> Vec<String> {
+        remaining
+            .iter()
+            .filter(|entry| entry.thread_id == thread_id)
+            .map(|entry| entry.message.clone())
+            .collect()
+    };
+    assert_eq!(messages_of(Some(thread_a)), vec!["a3", "a4"]);
+    assert_eq!(messages_of(Some(thread_b)), vec!["b1", "b2"]);
+    assert_eq!(messages_of(None), vec!["n2", "n3"]);
+
+    // Idempotent une fois borné, puis purge totale à 0.
+    assert_eq!(store.purge_activity(2).await.unwrap(), 0);
+    assert_eq!(store.purge_activity(0).await.unwrap(), 6);
+    assert!(store.list_activity(None, None).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn search_threads_snippet_index_is_in_chars_with_accents_and_emoji() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(db_path(&dir)).unwrap();
+    let project = new_project("/repos/search-chars");
+    store.insert_project(project.clone()).await.unwrap();
+    let mut harness = Harness::create(store.clone(), project.id).await;
+
+    send_message(
+        &mut harness,
+        &format!("{}aiguille dans le foin", "é".repeat(50)),
+    )
+    .await;
+    send_message(&mut harness, &format!("{}repère perdu", "😀".repeat(50))).await;
+    let cible_content = format!("cible {}", "é".repeat(100));
+    send_message(&mut harness, &cible_content).await;
+
+    let search = |query: &str| {
+        let store = store.clone();
+        let query = query.to_owned();
+        async move { store.search_threads(query, None, true, None).await.unwrap() }
+    };
+
+    // 50 « é » avant la cible : départ à 40 caractères avant, pas en octets.
+    let result = search("AIGUILLE").await;
+    let hit = result
+        .hits
+        .iter()
+        .find(|hit| hit.kind == rucher_protocol::SearchHitKind::Message)
+        .expect("hit message");
+    assert_eq!(
+        hit.snippet,
+        format!("{}aiguille dans le foin", "é".repeat(40))
+    );
+
+    // Emoji (4 octets) avant la cible, requête accentuée en majuscules.
+    let result = search("REPÈRE").await;
+    let hit = result
+        .hits
+        .iter()
+        .find(|hit| hit.kind == rucher_protocol::SearchHitKind::Message)
+        .expect("hit message");
+    assert_eq!(hit.snippet, format!("{}repère perdu", "😀".repeat(40)));
+
+    // Cible avant les caractères multibyte : extrait complet (106 car.).
+    let result = search("CIBLE").await;
+    let hit = result
+        .hits
+        .iter()
+        .find(|hit| hit.kind == rucher_protocol::SearchHitKind::Message)
+        .expect("hit message");
+    assert_eq!(hit.snippet, cible_content);
+
+    // Le filtre projet reste appliqué (poussé en SQL), résultats inchangés.
+    let filtered = store
+        .search_threads("AIGUILLE".to_owned(), Some(ProjectId::new()), true, None)
+        .await
+        .unwrap();
+    assert!(filtered.threads.is_empty());
+    assert!(filtered.hits.is_empty());
+    let included = store
+        .search_threads("aiguille".to_owned(), Some(project.id), true, None)
+        .await
+        .unwrap();
+    assert_eq!(included.threads.len(), 1);
+}
+
+#[tokio::test]
+async fn outbox_commit_with_effects_wakes_notifier() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(db_path(&dir)).unwrap();
+    let thread_id = setup_thread(&store).await;
+
+    let notifier = store.outbox_notifier();
+    // `notify_waiters` ne conserve aucun permis : l'attenteur doit être
+    // enregistré (enable) AVANT le commit, comme le worker avant son claim.
+    let mut notified = Box::pin(notifier.notified());
+    notified.as_mut().enable();
+    store
+        .commit(
+            CommitBatch::new(thread_id, T0 + 100).with_effects(vec![Effect::StartRun {
+                thread_id,
+                run_id: RunId::new(),
+            }]),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), notified)
+        .await
+        .expect("le commit avec effets doit réveiller le worker");
+}
+
+#[tokio::test]
+async fn subagent_transcript_is_neither_persisted_nor_loaded_but_legacy_is_preserved() {
+    use rucher_protocol::{SubagentInfo, SubagentStatus};
+
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir);
+    let store = Store::open(&path).unwrap();
+    let project = new_project("/repos/subagent-transcript");
+    store.insert_project(project.clone()).await.unwrap();
+    let harness = Harness::create(store.clone(), project.id).await;
+    let thread_id = harness.thread_id;
+    let run_id = RunId::new();
+    let base = SubagentInfo {
+        id: "rucher-transcript-1".to_owned(),
+        parent_run_id: Some(run_id),
+        name: "explorer".to_owned(),
+        status: SubagentStatus::Running,
+        summary: None,
+    };
+    store
+        .upsert_subagent(thread_id, base.clone(), T0)
+        .await
+        .unwrap();
+
+    let stored: String = raw_connection(&path)
+        .query_row(
+            "SELECT transcript FROM subagents WHERE id = ?1",
+            rusqlite::params![base.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, "[]", "aucune sérialisation du transcript");
+    let detail = store
+        .load_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .expect("thread");
+    assert_eq!(detail.subagents[0].status, SubagentStatus::Running);
+
+    // Une valeur historique en base survit à un upsert ultérieur.
+    raw_connection(&path)
+        .execute(
+            "UPDATE subagents SET transcript = '[\"héritage\"]' WHERE id = ?1",
+            rusqlite::params![base.id],
+        )
+        .unwrap();
+    let mut completed = base;
+    completed.status = SubagentStatus::Completed;
+    store
+        .upsert_subagent(thread_id, completed, T0 + 1)
+        .await
+        .unwrap();
+    let stored: String = raw_connection(&path)
+        .query_row(
+            "SELECT transcript FROM subagents WHERE id = ?1",
+            rusqlite::params!["rucher-transcript-1"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        stored, "[\"héritage\"]",
+        "le transcript stocké n'est pas écrasé"
+    );
+    let detail = store
+        .load_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .expect("thread");
+    assert_eq!(detail.subagents[0].status, SubagentStatus::Completed);
 }

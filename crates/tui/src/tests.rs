@@ -8,9 +8,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use rucher_protocol::{
-    AgentConfigSnapshot, AgentInfo, ConfigSnapshot, ModelInfo, ModelVariant, Project, ProjectId,
-    ProviderCapabilities, ProviderConfigSnapshot, ProviderInfo, RuntimeMode, ThreadDetail,
-    ThreadId, ThreadStatus, ThreadSummary,
+    AgentConfigSnapshot, AgentInfo, ConfigSnapshot, ModelInfo, ModelVariant, NotificationsConfig,
+    Project, ProjectId, ProviderCapabilities, ProviderConfigSnapshot, ProviderInfo, RuntimeMode,
+    ThreadDetail, ThreadId, ThreadStatus, ThreadSummary,
 };
 
 fn rendered_text(terminal: &Terminal<TestBackend>) -> String {
@@ -81,6 +81,12 @@ fn setup_sample_snapshot() -> ConfigSnapshot {
                 runtime_mode: Some(RuntimeMode::ReadOnly),
             },
         ],
+        notifications: NotificationsConfig {
+            desktop: false,
+            long_run_seconds: 9,
+            notify_permission: false,
+            ..NotificationsConfig::default()
+        },
     }
 }
 
@@ -262,10 +268,10 @@ fn palette_lists_commands_and_filters() {
     app.overlay = Overlay::Palette;
     app.palette.mode = PaletteMode::Commands;
     app.palette.query = "diff".to_owned();
-    let items = commands::palette_items(&app);
+    let items = commands::palette_items(&mut app);
     assert!(items.iter().any(|item| item.label.contains("Diff")));
     app.palette.query = "zzzz-introuvable".to_owned();
-    let items = commands::palette_items(&app);
+    let items = commands::palette_items(&mut app);
     assert!(
         items
             .iter()
@@ -431,7 +437,7 @@ fn palette_search_shows_other_project_hit_and_thread_with_project_name() {
         }],
     });
 
-    let items = commands::palette_items(&app);
+    let items = commands::palette_items(&mut app);
     let hit_item = items
         .iter()
         .find(|item| matches!(item.kind, crate::state::PaletteItemKind::SearchHit(id, _) if id == hit_thread.id))
@@ -675,7 +681,7 @@ fn palette_lists_projects_and_marks_current() {
         is_git: false,
     });
     app.palette.query = "projet".to_owned();
-    let items = commands::palette_items(&app);
+    let items = commands::palette_items(&mut app);
     assert!(
         items
             .iter()
@@ -684,7 +690,7 @@ fn palette_lists_projects_and_marks_current() {
     assert!(items.iter().any(|item| item.label.contains("other-app")));
 
     app.palette.query = "other-app".to_owned();
-    let items = commands::palette_items(&app);
+    let items = commands::palette_items(&mut app);
     assert!(items.iter().any(
         |item| matches!(item.kind, crate::state::PaletteItemKind::Project(id) if id == other_id)
     ));
@@ -845,7 +851,6 @@ fn rich_app() -> App {
         name: "explorer".to_owned(),
         status: SubagentStatus::Completed,
         summary: Some("analyse terminée".to_owned()),
-        transcript: Vec::new(),
     };
     app.detail = Some(ThreadDetail {
         summary: summary.clone(),
@@ -858,7 +863,7 @@ fn rich_app() -> App {
         plan: Vec::new(),
         available_commands: Vec::new(),
     });
-    app.queue = vec![queued];
+    app.queue_state.turns = vec![queued];
     app.activity.entries = vec![
         ActivityEntry {
             id: 1,
@@ -1149,7 +1154,7 @@ fn snapshots_new_screens() {
 
     app.panel = Panel::Terminal;
     insta::assert_snapshot!("tui_panel_terminal", render_snapshot(&mut app));
-    assert!(app.terminal_desired.0 >= 20 && app.terminal_desired.1 >= 5);
+    assert!(app.terminals.desired.0 >= 20 && app.terminals.desired.1 >= 5);
 
     app.panel = Panel::Subagents;
     insta::assert_snapshot!("tui_panel_subagents", render_snapshot(&mut app));
@@ -2518,8 +2523,10 @@ fn streaming_deltas_are_batched_until_tick_and_cached() {
         .draw(|frame| render::draw(frame, &mut app))
         .unwrap();
     assert_eq!(
-        app.stream_render_cache.get(&run_id).map(|(len, ..)| *len),
-        Some("Bonjour".len())
+        app.stream_render_cache
+            .get(&run_id)
+            .map(|entry| entry.fingerprint),
+        Some(crate::state::content_fingerprint("Bonjour"))
     );
     terminal
         .draw(|frame| render::draw(frame, &mut app))
@@ -2537,8 +2544,10 @@ fn streaming_deltas_are_batched_until_tick_and_cached() {
         .draw(|frame| render::draw(frame, &mut app))
         .unwrap();
     assert_eq!(
-        app.stream_render_cache.get(&run_id).map(|(len, ..)| *len),
-        Some("Bonjour !".len())
+        app.stream_render_cache
+            .get(&run_id)
+            .map(|entry| entry.fingerprint),
+        Some(crate::state::content_fingerprint("Bonjour !"))
     );
     assert!(rendered_text(&terminal).contains("Bonjour !"));
 }
@@ -2638,7 +2647,6 @@ fn transcript_shows_running_subagent_by_run_and_hides_in_zen() {
             name: "explorer-actif".to_owned(),
             status: SubagentStatus::Running,
             summary: Some("TACHE_EN_COURS".to_owned()),
-            transcript: Vec::new(),
         },
         SubagentInfo {
             id: "sub-autre".to_owned(),
@@ -2646,7 +2654,6 @@ fn transcript_shows_running_subagent_by_run_and_hides_in_zen() {
             name: "agent-autre".to_owned(),
             status: SubagentStatus::Completed,
             summary: Some("TACHE_AUTRE_RUN".to_owned()),
-            transcript: Vec::new(),
         },
     ];
 
@@ -2922,6 +2929,215 @@ fn transcript_exposes_clickable_file_references() {
             "rect appliqué : {rect:?}"
         );
     }
+}
+
+#[test]
+fn markdown_cache_rerenders_on_equal_length_edit_and_theme_reload() {
+    use rucher_protocol::{Message, MessageId, MessageRole};
+
+    let mut app = sample_app();
+    let thread_id = app.threads[0].id;
+    let message_id = MessageId::new();
+    app.detail.as_mut().unwrap().messages.push(Message {
+        id: message_id,
+        thread_id,
+        run_id: None,
+        role: MessageRole::Assistant,
+        content: "Réponse alpha".to_owned(),
+        usage: None,
+        attachments: Vec::new(),
+        created_at: 9_999_999,
+    });
+    let snapshot = render_snapshot(&mut app);
+    assert!(snapshot.contains("Réponse alpha"), "{snapshot}");
+    let entry = app.render_cache.get(&message_id).expect("cache rempli");
+    assert_eq!(
+        entry.fingerprint,
+        crate::state::content_fingerprint("Réponse alpha")
+    );
+
+    // Édition à longueur égale : l'ancienne entrée ne doit pas être servie.
+    app.detail
+        .as_mut()
+        .unwrap()
+        .messages
+        .iter_mut()
+        .find(|message| message.id == message_id)
+        .unwrap()
+        .content = "Réponse omega".to_owned();
+    let snapshot = render_snapshot(&mut app);
+    assert!(snapshot.contains("Réponse omega"), "{snapshot}");
+    assert!(!snapshot.contains("Réponse alpha"), "{snapshot}");
+    assert_eq!(
+        app.render_cache.get(&message_id).unwrap().fingerprint,
+        crate::state::content_fingerprint("Réponse omega")
+    );
+
+    // Rechargement de thème : vidage explicite des caches puis re-rendu.
+    app.theme.accent = ratatui::style::Color::Rgb(1, 2, 3);
+    app.clear_render_caches();
+    assert_eq!(app.render_cache.len(), 0);
+    assert_eq!(app.transcript_heights.len(), 0);
+    let snapshot = render_snapshot(&mut app);
+    assert!(snapshot.contains("Réponse omega"), "{snapshot}");
+    assert_eq!(
+        app.render_cache.get(&message_id).unwrap().theme_key,
+        crate::state::theme_fingerprint(&app.theme)
+    );
+
+    // Changement de thème sans vidage : la clé par thème force le re-rendu.
+    app.theme.accent = ratatui::style::Color::Rgb(4, 5, 6);
+    let snapshot = render_snapshot(&mut app);
+    assert!(snapshot.contains("Réponse omega"), "{snapshot}");
+    assert_eq!(
+        app.render_cache.get(&message_id).unwrap().theme_key,
+        crate::state::theme_fingerprint(&app.theme)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn tick_interval_guarantees_flush_under_continuous_deltas() {
+    use rucher_protocol::{DeltaKind, RunId};
+
+    let mut interval = crate::tick_interval();
+    // Premier tick immédiat, consommé par la boucle avant sélection.
+    interval.tick().await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), interval.tick())
+            .await
+            .is_err(),
+        "pas de tick avant 120 ms"
+    );
+    tokio::time::advance(Duration::from_millis(120)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(5), interval.tick())
+            .await
+            .is_ok(),
+        "tick à 120 ms"
+    );
+
+    // Flux continu de deltas entre deux ticks : tout est flushé au tick.
+    let mut app = sample_app();
+    let run_id = RunId::new();
+    let mut expected = String::new();
+    for index in 0..50 {
+        let chunk = format!("mot{index} ");
+        expected.push_str(&chunk);
+        app.push_delta(run_id, DeltaKind::Text, &chunk);
+    }
+    assert!(!app.streaming.contains_key(&run_id));
+    let _ = crate::update::reduce(&mut app, crate::update::Action::Tick);
+    assert_eq!(
+        app.streaming.get(&run_id).map(String::as_str),
+        Some(expected.as_str())
+    );
+
+    // Après une longue pause, les ticks manqués sont sautés (un seul tick
+    // rattrapé, pas une rafale).
+    tokio::time::advance(Duration::from_millis(600)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(5), interval.tick())
+            .await
+            .is_ok(),
+        "un tick rattrapé après la pause"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), interval.tick())
+            .await
+            .is_err(),
+        "les ticks manqués restants sont sautés"
+    );
+}
+
+#[test]
+fn run_delta_notifications_do_not_trigger_immediate_redraw() {
+    use rucher_protocol::{Notification, NotificationMethod};
+
+    assert!(!crate::notification_triggers_redraw(&Notification::empty(
+        NotificationMethod::RunDelta
+    )));
+    assert!(crate::notification_triggers_redraw(&Notification::empty(
+        NotificationMethod::ThreadUpdated
+    )));
+    assert!(crate::notification_triggers_redraw(&Notification::empty(
+        NotificationMethod::RunCompleted
+    )));
+}
+
+#[test]
+fn diff_filter_cache_invalidates_on_filter_and_summary_change() {
+    use crate::state::DiffState;
+    use rucher_protocol::{DiffSummary, FileDiff, FileStatus};
+
+    let file = |path: &str, patch: &str| FileDiff {
+        path: path.to_owned(),
+        old_path: None,
+        status: FileStatus::Modified,
+        additions: 1,
+        deletions: 0,
+        binary: false,
+        patch: Some(patch.to_owned()),
+        truncated: false,
+    };
+    let mut state = DiffState::default();
+    state.set_summary(DiffSummary {
+        files: vec![file("a.rs", "+TODO fix"), file("b.rs", "+rien ici")],
+        total_additions: 2,
+        total_deletions: 0,
+    });
+    state.set_find(Some("todo".to_owned()));
+    assert_eq!(state.visible_indices(), vec![0]);
+    assert!(state.matches(&state.summary.as_ref().unwrap().files[0]));
+    assert!(!state.matches(&state.summary.as_ref().unwrap().files[1]));
+
+    // Remplacement direct du résumé (édition à longueur égale des patchs) :
+    // les résultats mis en cache ne doivent pas être servis.
+    state.summary = Some(DiffSummary {
+        files: vec![file("a.rs", "+DONE fix"), file("b.rs", "+TODO fix")],
+        total_additions: 2,
+        total_deletions: 0,
+    });
+    assert_eq!(state.visible_indices(), vec![1]);
+
+    // Changement de filtre : l'aiguille normalisée est recalculée.
+    state.set_find(Some("done".to_owned()));
+    assert_eq!(state.visible_indices(), vec![0]);
+
+    // Nouveau résumé via l'API : le filtre courant s'applique au nouveau jeu.
+    state.set_summary(DiffSummary {
+        files: vec![file("c.rs", "+TODO ailleurs")],
+        total_additions: 1,
+        total_deletions: 0,
+    });
+    assert!(state.visible_indices().is_empty());
+    state.set_find(Some("todo".to_owned()));
+    assert_eq!(state.visible_indices(), vec![0]);
+}
+
+#[test]
+fn palette_items_are_cached_until_context_changes() {
+    let mut app = sample_app();
+    let first = commands::palette_items(&mut app).as_ptr();
+    let second = commands::palette_items(&mut app).as_ptr();
+    assert_eq!(first, second, "le cache doit éviter la reconstruction");
+
+    app.threads[0].title = "Titre changé pour la palette".to_owned();
+    let items = commands::palette_items(&mut app);
+    assert!(
+        items
+            .iter()
+            .any(|item| item.label == "Titre changé pour la palette"),
+        "le cache doit refléter le titre modifié"
+    );
+
+    app.palette.query = "zzzzz".to_owned();
+    let items = commands::palette_items(&mut app);
+    assert!(
+        items
+            .iter()
+            .all(|item| item.kind == crate::state::PaletteItemKind::SearchAll("zzzzz".to_owned())),
+        "requête sans résultat : seule la recherche globale reste"
+    );
 }
 
 #[test]

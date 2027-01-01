@@ -11,6 +11,43 @@
 - **Journalisation** : aucun jeton ni code de pairing n'est journalisé ; les erreurs tronquent les sorties stderr provider dans un anneau borné. Le filtre `tracing` plafonne toujours `tungstenite` et `tokio_tungstenite` à `warn` (leurs traces de handshake peuvent inclure l'en-tête `Authorization: Bearer`) même avec `RUCHER_LOG=trace`. Un test d'intégration capture les traces d'un flux complet (admin, pairing, RPC, stderr provider avec clé factice) et vérifie qu'aucun jeton, code ou clé n'y apparaît.
 - **Arrêt** : `Ctrl+C` (et SIGTERM sous Unix) émet `server.stopping`, annule les workers et arrête l'orchestrateur ; les process enfants sont tués avec leur arbre (Job Objects Windows / groupes de process Unix).
 
+### Audit `unsafe`
+
+Les trois seuls fichiers qui utilisaient `#![allow(unsafe_code)]` en tête ont
+été relus bloc par bloc ; l'autorisation globale est retirée et remplacée par
+`#[allow(unsafe_code)]` au niveau de chaque fonction/bloc concerné, le lint
+workspace `unsafe_code = "deny"` protégeant tout le reste. Conclusion par
+mécanisme, invariants vérifiés et commentaires `SAFETY` distincts par appel :
+
+- **`providers/src/win_job.rs` (Job Objects Windows)** : `JobObject` est
+  l'unique propriétaire du handle créé par `CreateJobObjectW(null, null)`
+  (anonyme, sûr) puis limité à `KILL_ON_JOB_CLOSE` via un tampon
+  initialisé vivant pendant l'appel. `assign` n'accepte qu'un handle de
+  processus vivant non nul emprunté par l'appelant (propriété conservée par
+  le `Child`). `terminate`/`Drop` n'opèrent que sur le handle valide détenu
+  jusqu'à la fermeture unique au `Drop`. L'implémentation `unsafe Send` est
+  justifiée : handle noyau unique, opérations thread-safe, aucun état Rust
+  partagé.
+- **`providers/src/supervise.rs` (groupes de process Unix)** : seul appel
+  `libc::kill(-pgid, SIGKILL)` dans `ProcessTree::terminate`. `pgid` est
+  désormais exigé strictement positif (jamais `kill(0)`) ; c'est le pid du
+  chef du groupe dédié créé par `process_group(0)` au spawn ou le shell PTY
+  issu de `setsid` — jamais le groupe de l'appelant ; `-pgid` ne déborde pas.
+  Un groupe déjà disparu rend `ESRCH`, ignoré ; le `ProcessTree` est conservé
+  tant que l'enfant l'est, ce qui borne le risque de réutilisation de pid.
+- **`server/src/private_fs.rs` (DACL Windows des fichiers de jetons)** :
+  descripteur construit depuis une SDDL constante (`D:P(A;;FA;;;OW)(A;;FA;;;SY)`)
+  allouée par l'OS, libérée exactement une fois par `LocalFree` sur chaque
+  chemin de sortie. La DACL extraite pointe *dans* le descripteur : elle
+  n'est jamais libérée seule et le descripteur reste vivant pendant
+  `SetNamedSecurityInfoW` (l'OS copie la DACL sur le fichier). Le contenu
+  secret n'est écrit qu'après application de la DACL protégée. Le test ACL
+  Windows suit les mêmes invariants (chaîne allouée par l'OS référencée
+  tant qu'elle vit, copie immédiate, libérations uniques).
+
+Aucun autre code `unsafe` n'a été introduit ; `cargo check` sur Windows et
+Unix reste vert avec `unsafe_code = "deny"` au niveau workspace.
+
 ## Hors périmètre
 
 TLS intégré, OAuth/MCP, multi-utilisateur, isolation sandbox des agents, chiffrement de la base SQLite locale.

@@ -1,7 +1,8 @@
 //! Rucher - serveur local, providers et CLI pour piloter des agents de code.
 
-use std::error::Error;
 use std::path::PathBuf;
+
+use rucher_protocol::RucherError;
 
 use clap::{CommandFactory, Parser, Subcommand};
 
@@ -115,19 +116,18 @@ struct PairArgs {
     data_dir: Option<PathBuf>,
 }
 
-pub(crate) fn fail(message: impl Into<String>) -> Box<dyn Error> {
-    Box::new(std::io::Error::other(message.into()))
+pub(crate) fn fail(message: impl Into<String>) -> RucherError {
+    RucherError::msg(message)
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+async fn main() -> Result<(), RucherError> {
     let cli = Cli::parse();
     let _log_guard = match &cli.command {
         Some(Commands::Serve(args)) => {
-            logging::init_serve(args.log_file.as_deref(), args.log_level.as_deref())
-                .map_err(fail)?
+            logging::init_serve(args.log_file.as_deref(), args.log_level.as_deref())?
         }
-        _ => logging::init_from_env().map_err(fail)?,
+        _ => logging::init_from_env()?,
     };
     match cli.command {
         Some(Commands::Serve(args)) => local::cmd_serve(args).await,
@@ -141,7 +141,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 }
 
-fn cmd_completions(shell: clap_complete::Shell) -> Result<(), Box<dyn Error>> {
+fn cmd_completions(shell: clap_complete::Shell) -> Result<(), RucherError> {
     let mut command = Cli::command();
     let name = command.get_name().to_owned();
     clap_complete::generate(shell, &mut command, name, &mut std::io::stdout());

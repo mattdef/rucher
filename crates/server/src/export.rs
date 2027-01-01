@@ -2,7 +2,7 @@
 
 use rucher_protocol::{
     ActivityEntry, ActivityKind, ExportFormat, MessageAttachment, MessageRole, PlanEntryStatus,
-    Project, RunStatus, ThreadDetail, ThreadExportResult,
+    Project, ThreadDetail, ThreadExportResult, run_status_label,
 };
 
 use crate::now_ms;
@@ -87,18 +87,6 @@ fn role_label(role: MessageRole) -> &'static str {
         MessageRole::User => "Utilisateur",
         MessageRole::Assistant => "Assistant",
         MessageRole::System => "Système",
-    }
-}
-
-fn run_status_label(status: RunStatus) -> &'static str {
-    match status {
-        RunStatus::Queued => "en file",
-        RunStatus::Running => "en cours",
-        RunStatus::WaitingPermission => "en attente de permission",
-        RunStatus::Completed => "terminé",
-        RunStatus::Failed => "échoué",
-        RunStatus::Cancelled => "annulé",
-        RunStatus::Interrupted => "interrompu",
     }
 }
 

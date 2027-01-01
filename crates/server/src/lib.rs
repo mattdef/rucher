@@ -1,7 +1,6 @@
-//! Serveur : orchestrateur, workers d'effets, RPC WebSocket, authentification et pairing.
-//!
-//! Pour l'instant (sous-tâche 5), cette crate expose l'acteur orchestrateur
-//! event-sourced et les workers d'effets à deux voies.
+//! Serveur : orchestrateur event-sourced de l'état des threads, workers
+//! d'effets à voies (provider/VCS), runtime des providers et du VCS, RPC
+//! WebSocket/HTTP, authentification et pairing, terminaux PTY.
 
 pub mod attachments;
 mod auth;
@@ -25,11 +24,14 @@ pub use auth::{AuthError, AuthState, Scopes};
 pub use delegation::{Delegation, ParsedDelegations, parse_delegations};
 pub use error::OrchestratorError;
 pub use http::{AppState, publish_stopping, router, serve, serve_with_shutdown};
-pub use notifications::{NotificationsConfig, spawn_webhook_dispatcher};
-pub use orchestrator::{Orchestrator, SubmitOutcome};
+pub use notifications::spawn_webhook_dispatcher;
+pub use orchestrator::{
+    Orchestrator, RestoreToMessageWaitParams, SubmitOutcome, UpdateThreadParams,
+};
 pub use private_fs::write_private_file;
 pub use provider_runtime::ProviderRuntime;
 pub use registry::SharedRegistry;
+pub use rucher_protocol::NotificationsConfig;
 pub use server_info::{
     InstanceLock, ServerInfo, read_server_info, server_json_path, write_server_info,
 };
@@ -44,6 +46,12 @@ pub enum ServerError {
     Io(#[from] std::io::Error),
     #[error("another server instance is already running for this data directory")]
     AlreadyRunning,
+}
+
+impl From<ServerError> for rucher_protocol::RucherError {
+    fn from(err: ServerError) -> Self {
+        Self::Message(err.to_string())
+    }
 }
 
 use std::time::{SystemTime, UNIX_EPOCH};

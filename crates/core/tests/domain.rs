@@ -307,7 +307,15 @@ fn empty_message_with_image_attachment_is_accepted() {
         ]
     ));
     assert_eq!(harness.state.messages.len(), 1);
+    // L'état ne garde que les métadonnées ; le contenu vide et la pièce
+    // jointe restent portés par l'événement émis.
     assert!(harness.state.messages[0].content.is_empty());
+    assert!(harness.state.messages[0].attachments.is_empty());
+    assert!(matches!(
+        events.as_slice(),
+        [Event::MessageAdded { message }, ..]
+            if message.content.is_empty() && message.attachments.len() == 1
+    ));
 }
 
 #[test]
@@ -1547,14 +1555,43 @@ fn thread_updated_event_serializes_agent_id_in_camel_case() {
     assert!(matches!(back, Event::ThreadUpdated { agent_id: None, .. }));
 }
 
+/// Retrouve l'identifiant d'un message par son contenu dans le journal
+/// d'événements émis : l'état RAM ne conserve plus le contenu.
 fn message_id_by_content(harness: &Harness, content: &str) -> MessageId {
-    harness
-        .state
-        .messages
-        .iter()
-        .find(|message| message.content == content)
+    event_message_content(harness, content)
+        .map(|message| message.id)
         .unwrap_or_else(|| panic!("message absent: {content}"))
-        .id
+}
+
+fn event_message_content<'a>(
+    harness: &'a Harness,
+    content: &str,
+) -> Option<&'a rucher_protocol::Message> {
+    harness.log.iter().find_map(|event| match event {
+        Event::MessageAdded { message } if message.content == content => Some(message),
+        Event::RunCompleted {
+            message: Some(message),
+            ..
+        } if message.content == content => Some(message),
+        _ => None,
+    })
+}
+
+/// Contenu porté par les événements pour un identifiant de message encore
+/// présent dans l'état (métadonnées seules).
+fn content_by_message_id(harness: &Harness, id: MessageId) -> &str {
+    harness
+        .log
+        .iter()
+        .find_map(|event| match event {
+            Event::MessageAdded { message } if message.id == id => Some(message.content.as_str()),
+            Event::RunCompleted {
+                message: Some(message),
+                ..
+            } if message.id == id => Some(message.content.as_str()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("contenu absent du journal pour {id}"))
 }
 
 #[test]
@@ -1592,11 +1629,20 @@ fn restore_checkpoint_with_queued_message_keeps_active_run_assistant() {
         "{events:?}"
     );
     harness.execute(Command::RestoreCompleted { restore_id });
+    // L'état ne garde que les métadonnées : les contenus restants sont
+    // ceux portés par les événements émis pour ces identifiants.
+    assert!(
+        harness
+            .state
+            .messages
+            .iter()
+            .all(|message| message.content.is_empty())
+    );
     let contents: Vec<&str> = harness
         .state
         .messages
         .iter()
-        .map(|message| message.content.as_str())
+        .map(|message| content_by_message_id(&harness, message.id))
         .collect();
     assert_eq!(contents, vec!["un", "rep1"]);
     assert!(harness.state.run(run2).is_none());

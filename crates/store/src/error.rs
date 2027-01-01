@@ -1,4 +1,4 @@
-use rucher_protocol::ThreadId;
+use rucher_protocol::{RucherError, ThreadId};
 
 /// Erreurs de la couche de persistance.
 #[derive(Debug, thiserror::Error)]
@@ -29,4 +29,10 @@ pub enum StoreError {
     OutboxItemNotLeased(i64),
     #[error("injected commit failure")]
     InjectedFailure,
+}
+
+impl From<StoreError> for RucherError {
+    fn from(err: StoreError) -> Self {
+        Self::Message(err.to_string())
+    }
 }

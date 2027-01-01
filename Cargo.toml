@@ -5,9 +5,10 @@ members = ["crates/*", "apps/rucher"]
 [profile.release]
 lto = "thin"
 codegen-units = 1
+strip = true
 
 [workspace.package]
-version = "0.4.4"
+version = "0.4.5"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -22,19 +23,19 @@ all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
 # Crates internes
-rucher-protocol = { version = "0.4.4", path = "crates/protocol" }
-rucher-core = { version = "0.4.4", path = "crates/core" }
-rucher-store = { version = "0.4.4", path = "crates/store" }
-rucher-providers = { version = "0.4.4", path = "crates/providers" }
-rucher-vcs = { version = "0.4.4", path = "crates/vcs" }
-rucher-server = { version = "0.4.4", path = "crates/server" }
-rucher-client = { version = "0.4.4", path = "crates/client" }
-rucher-tui = { version = "0.4.4", path = "crates/tui" }
+rucher-protocol = { version = "0.4.5", path = "crates/protocol" }
+rucher-core = { version = "0.4.5", path = "crates/core" }
+rucher-store = { version = "0.4.5", path = "crates/store" }
+rucher-providers = { version = "0.4.5", path = "crates/providers" }
+rucher-vcs = { version = "0.4.5", path = "crates/vcs" }
+rucher-server = { version = "0.4.5", path = "crates/server" }
+rucher-client = { version = "0.4.5", path = "crates/client" }
+rucher-tui = { version = "0.4.5", path = "crates/tui" }
 
 # Runtime et transport
 tokio = { version = "1.55.0", features = ["full"] }
 axum = { version = "0.8.9", features = ["ws"] }
-tokio-tungstenite = "0.30.0"
+tokio-tungstenite = "0.29.0"
 futures-util = "0.3.34"
 tokio-util = { version = "0.7.20", features = ["rt"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
@@ -55,25 +56,19 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 tracing-appender = "0.2.6"
 thiserror = "2.0.21"
 
-# Providers
-agent-client-protocol = "5.10.0"
-
 # TUI et terminal
-ratatui = "0.30.2"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache", "underline-color"] }
 crossterm = "0.29.0"
-tui-textarea = "0.7.0"
 pulldown-cmark = "0.13.6"
-syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
+syntect = { version = "5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 unicode-width = "0.2.3"
 portable-pty = "0.9.0"
 vt100 = "0.18.1"
-tui-term = "0.3.4"
 arboard = { version = "3.6.1", default-features = false, features = ["image-data"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 
 # Chemins, sécurité, Windows
 directories = "6.0.0"
-argon2 = "0.6.0"
 windows-sys = "0.101.0"
 toml = "1.2.3"
 sha2 = "0.11.3"

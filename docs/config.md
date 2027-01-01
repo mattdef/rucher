@@ -3,6 +3,30 @@
 Fichier : `~/.config/rucher/config.toml` (surcharge : variable `RUCHER_CONFIG`).
 Données : `~/.rucher` (surcharge : `RUCHER_HOME`), base SQLite `rucher.db`, worktrees dans `worktrees/`.
 
+### Résolution du chemin de configuration et compatibilité Windows
+
+Résolution unique (`rucher_protocol::config`), partagée par le serveur, le CLI,
+le store et la TUI (keybindings, thème, notifications) :
+
+- **fichier** : `RUCHER_CONFIG` non vide, sinon `RUCHER_CONFIG_DIR/config.toml`
+  si `RUCHER_CONFIG_DIR` est non vide, sinon `~/.config/rucher/config.toml` ;
+- **répertoire** : `RUCHER_CONFIG_DIR` non vide, sinon `~/.config/rucher`.
+
+**Décision Windows (aucune migration automatique)** : le canonique reste
+`~/.config/rucher` pour ne pas déplacer les installations existantes. Si le
+fichier canonique n'existe pas mais que l'ancien fichier plateforme
+(`%APPDATA%\rucher\config.toml`, soit `BaseDirs::config_dir()/rucher/config.toml`)
+existe, il continue d'être lu **et** écrit (même repli pour le répertoire :
+canonique absent et répertoire plateforme présent). Aucun fichier n'est
+déplacé : une installation neuve écrit dans le canonique, une ancienne
+conserve son emplacement légué tant que le canonique n'existe pas.
+
+La section `[notifications]` suit le même fichier : le serveur l'expose dans
+le snapshot `config.get`/`config.update` (défauts si absente ou illisible)
+et la TUI l'applique au démarrage, à la reconnexion et lors du chargement ou
+de l'enregistrement de `/setup` — avec repli sur la lecture locale du même
+fichier, et surcharge `RUCHER_TUI_DESKTOP` toujours appliquée en dernier.
+
 ## Configuration automatique
 
 `rucher setup` détecte les agents installés (Codex CLI, OpenCode, Mistral Vibe, Google

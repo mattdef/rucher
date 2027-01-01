@@ -9,8 +9,8 @@ use rucher_core::{
 use rucher_protocol::{
     ActivityKind, CheckpointId, Message, MessageAttachment, MessageId, Notification,
     NotificationMethod, PermissionDecision, PermissionId, PermissionResolved, QueueUpdated,
-    RestoreId, RunCompleted, RunId, RunStarted, RuntimeMode, SendMode, SubagentUpdated,
-    ThreadDetail, ThreadId,
+    RestoreId, Run, RunCompleted, RunId, RunStarted, RuntimeMode, SendMode, SubagentUpdated,
+    ThreadId, ThreadSummary,
 };
 use rucher_store::{CommitBatch, NewActivity, Store};
 use serde::Serialize;
@@ -49,6 +49,9 @@ enum ActorMessage {
 /// Délai maximal d'attente d'une restauration par les handlers RPC.
 pub const RESTORE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Nombre d'entrées d'activité conservées par thread après purge au démarrage.
+const ACTIVITY_RETENTION_PER_THREAD: usize = 2_000;
+
 /// Attenteurs de fin de restauration, par `restore_id` (notifiés par l'acteur
 /// sur `RestoreCompleted`/`RestoreFailed` ; l'acteur n'attend jamais).
 type RestoreWaiters =
@@ -58,7 +61,30 @@ type RestoreWaiters =
 pub struct Orchestrator {
     tx: mpsc::Sender<ActorMessage>,
     notifications: broadcast::Sender<Notification>,
+    /// Trames JSON pré-sérialisées (une sérialisation par notification au
+    /// moment de la publication, partagées `Arc<str>` entre connexions WS).
+    notification_frames: broadcast::Sender<Arc<str>>,
     restore_waiters: RestoreWaiters,
+}
+
+/// Paramètres de [`Orchestrator::update_thread_with_agent`].
+pub struct UpdateThreadParams {
+    pub thread_id: ThreadId,
+    pub title: Option<String>,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub model_variant: Option<Option<String>>,
+    pub runtime_mode: Option<RuntimeMode>,
+    pub agent_id: Option<String>,
+}
+
+/// Paramètres de [`Orchestrator::restore_to_message_wait`].
+pub struct RestoreToMessageWaitParams {
+    pub thread_id: ThreadId,
+    pub from_message_id: MessageId,
+    pub conversation_rollback: bool,
+    pub agent_delegates: bool,
+    pub restore_files: bool,
 }
 
 impl Orchestrator {
@@ -70,29 +96,44 @@ impl Orchestrator {
         // en amont ; cette marge couvre les rafales d'événements d'un run long
         // sans couper les clients WebSocket.
         let (notifications, _) = broadcast::channel(4096);
+        let (notification_frames, _) = broadcast::channel(4096);
         let (tx, rx) = mpsc::channel(256);
         let restore_waiters: RestoreWaiters = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let actor_store = store.clone();
-        let actor_notifications = notifications.clone();
+        let actor_channels = NotificationChannels {
+            notifications: notifications.clone(),
+            frames: notification_frames.clone(),
+        };
         let actor_waiters = Arc::clone(&restore_waiters);
         tokio::spawn(async move {
-            run_actor(actor_store, states, actor_notifications, actor_waiters, rx).await;
+            run_actor(actor_store, states, actor_channels, actor_waiters, rx).await;
         });
         Ok(Self {
             tx,
             notifications,
+            notification_frames,
             restore_waiters,
         })
     }
 
-    /// Abonnement aux notifications JSON-RPC poussées aux clients.
+    /// Abonnement aux notifications JSON-RPC poussées aux clients
+    /// (webhooks, tests) ; inchangé, objets `Notification` typés.
     pub fn subscribe(&self) -> broadcast::Receiver<Notification> {
         self.notifications.subscribe()
     }
 
-    /// Publie une notification arbitraire (ex. `run.delta` émis par un provider).
+    /// Abonnement aux trames JSON pré-sérialisées destinées aux connexions
+    /// WS : chaque notification est sérialisée au plus une fois (à la
+    /// publication, seulement si au moins un abonné trame existe) et la
+    /// même `Arc<str>` est diffusée à tous les clients.
+    pub fn subscribe_frames(&self) -> broadcast::Receiver<Arc<str>> {
+        self.notification_frames.subscribe()
+    }
+
+    /// Publie une notification arbitraire (ex. `run.delta` émis par un provider)
+    /// sur les deux canaux : objets (webhooks/tests) et trames WS pré-sérialisées.
     pub fn publish(&self, notification: Notification) {
-        let _ = self.notifications.send(notification);
+        publish_both(&self.notifications, &self.notification_frames, notification);
     }
 
     /// Soumet une commande brute (client ou interne).
@@ -166,29 +207,31 @@ impl Orchestrator {
         model_variant: Option<Option<String>>,
         runtime_mode: Option<RuntimeMode>,
     ) -> Result<SubmitOutcome, OrchestratorError> {
-        self.update_thread_with_agent(
+        self.update_thread_with_agent(UpdateThreadParams {
             thread_id,
             title,
             provider_id,
             model_id,
             model_variant,
             runtime_mode,
-            None,
-        )
+            agent_id: None,
+        })
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn update_thread_with_agent(
         &self,
-        thread_id: ThreadId,
-        title: Option<String>,
-        provider_id: Option<String>,
-        model_id: Option<String>,
-        model_variant: Option<Option<String>>,
-        runtime_mode: Option<RuntimeMode>,
-        agent_id: Option<String>,
+        params: UpdateThreadParams,
     ) -> Result<SubmitOutcome, OrchestratorError> {
+        let UpdateThreadParams {
+            thread_id,
+            title,
+            provider_id,
+            model_id,
+            model_variant,
+            runtime_mode,
+            agent_id,
+        } = params;
         self.submit(
             Some(thread_id),
             Command::UpdateThread {
@@ -362,15 +405,17 @@ impl Orchestrator {
     }
 
     /// Variante « rewind » de `restore_checkpoint_wait`.
-    #[allow(clippy::too_many_arguments)]
     pub async fn restore_to_message_wait(
         &self,
-        thread_id: ThreadId,
-        from_message_id: MessageId,
-        conversation_rollback: bool,
-        agent_delegates: bool,
-        restore_files: bool,
+        params: RestoreToMessageWaitParams,
     ) -> Result<RestoreId, OrchestratorError> {
+        let RestoreToMessageWaitParams {
+            thread_id,
+            from_message_id,
+            conversation_rollback,
+            agent_delegates,
+            restore_files,
+        } = params;
         let restore_id = RestoreId::new();
         let rx = self.register_restore_waiter(restore_id);
         if let Err(err) = self
@@ -448,10 +493,62 @@ impl Orchestrator {
     }
 }
 
+/// Canaux de publication des notifications : objets typés (webhooks/tests via
+/// `Orchestrator::subscribe`) et trames JSON pré-sérialisées (`subscribe_frames`,
+/// connexions WS). Une notification publiée alimente les deux canaux de façon
+/// cohérente.
+#[derive(Debug, Clone)]
+struct NotificationChannels {
+    notifications: broadcast::Sender<Notification>,
+    frames: broadcast::Sender<Arc<str>>,
+}
+
+impl NotificationChannels {
+    fn has_receivers(&self) -> bool {
+        self.notifications.receiver_count() > 0 || self.frames.receiver_count() > 0
+    }
+
+    fn send(&self, notification: Notification) {
+        publish_both(&self.notifications, &self.frames, notification);
+    }
+
+    fn publish<P: Serialize>(&self, method: NotificationMethod, params: &P) {
+        match Notification::new(method, params) {
+            Ok(notification) => self.send(notification),
+            Err(err) => error!(error = %err, "failed to serialize notification"),
+        }
+    }
+}
+
+/// Publie sur les deux canaux. La trame WS n'est sérialisée qu'une fois, et
+/// seulement si au moins un abonné trame existe ; les abonnés objets
+/// reçoivent la notification inchangée (comportement octet-identique).
+fn publish_both(
+    notifications: &broadcast::Sender<Notification>,
+    frames: &broadcast::Sender<Arc<str>>,
+    notification: Notification,
+) {
+    let frame: Option<Arc<str>> = if frames.receiver_count() > 0 {
+        match serde_json::to_string(&notification) {
+            Ok(text) => Some(Arc::from(text)),
+            Err(err) => {
+                error!(error = %err, "failed to serialize notification frame");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let _ = notifications.send(notification);
+    if let Some(frame) = frame {
+        let _ = frames.send(frame);
+    }
+}
+
 async fn run_actor(
     store: Store,
     mut states: HashMap<ThreadId, ThreadState>,
-    notifications: broadcast::Sender<Notification>,
+    notifications: NotificationChannels,
     restore_waiters: RestoreWaiters,
     mut rx: mpsc::Receiver<ActorMessage>,
 ) {
@@ -486,6 +583,8 @@ async fn recover(store: &Store) -> Result<HashMap<ThreadId, ThreadState>, Orches
     store.discard_leased_outbox().await?;
     // Borne la table outbox : les effets terminés/morts ne servent plus.
     let _ = store.purge_outbox().await?;
+    // Borne le journal d'activité : dernières entrées par thread conservées.
+    let _ = store.purge_activity(ACTIVITY_RETENTION_PER_THREAD).await?;
 
     let loaded = store.load_thread_states().await?;
     let mut states = HashMap::with_capacity(loaded.len());
@@ -618,6 +717,7 @@ async fn recover(store: &Store) -> Result<HashMap<ThreadId, ThreadState>, Orches
                     // Ne pas laisser de sous-agents `Running` orphelins du run interrompu.
                     let _ = store.cancel_subagents(thread_id, run_id).await;
                     state.apply_all(&events);
+                    #[cfg(debug_assertions)]
                     if let Err(err) = state.check_invariants() {
                         error!(%thread_id, error = %err, "domain invariants broken after recovery");
                     }
@@ -636,33 +736,46 @@ async fn recover(store: &Store) -> Result<HashMap<ThreadId, ThreadState>, Orches
 async fn handle_submit(
     store: &Store,
     states: &mut HashMap<ThreadId, ThreadState>,
-    notifications: &broadcast::Sender<Notification>,
+    notifications: &NotificationChannels,
     restore_waiters: &RestoreWaiters,
     thread_id: Option<ThreadId>,
     command: Command,
 ) -> Result<SubmitOutcome, OrchestratorError> {
     let now = now_ms();
-    let (base_state, resolved_id, is_new) = match thread_id {
-        Some(id) => match states.get(&id) {
-            Some(state) => (state.clone(), id, false),
-            None if matches!(command, Command::CreateThread { .. }) => {
-                (ThreadState::new(), id, true)
+    // Pas de clone profond : on emprunte le `ThreadState` existant pour
+    // `decide`, et on ne construit un état neuf que pour une création.
+    let (resolved_id, is_new) = match thread_id {
+        Some(id) => {
+            if states.contains_key(&id) {
+                (id, false)
+            } else if matches!(command, Command::CreateThread { .. }) {
+                (id, true)
+            } else {
+                return Err(OrchestratorError::ThreadNotFound(id));
             }
-            None => return Err(OrchestratorError::ThreadNotFound(id)),
-        },
-        None => {
-            let probe = CommandContext::new(now);
-            (ThreadState::new(), probe.thread_id, true)
         }
+        None => (CommandContext::new(now).thread_id, true),
     };
 
     let mut ctx = CommandContext::new(now);
     if is_new {
         ctx.thread_id = resolved_id;
     }
-    let queued = matches!(command, Command::SendMessage { .. }) && base_state.has_active_run();
-
-    let events = decide(&base_state, command, &ctx)?;
+    let (queued, events) = {
+        let new_state;
+        let base_state: &ThreadState = if is_new {
+            new_state = ThreadState::new();
+            &new_state
+        } else {
+            match states.get(&resolved_id) {
+                Some(state) => state,
+                None => return Err(OrchestratorError::ThreadNotFound(resolved_id)),
+            }
+        };
+        let queued = matches!(command, Command::SendMessage { .. }) && base_state.has_active_run();
+        let events = decide(base_state, command, &ctx)?;
+        (queued, events)
+    };
     if events.is_empty() {
         return Ok(SubmitOutcome {
             thread_id: resolved_id,
@@ -692,6 +805,7 @@ async fn handle_submit(
     let state = states.entry(resolved_id).or_default();
     state.apply_all(&events);
     notify_restore_waiters(restore_waiters, &events);
+    #[cfg(debug_assertions)]
     if let Err(err) = state.check_invariants() {
         error!(%resolved_id, error = %err, "domain invariants broken after commit");
         debug_assert!(false, "domain invariants broken: {err}");
@@ -723,23 +837,40 @@ fn notify_restore_waiters(waiters: &RestoreWaiters, events: &[Event]) {
 
 async fn publish_for_events(
     store: &Store,
-    notifications: &broadcast::Sender<Notification>,
+    notifications: &NotificationChannels,
     thread_id: ThreadId,
     events: &[Event],
 ) {
-    let detail = match store.load_thread_detail(thread_id).await {
-        Ok(detail) => detail,
-        Err(err) => {
-            error!(%thread_id, error = %err, "failed to load thread detail for notifications");
-            None
+    // Requêtes ciblées uniquement : aucun abonné (objets ou trames WS) ⇒
+    // aucun fetch notification, mais les appends d'activité et annulations
+    // de sous-agents ci-dessous restent effectués.
+    let has_receivers = notifications.has_receivers();
+    let summary: Option<ThreadSummary> = if has_receivers {
+        match store.get_thread_summary(thread_id).await {
+            Ok(summary) => summary,
+            Err(err) => {
+                error!(%thread_id, error = %err, "failed to load thread summary for notifications");
+                None
+            }
         }
+    } else {
+        None
     };
-    let summary = detail.as_ref().map(|detail| detail.summary.clone());
 
     for event in events {
         match event {
             Event::RunStarted { run_id, .. } => {
-                publish_run_started(notifications, detail.as_ref(), *run_id);
+                if has_receivers && let Some(summary) = summary.as_ref() {
+                    match store.get_run(thread_id, *run_id).await {
+                        Ok(Some(run)) => {
+                            publish_run_started(notifications, summary, run);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            error!(%thread_id, %run_id, error = %err, "failed to load run for notifications");
+                        }
+                    }
+                }
             }
             Event::PermissionRequested { permission } => {
                 publish(
@@ -767,12 +898,32 @@ async fn publish_for_events(
             Event::RunCompleted {
                 run_id, message, ..
             } => {
-                publish_run_completed(notifications, detail.as_ref(), *run_id, message.clone());
+                if has_receivers && let Some(summary) = summary.as_ref() {
+                    match store.get_run(thread_id, *run_id).await {
+                        Ok(Some(run)) => {
+                            publish_run_completed(notifications, summary, run, message.clone());
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            error!(%thread_id, %run_id, error = %err, "failed to load run for notifications");
+                        }
+                    }
+                }
             }
             Event::RunFailed { run_id, .. }
             | Event::RunCancelled { run_id, .. }
             | Event::RunInterrupted { run_id, .. } => {
-                publish_run_completed(notifications, detail.as_ref(), *run_id, None);
+                if has_receivers && let Some(summary) = summary.as_ref() {
+                    match store.get_run(thread_id, *run_id).await {
+                        Ok(Some(run)) => {
+                            publish_run_completed(notifications, summary, run, None);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            error!(%thread_id, %run_id, error = %err, "failed to load run for notifications");
+                        }
+                    }
+                }
                 if let Ok(subagents) = store.cancel_subagents(thread_id, *run_id).await {
                     for subagent in subagents {
                         publish(
@@ -868,29 +1019,35 @@ async fn publish_for_events(
         }
     }
 
-    if events.iter().any(|event| {
-        matches!(
-            event,
-            Event::TurnQueued { .. }
-                | Event::QueuedTurnEdited { .. }
-                | Event::QueuedTurnRemoved { .. }
-                | Event::RunPromoted { .. }
-                | Event::QueuedTurnPromoted { .. }
-                | Event::RunCompleted { .. }
-                | Event::RunFailed { .. }
-                | Event::RunCancelled { .. }
-                | Event::RunInterrupted { .. }
-        )
-    }) && let Some(detail) = detail.as_ref()
+    if has_receivers
+        && events.iter().any(|event| {
+            matches!(
+                event,
+                Event::TurnQueued { .. }
+                    | Event::QueuedTurnEdited { .. }
+                    | Event::QueuedTurnRemoved { .. }
+                    | Event::RunPromoted { .. }
+                    | Event::QueuedTurnPromoted { .. }
+                    | Event::RunCompleted { .. }
+                    | Event::RunFailed { .. }
+                    | Event::RunCancelled { .. }
+                    | Event::RunInterrupted { .. }
+            )
+        })
     {
-        publish(
-            notifications,
-            NotificationMethod::QueueUpdated,
-            &QueueUpdated {
-                thread_id,
-                turns: detail.queue.clone(),
-            },
-        );
+        match store.load_queue(thread_id).await {
+            Ok(Some(turns)) => {
+                publish(
+                    notifications,
+                    NotificationMethod::QueueUpdated,
+                    &QueueUpdated { thread_id, turns },
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                error!(%thread_id, error = %err, "failed to load queue for notifications");
+            }
+        }
     }
 
     if let Some(summary) = summary {
@@ -898,41 +1055,29 @@ async fn publish_for_events(
     }
 }
 
-fn publish_run_started(
-    notifications: &broadcast::Sender<Notification>,
-    detail: Option<&ThreadDetail>,
-    run_id: RunId,
-) {
-    let Some(detail) = detail else { return };
-    let Some(run) = detail.runs.iter().find(|run| run.id == run_id) else {
-        return;
-    };
+fn publish_run_started(notifications: &NotificationChannels, summary: &ThreadSummary, run: Run) {
     publish(
         notifications,
         NotificationMethod::RunStarted,
         &RunStarted {
-            thread: detail.summary.clone(),
-            run: run.clone(),
+            thread: summary.clone(),
+            run,
         },
     );
 }
 
 fn publish_run_completed(
-    notifications: &broadcast::Sender<Notification>,
-    detail: Option<&ThreadDetail>,
-    run_id: RunId,
+    notifications: &NotificationChannels,
+    summary: &ThreadSummary,
+    run: Run,
     message: Option<Message>,
 ) {
-    let Some(detail) = detail else { return };
-    let Some(run) = detail.runs.iter().find(|run| run.id == run_id) else {
-        return;
-    };
     publish(
         notifications,
         NotificationMethod::RunCompleted,
         &RunCompleted {
-            thread: detail.summary.clone(),
-            run: run.clone(),
+            thread: summary.clone(),
+            run,
             message,
         },
     );
@@ -940,7 +1085,7 @@ fn publish_run_completed(
 
 async fn append_and_publish(
     store: &Store,
-    notifications: &broadcast::Sender<Notification>,
+    notifications: &NotificationChannels,
     entry: NewActivity,
 ) {
     match store.append_activity(entry).await {
@@ -950,18 +1095,70 @@ async fn append_and_publish(
 }
 
 fn publish<P: Serialize>(
-    notifications: &broadcast::Sender<Notification>,
+    notifications: &NotificationChannels,
     method: NotificationMethod,
     params: &P,
 ) {
-    match Notification::new(method, params) {
-        Ok(notification) => {
-            let _ = notifications.send(notification);
-        }
-        Err(err) => error!(error = %err, "failed to serialize notification"),
-    }
+    notifications.publish(method, params);
 }
 
 fn short_commit(commit: &str) -> &str {
     commit.get(..8).unwrap_or(commit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rucher_protocol::{DeltaKind, MessageId, RunDelta};
+
+    fn delta_notification() -> Notification {
+        Notification::new(
+            NotificationMethod::RunDelta,
+            &RunDelta {
+                thread_id: ThreadId::new(),
+                run_id: RunId::new(),
+                message_id: MessageId::new(),
+                kind: DeltaKind::Text,
+                delta: "bonjour".repeat(100),
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn publish_both_feeds_object_and_identical_frame_channels() {
+        let (notifications, _) = broadcast::channel(16);
+        let (frames, _) = broadcast::channel(16);
+        let mut objects = notifications.subscribe();
+        let mut frame_a = frames.subscribe();
+        let mut frame_b = frames.subscribe();
+        let notification = delta_notification();
+        publish_both(&notifications, &frames, notification.clone());
+        assert_eq!(objects.recv().await.unwrap(), notification);
+        let expected = serde_json::to_string(&notification).unwrap();
+        let fa = frame_a.recv().await.unwrap();
+        let fb = frame_b.recv().await.unwrap();
+        assert_eq!(&*fa, expected);
+        assert_eq!(&*fb, expected);
+        let parsed: Notification = serde_json::from_str(&fa).unwrap();
+        assert_eq!(parsed, notification);
+        let payload: RunDelta = parsed.params_as().unwrap();
+        assert_eq!(payload.delta.len(), 700);
+    }
+
+    #[tokio::test]
+    async fn publish_both_without_frame_subscribers_skips_serialization() {
+        let (notifications, _) = broadcast::channel(16);
+        let (frames, _) = broadcast::channel(16);
+        let mut objects = notifications.subscribe();
+        publish_both(&notifications, &frames, delta_notification());
+        assert!(objects.recv().await.is_ok());
+        // Aucun abonné trame au moment de la publication : rien n'est mis en
+        // attente pour un futur abonné.
+        let mut late = frames.subscribe();
+        assert!(matches!(
+            late.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
 }

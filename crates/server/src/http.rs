@@ -16,16 +16,16 @@ use rucher_protocol::{
     AttachmentUploadParams, ConfigGetParams, ConfigUpdateParams, DiffScope, ErrorCode,
     FsDeleteParams, FsDeleteResult, FsListParams, FsListResult, FsMkdirParams, FsMkdirResult,
     FsMoveParams, FsMoveResult, FsReadParams, FsRenameParams, FsRenameResult, FsSearchParams,
-    FsWriteParams, FsWriteResult, InitializeParams, InitializeResult, MessageRole, Method,
-    NotificationMethod, PROTOCOL_VERSION, PermissionRespondParams, PermissionRespondResult,
-    Project, ProjectAddParams, ProjectId, ProjectListResult, ProviderListResult,
-    ProviderModelsParams, ProviderModelsResult, Request, Response, RpcError, ServerStopping,
-    SettingsDefaults, SettingsGetParams, SettingsResult, SettingsUpdateParams, TerminalCloseParams,
-    TerminalCreateParams, TerminalInputParams, TerminalListParams, TerminalListResult,
-    TerminalOkResult, TerminalResizeParams, ThreadCheckpointDiffParams, ThreadCommitParams,
-    ThreadCommitResult, ThreadCommitsParams, ThreadCommitsResult, ThreadCreateParams, ThreadDetail,
-    ThreadDiffParams, ThreadExportParams, ThreadForkParams, ThreadGetParams, ThreadId,
-    ThreadListParams, ThreadListResult, ThreadOrganizeParams, ThreadPrParams, ThreadPushParams,
+    FsWriteParams, FsWriteResult, InitializeParams, InitializeResult, Method, NotificationMethod,
+    PROTOCOL_VERSION, PermissionRespondParams, PermissionRespondResult, Project, ProjectAddParams,
+    ProjectId, ProjectListResult, ProviderListResult, ProviderModelsParams, ProviderModelsResult,
+    Request, Response, RpcError, ServerStopping, SettingsDefaults, SettingsGetParams,
+    SettingsResult, SettingsUpdateParams, TerminalCloseParams, TerminalCreateParams,
+    TerminalInputParams, TerminalListParams, TerminalListResult, TerminalOkResult,
+    TerminalResizeParams, ThreadCheckpointDiffParams, ThreadCommitParams, ThreadCommitResult,
+    ThreadCommitsParams, ThreadCommitsResult, ThreadCreateParams, ThreadDetail, ThreadDiffParams,
+    ThreadExportParams, ThreadForkParams, ThreadGetParams, ThreadId, ThreadListParams,
+    ThreadListResult, ThreadOrganizeParams, ThreadPrParams, ThreadPushParams,
     ThreadQueueEditParams, ThreadQueueParams, ThreadQueueResult, ThreadQueueRunParams,
     ThreadRewindParams, ThreadRollbackParams, ThreadSearchParams, ThreadSearchResult,
     ThreadSendParams, ThreadSendResult, ThreadStopParams, ThreadSummary, ThreadUnarchiveParams,
@@ -239,7 +239,15 @@ const MAX_IN_FLIGHT_REQUESTS: usize = 64;
 
 async fn connection_loop(socket: WebSocket, state: Arc<AppState>, scopes: Scopes) {
     let (mut sink, mut stream) = socket.split();
-    let mut notifications = state.orchestrator.subscribe();
+    // Trames pré-sérialisées une seule fois à la publication (`Orchestrator::
+    // publish` / acteur) et partagées entre toutes les connexions WS : aucun
+    // `serde_json::to_string` par connexion ici.
+    // Pas de filtrage par projet/thread : les notifications ne portent pas
+    // toutes un thread (ex. `server.stopping`) et la TUI attend le flux
+    // complet ; un filtrage exigerait un changement de protocole. Sur
+    // `Lagged`, la connexion est fermée (comportement inchangé) : le client
+    // se reconnecte et refait un snapshot complet.
+    let mut notifications = state.orchestrator.subscribe_frames();
     let mut initialized = false;
     let (responses_tx, mut responses_rx) = mpsc::channel::<Response>(MAX_IN_FLIGHT_REQUESTS);
     let in_flight = Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS));
@@ -249,9 +257,12 @@ async fn connection_loop(socket: WebSocket, state: Arc<AppState>, scopes: Scopes
         tokio::select! {
             outgoing = notifications.recv() => {
                 match outgoing {
-                    Ok(notification) => {
-                        let Ok(text) = serde_json::to_string(&notification) else { continue };
-                        if sink.send(Message::Text(text.into())).await.is_err() {
+                    Ok(frame) => {
+                        // axum `Utf8Bytes` n'a pas de `From<Arc<str>>` : une
+                        // copie mémoire par connexion reste nécessaire côté
+                        // transport, mais la sérialisation JSON n'a eu lieu
+                        // qu'une fois, à la publication.
+                        if sink.send(Message::Text((&*frame).into())).await.is_err() {
                             break;
                         }
                     }
@@ -273,15 +284,15 @@ async fn connection_loop(socket: WebSocket, state: Arc<AppState>, scopes: Scopes
             incoming = stream.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        let immediate = handle_request_text(
-                            &state,
+                        let immediate = handle_request_text(HandleRequestParams {
+                            state: &state,
                             scopes,
-                            &mut initialized,
-                            &in_flight,
-                            &responses_tx,
-                            &mut tasks,
-                            text.as_str(),
-                        )
+                            initialized: &mut initialized,
+                            in_flight: &in_flight,
+                            responses: &responses_tx,
+                            tasks: &mut tasks,
+                            text: text.as_str(),
+                        })
                         .await;
                         if let Some(response) = immediate {
                             let Ok(payload) = serde_json::to_string(&response) else { continue };
@@ -311,16 +322,27 @@ async fn connection_loop(socket: WebSocket, state: Arc<AppState>, scopes: Scopes
 /// `initialize`, erreur de protocole, limite de concurrence). Les autres
 /// requêtes sont exécutées dans une tâche dédiée et leur réponse revient par
 /// `responses`, sans bloquer les notifications ni les autres requêtes.
-#[allow(clippy::too_many_arguments)]
-async fn handle_request_text(
-    state: &Arc<AppState>,
+/// Paramètres de [`handle_request_text`].
+struct HandleRequestParams<'a> {
+    state: &'a Arc<AppState>,
     scopes: Scopes,
-    initialized: &mut bool,
-    in_flight: &Arc<Semaphore>,
-    responses: &mpsc::Sender<Response>,
-    tasks: &mut JoinSet<()>,
-    text: &str,
-) -> Option<Response> {
+    initialized: &'a mut bool,
+    in_flight: &'a Arc<Semaphore>,
+    responses: &'a mpsc::Sender<Response>,
+    tasks: &'a mut JoinSet<()>,
+    text: &'a str,
+}
+
+async fn handle_request_text(params: HandleRequestParams<'_>) -> Option<Response> {
+    let HandleRequestParams {
+        state,
+        scopes,
+        initialized,
+        in_flight,
+        responses,
+        tasks,
+        text,
+    } = params;
     let request: Request = match serde_json::from_str(text) {
         Ok(request) => request,
         Err(err) => {
@@ -556,6 +578,20 @@ async fn thread_detail(state: &AppState, thread_id: ThreadId) -> Result<ThreadDe
         })
 }
 
+async fn thread_summary(state: &AppState, thread_id: ThreadId) -> Result<ThreadSummary, RpcError> {
+    state
+        .store
+        .get_thread_summary(thread_id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(|| {
+            protocol_error(
+                ErrorCode::NotFound,
+                format!("thread {thread_id} introuvable"),
+            )
+        })
+}
+
 /// Garde pure (aucune mutation) miroir de `decide` pour les handlers qui
 /// mutent provider/filesystem avant la commande de domaine
 /// (`thread.archive`, `thread.rewind`) : le thread doit être actif, sans
@@ -596,26 +632,37 @@ fn ensure_no_pending_restore(detail: &ThreadDetail) -> Result<(), RpcError> {
 async fn thread_git_path(
     state: &AppState,
     thread_id: ThreadId,
-) -> Result<(ThreadDetail, std::path::PathBuf), RpcError> {
-    let detail = thread_detail(state, thread_id).await?;
-    if let Some(worktree) = detail.summary.worktree.as_ref() {
-        let path = std::path::PathBuf::from(&worktree.path);
+) -> Result<(rucher_store::ThreadGitInfo, std::path::PathBuf), RpcError> {
+    let info = state
+        .store
+        .thread_git_info(thread_id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(|| {
+            protocol_error(
+                ErrorCode::NotFound,
+                format!("thread {thread_id} introuvable"),
+            )
+        })?;
+    let worktree_path = info.worktree.as_ref().map(|worktree| worktree.path.clone());
+    if let Some(worktree_path) = worktree_path {
+        let path = std::path::PathBuf::from(&worktree_path);
         if path.exists() {
-            return Ok((detail, path));
+            return Ok((info, path));
         }
         return Err(protocol_error(
             ErrorCode::InvalidState,
-            format!("worktree Git introuvable: {}", worktree.path),
+            format!("worktree Git introuvable: {worktree_path}"),
         ));
     }
     let project = state
         .store
-        .get_project(detail.summary.project_id)
+        .get_project(info.project_id)
         .await
         .map_err(store_error)?;
     match project {
         Some(project) if project.is_git && Path::new(&project.path).is_dir() => {
-            Ok((detail, PathBuf::from(project.path)))
+            Ok((info, PathBuf::from(project.path)))
         }
         Some(project) if project.is_git => Err(protocol_error(
             ErrorCode::InvalidState,
@@ -636,15 +683,30 @@ async fn thread_git_path(
 }
 
 async fn thread_workspace(state: &AppState, thread_id: ThreadId) -> Result<PathBuf, RpcError> {
-    let detail = thread_detail(state, thread_id).await?;
+    let info = state
+        .store
+        .thread_workspace_info(thread_id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(|| {
+            protocol_error(
+                ErrorCode::NotFound,
+                format!("thread {thread_id} introuvable"),
+            )
+        })?;
     // Aucun accès fichiers/terminal pendant une restauration en cours.
-    ensure_no_pending_restore(&detail)?;
-    if let Some(worktree) = &detail.summary.worktree {
-        return Ok(PathBuf::from(&worktree.path));
+    if info.pending_restore {
+        return Err(protocol_error(
+            ErrorCode::InvalidState,
+            DomainError::ThreadBusy.to_string(),
+        ));
+    }
+    if let Some(worktree_path) = info.worktree_path {
+        return Ok(PathBuf::from(worktree_path));
     }
     let project = state
         .store
-        .get_project(detail.summary.project_id)
+        .get_project(info.project_id)
         .await
         .map_err(store_error)?
         .ok_or_else(|| protocol_error(ErrorCode::NotFound, "projet du thread introuvable"))?;
@@ -676,11 +738,18 @@ async fn queue_result(
     state: &AppState,
     thread_id: ThreadId,
 ) -> Result<ThreadQueueResult, RpcError> {
-    let detail = thread_detail(state, thread_id).await?;
-    Ok(ThreadQueueResult {
-        thread_id,
-        turns: detail.queue,
-    })
+    let turns = state
+        .store
+        .load_queue(thread_id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(|| {
+            protocol_error(
+                ErrorCode::NotFound,
+                format!("thread {thread_id} introuvable"),
+            )
+        })?;
+    Ok(ThreadQueueResult { thread_id, turns })
 }
 
 async fn settings_result(state: &AppState) -> Result<SettingsResult, RpcError> {

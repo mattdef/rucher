@@ -571,6 +571,14 @@ fn subagent_activity_event(item: &Value) -> Option<ProviderEvent> {
     })
 }
 
+/// Longueur maximale (caractères) d'un résumé d'item tronqué à la source
+/// (préfixe conservé, frontière UTF-8).
+const MAX_SUMMARY_CHARS: usize = 1_000;
+
+fn truncate_summary(text: &str) -> String {
+    text.chars().take(MAX_SUMMARY_CHARS).collect()
+}
+
 fn item_summary(item: &Value, kind: &str) -> String {
     let summary = match kind {
         "commandExecution" => item.get("command").and_then(|command| match command {
@@ -600,7 +608,7 @@ fn item_summary(item: &Value, kind: &str) -> String {
         "webSearch" => item.get("query").and_then(Value::as_str).map(str::to_owned),
         _ => None,
     };
-    summary.unwrap_or_else(|| kind.to_owned())
+    truncate_summary(&summary.unwrap_or_else(|| kind.to_owned()))
 }
 
 fn extract_usage(usage: Option<&Value>) -> Option<Usage> {
@@ -911,5 +919,26 @@ mod tests {
         assert!(windows_sandbox_unavailable_message("notConfigured").contains("FullAccess"));
         assert!(windows_sandbox_unavailable_message("updateRequired").contains("setupStart"));
         assert!(windows_sandbox_unavailable_message("ready").contains("FullAccess"));
+    }
+
+    #[test]
+    fn item_summary_truncates_long_command_and_paths() {
+        // Commande longue (multibyte) : préfixe de 1000 caractères conservé.
+        let long_command = "é".repeat(1_500);
+        let summary = item_summary(&json!({ "command": long_command }), "commandExecution");
+        assert_eq!(summary, "é".repeat(1_000));
+        assert_eq!(summary.chars().count(), 1_000);
+
+        // Chemins de fichiers longs (fileChange) : même troncature.
+        let long_path = "p".repeat(1_500);
+        let summary = item_summary(&json!({ "changes": [{ "path": long_path }] }), "fileChange");
+        assert_eq!(summary, "p".repeat(1_000));
+        assert_eq!(summary.chars().count(), 1_000);
+
+        // Résumés courts inchangés.
+        assert_eq!(
+            item_summary(&json!({ "command": "ls" }), "commandExecution"),
+            "ls"
+        );
     }
 }

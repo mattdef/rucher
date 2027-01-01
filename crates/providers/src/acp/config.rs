@@ -7,8 +7,8 @@ use crate::error::ProviderError;
 use crate::jsonrpc_stdio::RpcClient;
 use crate::traits::{ProviderEvent, StartSessionParams};
 
-use super::support::rpc_error;
 use super::{AcpFlavor, wire};
+use crate::jsonrpc_session::rpc_error;
 
 /// Applique un [`wire::ModeChange`] : `session/set_config_option` pour une
 /// option `mode` des `configOptions`, `session/set_mode` pour les modes
@@ -29,14 +29,14 @@ pub(super) async fn apply_mode_change(
                     wire::session_set_config_option_params(session_id, config_id, value),
                 )
                 .await
-                .map_err(|err| rpc_error("session/set_config_option(mode)", err))?,
+                .map_err(|err| rpc_error("ACP", "session/set_config_option(mode)", err))?,
             wire::ModeChannel::SessionMode => client
                 .request(
                     wire::SESSION_SET_MODE,
                     wire::session_set_mode_params(session_id, value),
                 )
                 .await
-                .map_err(|err| rpc_error("session/set_mode", err))?,
+                .map_err(|err| rpc_error("ACP", "session/set_mode", err))?,
         });
     }
     if let Some(warning) = &change.warning {
@@ -50,17 +50,31 @@ pub(super) async fn apply_mode_change(
 /// `allow_missing_options` : sur une reprise réussie (`session/resume` ou
 /// `session/load`) dont la réponse ne contient pas `configOptions`, la
 /// configuration persistée côté agent est conservée au lieu d'échouer.
-#[allow(clippy::too_many_arguments, unused_assignments)]
+/// Paramètres de [`apply_acp_config`].
+pub(super) struct ApplyAcpConfigParams<'a> {
+    pub(super) client: &'a RpcClient,
+    pub(super) session_id: &'a str,
+    pub(super) initial: &'a Value,
+    pub(super) params: &'a StartSessionParams,
+    pub(super) default_model_id: &'a str,
+    pub(super) flavor: AcpFlavor,
+    pub(super) allow_missing_options: bool,
+    pub(super) events: &'a mpsc::UnboundedSender<ProviderEvent>,
+}
+
 pub(super) async fn apply_acp_config(
-    client: &RpcClient,
-    session_id: &str,
-    initial: &Value,
-    params: &StartSessionParams,
-    default_model_id: &str,
-    flavor: AcpFlavor,
-    allow_missing_options: bool,
-    events: &mpsc::UnboundedSender<ProviderEvent>,
+    params: ApplyAcpConfigParams<'_>,
 ) -> Result<(), ProviderError> {
+    let ApplyAcpConfigParams {
+        client,
+        session_id,
+        initial,
+        params,
+        default_model_id,
+        flavor,
+        allow_missing_options,
+        events,
+    } = params;
     let mut options = initial.clone();
     let has_options = options
         .get("configOptions")
@@ -106,7 +120,7 @@ pub(super) async fn apply_acp_config(
                     ),
                 )
                 .await
-                .map_err(|err| rpc_error("session/set_config_option(model)", err))?;
+                .map_err(|err| rpc_error("ACP", "session/set_config_option(model)", err))?;
             if response.get("configOptions").is_some() {
                 options = response;
             }
@@ -142,7 +156,7 @@ pub(super) async fn apply_acp_config(
                 wire::session_set_config_option_params(session_id, &config_id, variant),
             )
             .await
-            .map_err(|err| rpc_error("session/set_config_option(effort)", err))?;
+            .map_err(|err| rpc_error("ACP", "session/set_config_option(effort)", err))?;
         if response.get("configOptions").is_some() {
             options = response;
         }
@@ -163,7 +177,7 @@ pub(super) async fn apply_acp_config(
                         ),
                     )
                     .await
-                    .map_err(|err| rpc_error("session/set_config_option(mode)", err))?;
+                    .map_err(|err| rpc_error("ACP", "session/set_config_option(mode)", err))?;
             }
             if let Some(warning) = selection.warning {
                 let _ = events.send(ProviderEvent::Stderr(warning));
@@ -183,7 +197,7 @@ pub(super) async fn apply_acp_config(
                         ),
                     )
                     .await
-                    .map_err(|err| rpc_error("session/set_config_option(mode)", err))?;
+                    .map_err(|err| rpc_error("ACP", "session/set_config_option(mode)", err))?;
             }
             if let Some(warning) = selection.warning {
                 let _ = events.send(ProviderEvent::Stderr(warning));
@@ -223,12 +237,9 @@ pub(super) async fn apply_acp_config(
             let changes = wire::select_copilot_changes(&options, params.runtime_mode)
                 .map_err(ProviderError::Protocol)?;
             for change in &changes {
-                if let Some(response) =
-                    apply_mode_change(client, session_id, change, events).await?
-                    && response.get("configOptions").is_some()
-                {
-                    options = response;
-                }
+                // La série est précalculée depuis `options` initial : la
+                // réponse éventuelle n'est pas relue entre les étapes.
+                let _ = apply_mode_change(client, session_id, change, events).await?;
             }
         }
         _ => {

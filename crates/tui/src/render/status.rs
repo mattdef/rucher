@@ -9,7 +9,10 @@ pub(super) fn draw_queue(frame: &mut Frame, app: &App, area: Rect) {
                     .fg(app.theme.text)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!("{} ", app.queue.len()), app.theme.muted_style()),
+            Span::styled(
+                format!("{} ", app.queue_state.turns.len()),
+                app.theme.muted_style(),
+            ),
         ]))
         .title_bottom(Line::from(key_hints_spans(
             app,
@@ -21,7 +24,8 @@ pub(super) fn draw_queue(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
     let items: Vec<ListItem<'static>> = app
-        .queue
+        .queue_state
+        .turns
         .iter()
         .enumerate()
         .map(|(index, turn)| {
@@ -40,7 +44,9 @@ pub(super) fn draw_queue(frame: &mut Frame, app: &App, area: Rect) {
         .highlight_spacing(HighlightSpacing::Always)
         .highlight_style(app.theme.selected_style());
     let mut state = ListState::default().with_selected(Some(
-        app.queue_selected.min(app.queue.len().saturating_sub(1)),
+        app.queue_state
+            .selected
+            .min(app.queue_state.turns.len().saturating_sub(1)),
     ));
     frame.render_stateful_widget(list, inner, &mut state);
 }
@@ -109,7 +115,7 @@ pub(super) fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         (" TERMINAL ".to_owned(), app.theme.purple)
     } else {
         match app.focus {
-            Focus::Composer if app.queue_edit_run.is_some() => {
+            Focus::Composer if app.queue_state.edit_run.is_some() => {
                 (" ÉDIT FILE ".to_owned(), app.theme.warning)
             }
             Focus::Composer => (" ÉDITION ".to_owned(), app.theme.accent),

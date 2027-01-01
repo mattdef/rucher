@@ -39,12 +39,14 @@ pub fn decide(
             agent_id,
         } => update_thread(
             state,
-            title,
-            provider_id,
-            model_id,
-            model_variant,
-            runtime_mode,
-            agent_id,
+            UpdateThreadParams {
+                title,
+                provider_id,
+                model_id,
+                model_variant,
+                runtime_mode,
+                agent_id,
+            },
             ctx,
         ),
         Command::OrganizeThread {
@@ -53,7 +55,17 @@ pub fn decide(
             settled,
             snoozed_until,
             mark_read,
-        } => organize_thread(state, title, pinned, settled, snoozed_until, mark_read, ctx),
+        } => organize_thread(
+            state,
+            OrganizeThreadParams {
+                title,
+                pinned,
+                settled,
+                snoozed_until,
+                mark_read,
+            },
+            ctx,
+        ),
         Command::SeedMessages { messages } => seed_messages(state, messages),
         Command::RewindThread {
             from_message_id,
@@ -75,10 +87,12 @@ pub fn decide(
             agent_delegates,
         } => restore_checkpoint(
             state,
-            restore_id,
-            checkpoint_id,
-            conversation_rollback,
-            agent_delegates,
+            RestoreCheckpointParams {
+                restore_id,
+                checkpoint_id,
+                conversation_rollback,
+                agent_delegates,
+            },
             ctx,
         ),
         Command::RestoreToMessage {
@@ -89,11 +103,13 @@ pub fn decide(
             restore_files,
         } => restore_to_message(
             state,
-            restore_id,
-            from_message_id,
-            conversation_rollback,
-            agent_delegates,
-            restore_files,
+            RestoreToMessageParams {
+                restore_id,
+                from_message_id,
+                conversation_rollback,
+                agent_delegates,
+                restore_files,
+            },
             ctx,
         ),
         Command::RestoreCompleted { restore_id } => restore_completed(state, restore_id, ctx),
@@ -352,17 +368,28 @@ fn promote_queued_turn(
     }])
 }
 
-#[allow(clippy::too_many_arguments)]
-fn update_thread(
-    state: &ThreadState,
+struct UpdateThreadParams {
     title: Option<String>,
     provider_id: Option<String>,
     model_id: Option<String>,
     model_variant: Option<Option<String>>,
     runtime_mode: Option<rucher_protocol::RuntimeMode>,
     agent_id: Option<String>,
+}
+
+fn update_thread(
+    state: &ThreadState,
+    params: UpdateThreadParams,
     ctx: &CommandContext,
 ) -> Result<Vec<Event>, DomainError> {
+    let UpdateThreadParams {
+        title,
+        provider_id,
+        model_id,
+        model_variant,
+        runtime_mode,
+        agent_id,
+    } = params;
     require_active(state)?;
     let config = state.config.as_ref().ok_or(DomainError::ThreadNotCreated)?;
     let title = match title {
@@ -429,16 +456,26 @@ fn update_thread(
     }])
 }
 
-#[allow(clippy::too_many_arguments)]
-fn organize_thread(
-    state: &ThreadState,
+struct OrganizeThreadParams {
     title: Option<String>,
     pinned: Option<bool>,
     settled: Option<bool>,
     snoozed_until: Option<Option<i64>>,
     mark_read: bool,
+}
+
+fn organize_thread(
+    state: &ThreadState,
+    params: OrganizeThreadParams,
     ctx: &CommandContext,
 ) -> Result<Vec<Event>, DomainError> {
+    let OrganizeThreadParams {
+        title,
+        pinned,
+        settled,
+        snoozed_until,
+        mark_read,
+    } = params;
     require_created(state)?;
     if let Some(title) = &title
         && title.trim().is_empty()
@@ -607,17 +644,28 @@ fn preceding_checkpoint(
         .map(|(_, id)| id)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn restore_requested_event(
-    state: &ThreadState,
+struct RestoreRequestedParams {
     restore_id: RestoreId,
     checkpoint_id: Option<CheckpointId>,
     run_ids: Vec<RunId>,
     message_ids: Vec<MessageId>,
     strategy: RestoreStrategy,
     restore_files: bool,
+}
+
+fn restore_requested_event(
+    state: &ThreadState,
+    params: RestoreRequestedParams,
     ctx: &CommandContext,
 ) -> Result<Vec<Event>, DomainError> {
+    let RestoreRequestedParams {
+        restore_id,
+        checkpoint_id,
+        run_ids,
+        message_ids,
+        strategy,
+        restore_files,
+    } = params;
     let thread_id = require_thread_id(state)?;
     Ok(vec![Event::RestoreRequested {
         thread_id,
@@ -631,16 +679,26 @@ fn restore_requested_event(
     }])
 }
 
-#[allow(clippy::too_many_arguments)]
-fn restore_to_message(
-    state: &ThreadState,
+struct RestoreToMessageParams {
     restore_id: RestoreId,
     from_message_id: MessageId,
     conversation_rollback: bool,
     agent_delegates: bool,
     restore_files: bool,
+}
+
+fn restore_to_message(
+    state: &ThreadState,
+    params: RestoreToMessageParams,
     ctx: &CommandContext,
 ) -> Result<Vec<Event>, DomainError> {
+    let RestoreToMessageParams {
+        restore_id,
+        from_message_id,
+        conversation_rollback,
+        agent_delegates,
+        restore_files,
+    } = params;
     require_restore_idle(state)?;
     let message_index = state
         .messages
@@ -679,25 +737,36 @@ fn restore_to_message(
     };
     restore_requested_event(
         state,
-        restore_id,
-        checkpoint_id,
-        run_ids,
-        message_ids,
-        restore_strategy(conversation_rollback, agent_delegates),
-        restore_files,
+        RestoreRequestedParams {
+            restore_id,
+            checkpoint_id,
+            run_ids,
+            message_ids,
+            strategy: restore_strategy(conversation_rollback, agent_delegates),
+            restore_files,
+        },
         ctx,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn restore_checkpoint(
-    state: &ThreadState,
+struct RestoreCheckpointParams {
     restore_id: RestoreId,
     checkpoint_id: CheckpointId,
     conversation_rollback: bool,
     agent_delegates: bool,
+}
+
+fn restore_checkpoint(
+    state: &ThreadState,
+    params: RestoreCheckpointParams,
     ctx: &CommandContext,
 ) -> Result<Vec<Event>, DomainError> {
+    let RestoreCheckpointParams {
+        restore_id,
+        checkpoint_id,
+        conversation_rollback,
+        agent_delegates,
+    } = params;
     require_restore_idle(state)?;
     let checkpoint = state
         .checkpoints
@@ -728,12 +797,14 @@ fn restore_checkpoint(
     });
     restore_requested_event(
         state,
-        restore_id,
-        Some(checkpoint_id),
-        run_ids,
-        message_ids,
-        restore_strategy(conversation_rollback, agent_delegates),
-        true,
+        RestoreRequestedParams {
+            restore_id,
+            checkpoint_id: Some(checkpoint_id),
+            run_ids,
+            message_ids,
+            strategy: restore_strategy(conversation_rollback, agent_delegates),
+            restore_files: true,
+        },
         ctx,
     )
 }
@@ -794,11 +865,13 @@ fn rewind_thread(
     // via `RestoreToMessage`).
     restore_to_message(
         state,
-        ctx.restore_id,
-        from_message_id,
-        false,
-        false,
-        restore_files,
+        RestoreToMessageParams {
+            restore_id: ctx.restore_id,
+            from_message_id,
+            conversation_rollback: false,
+            agent_delegates: false,
+            restore_files,
+        },
         ctx,
     )
 }
@@ -866,10 +939,12 @@ fn rollback(
     // rejouables (voir `ThreadState::apply`).
     restore_checkpoint(
         state,
-        ctx.restore_id,
-        checkpoint_id,
-        conversation_rollback,
-        false,
+        RestoreCheckpointParams {
+            restore_id: ctx.restore_id,
+            checkpoint_id,
+            conversation_rollback,
+            agent_delegates: false,
+        },
         ctx,
     )
 }

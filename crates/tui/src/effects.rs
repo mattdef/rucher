@@ -10,8 +10,8 @@ use rucher_protocol::{
     FsWriteParams, MessageAttachment, MessageRole, Method, Notification, NotificationMethod,
     ORCHESTRATOR_AGENT_ID, PermissionDecision, PermissionRequest, PermissionResolved,
     PermissionRespondParams, PlanUpdated, Project, ProjectId, ProviderConfigUpdate,
-    ProviderListResult, ProviderModelsResult, QueueUpdated, RunCompleted, RunDelta, RunStarted,
-    RuntimeMode, SendMode, SettingsResult, SettingsUpdateParams, SubagentUpdated,
+    ProviderListResult, ProviderModelsResult, QueueUpdated, RucherError, RunCompleted, RunDelta,
+    RunStarted, RuntimeMode, SendMode, SettingsResult, SettingsUpdateParams, SubagentUpdated,
     TerminalCreateParams, TerminalExited, TerminalInfo, TerminalInputParams, TerminalListParams,
     TerminalListResult, TerminalOutput, ThreadCreateParams, ThreadDetail, ThreadDiffParams,
     ThreadExportParams, ThreadExportResult, ThreadForkParams, ThreadId, ThreadListParams,
@@ -24,8 +24,8 @@ use serde_json::{Value, json};
 use crate::commands::palette_items;
 use crate::keymap::{Action, is_text_input};
 use crate::state::{
-    App, CatalogFetch, CatalogTarget, ConfirmAction, ConfirmState, DiffReload, FileNav,
-    FilePromptAction, FilePromptState, Focus, LayoutState, MessageActionsState, Overlay,
+    App, BackgroundFetch, CatalogFetch, CatalogTarget, ConfirmAction, ConfirmState, DiffReload,
+    FileNav, FilePromptAction, FilePromptState, Focus, LayoutState, MessageActionsState, Overlay,
     PaletteItemKind, PaletteMode, Panel, ReviewCommentState, ThreadSettingsState, UndoAction,
     next_diff_scope,
 };
@@ -47,6 +47,7 @@ mod setup;
 mod terminal_keys;
 
 pub use images::{handle_paste, paste_image_clipboard};
+pub(crate) use loaders::apply_background_fetch;
 pub use loaders::load_settings;
 pub use modes::{cycle_runtime_mode, cycle_runtime_mode_in, runtime_mode_label};
 pub use mouse::handle_mouse;
@@ -63,7 +64,7 @@ use keys::handle_key;
 use loaders::{
     adopt_project_threads, create_terminal, load_activity, load_diff, load_diff_for, load_files,
     load_terminals, load_thread, open_file, open_thread_in_project, save_file, save_settings,
-    select_thread, switch_project,
+    select_thread, spawn_load_thread, switch_project,
 };
 #[cfg(test)]
 use new_thread::reset_new_thread;
@@ -92,34 +93,54 @@ pub fn resolve_file_link_path(
 use setup::{handle_setup_key, open_setup};
 use terminal_keys::key_to_terminal_bytes;
 
-/// Sérialise des paramètres RPC ; `None` en cas d'échec (impossible pour les DTOs
-/// sérialisables du protocole, mais évite un `unwrap` sur le chemin d'appel).
-pub(super) fn params_value<T: serde::Serialize>(value: &T) -> Option<Value> {
-    serde_json::to_value(value).ok()
+/// Sérialise des paramètres RPC ; l'échec est rapporté à l'appelant plutôt
+/// que masqué en `None` silencieux (un appel sans paramètres ne doit jamais
+/// partir à la place d'un appel dont la sérialisation a échoué).
+pub(super) fn params_value<T: serde::Serialize>(value: &T) -> Result<Value, RucherError> {
+    serde_json::to_value(value)
+        .map_err(|err| RucherError::msg(format!("sérialisation des paramètres RPC: {err}")))
+}
+
+/// Sérialise `value` pour un appel RPC ; en cas d'échec, affiche l'erreur
+/// dans l'UI (`app.error`) et retourne `Err` sans envoyer la requête.
+pub(super) async fn call_with_params<T: serde::Serialize>(
+    app: &mut App,
+    client: &Client,
+    method: Method,
+    params: &T,
+) -> Result<Value, RucherError> {
+    let value = match params_value(params) {
+        Ok(value) => value,
+        Err(err) => {
+            app.error(format!("Paramètres invalides: {err}"));
+            return Err(err);
+        }
+    };
+    client
+        .call(method, Some(value))
+        .await
+        .map_err(RucherError::from)
 }
 
 pub async fn fetch_json<T: serde::de::DeserializeOwned>(
     client: &Client,
     method: Method,
     params: Option<Value>,
-) -> Result<T, String> {
-    let value = client
-        .call(method, params)
-        .await
-        .map_err(|err| err.to_string())?;
-    serde_json::from_value(value).map_err(|err| err.to_string())
+) -> Result<T, RucherError> {
+    let value = client.call(method, params).await?;
+    serde_json::from_value(value).map_err(RucherError::from)
 }
 
 pub(super) async fn fetch_project_threads(
     client: &Client,
     project_id: Option<ProjectId>,
-) -> Result<Vec<ThreadSummary>, String> {
+) -> Result<Vec<ThreadSummary>, RucherError> {
     let params = ThreadListParams {
         project_id,
         include_archived: true,
     };
     let result: ThreadListResult =
-        fetch_json(client, Method::ThreadList, params_value(&params)).await?;
+        fetch_json(client, Method::ThreadList, Some(params_value(&params)?)).await?;
     Ok(result.threads)
 }
 
@@ -135,7 +156,7 @@ async fn fetch_scoped_snapshot(
         Option<ProjectId>,
         Vec<ThreadSummary>,
     ),
-    String,
+    RucherError,
 > {
     let providers: ProviderListResult = fetch_json(client, Method::ProviderList, None).await?;
     let agents: AgentListResult = fetch_json(client, Method::AgentList, None).await?;
@@ -186,7 +207,7 @@ async fn register_startup_project(
     let params = rucher_protocol::ProjectAddParams {
         path: directory.to_string_lossy().into_owned(),
     };
-    match client.call(Method::ProjectAdd, params_value(&params)).await {
+    match call_with_params(app, client, Method::ProjectAdd, &params).await {
         Ok(value) => match serde_json::from_value::<Project>(value) {
             Ok(project) => Some(project.id),
             Err(err) => {
@@ -217,6 +238,25 @@ pub async fn reload(app: &mut App, client: &Client) {
     app.templates = crate::templates::load_templates();
 }
 
+/// Applique les préférences `[notifications]` d'un `ConfigSnapshot` (déjà
+/// résolus par le serveur via `config.get`) à l'état TUI, surcharge
+/// `RUCHER_TUI_DESKTOP` incluse.
+pub(crate) fn apply_notifications_snapshot(app: &mut App, snapshot: &ConfigSnapshot) {
+    app.notifications =
+        crate::notify::NotificationPrefs::from_config_with_env_override(&snapshot.notifications);
+}
+
+/// Charge les préférences de notification via `config.get` et les applique
+/// à l'état TUI. En cas d'échec, les préférences courantes (repli
+/// `notify::load()` au démarrage) sont conservées.
+pub async fn load_notifications(app: &mut App, client: &Client) {
+    if let Ok(snapshot) =
+        fetch_json::<ConfigSnapshot>(client, Method::ConfigGet, Some(json!({}))).await
+    {
+        apply_notifications_snapshot(app, &snapshot);
+    }
+}
+
 async fn load_state(app: &mut App, client: &Client, preferred: Option<ProjectId>) {
     match fetch_scoped_snapshot(client, preferred, app.current_project_id).await {
         Ok((providers, agents, projects, current, threads)) => {
@@ -232,14 +272,14 @@ async fn load_state(app: &mut App, client: &Client, preferred: Option<ProjectId>
             if app.selected >= app.threads.len() {
                 app.selected = app.threads.len().saturating_sub(1);
             }
-            if let Some(thread) = app.selected_thread() {
-                load_thread(app, client, thread.id).await;
+            if let Some(thread_id) = app.selected_thread().map(|thread| thread.id) {
+                load_thread(app, client, thread_id).await;
             } else {
                 app.selected = 0;
                 app.detail = None;
                 app.plan.clear();
                 app.provider_commands.clear();
-                app.queue.clear();
+                app.queue_state.turns.clear();
                 app.pending_permission = None;
             }
             app.connected = true;
@@ -262,28 +302,27 @@ pub async fn tick(app: &mut App, client: &Client) {
     app.expire_toasts();
     if app.panel == Panel::Terminal
         && let Some(terminal_id) = app.terminals.active.clone()
-        && let Some(thread) = app.selected_thread()
-        && app.terminal_desired.0 >= 20
-        && app.terminal_desired.1 >= 5
+        && let Some(thread_id) = app.selected_thread().map(|thread| thread.id)
+        && app.terminals.desired.0 >= 20
+        && app.terminals.desired.1 >= 5
     {
         let desired = (
             terminal_id.clone(),
-            app.terminal_desired.0,
-            app.terminal_desired.1,
+            app.terminals.desired.0,
+            app.terminals.desired.1,
         );
-        if app.terminal_sent.as_ref() != Some(&desired) {
+        if app.terminals.sent.as_ref() != Some(&desired) {
             let params = rucher_protocol::TerminalResizeParams {
-                thread_id: thread.id,
+                thread_id,
                 terminal_id,
-                cols: app.terminal_desired.0,
-                rows: app.terminal_desired.1,
+                cols: app.terminals.desired.0,
+                rows: app.terminals.desired.1,
             };
-            if client
-                .call(Method::TerminalResize, params_value(&params))
+            if call_with_params(app, client, Method::TerminalResize, &params)
                 .await
                 .is_ok()
             {
-                app.terminal_sent = Some(desired);
+                app.terminals.sent = Some(desired);
             }
         }
     }
@@ -357,6 +396,273 @@ pub async fn execute_effects(app: &mut App, effects: Vec<Effect>, client: &Clien
             Effect::Tick => tick(app, client).await,
             Effect::LoadMentionFiles(thread_id) => load_mention_files(app, client, thread_id).await,
         }
+    }
+}
+
+/// Harnais de test partagé par les tests des sous-modules `effects` :
+/// serveur WebSocket factice répondant aux appels JSON-RPC du client réel,
+/// enregistrement des requêtes reçues et constructeurs de fixtures.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::{Arc, Mutex};
+
+    use futures_util::{SinkExt, StreamExt};
+    use rucher_protocol::RunId;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::*;
+
+    /// Réponse factice à une méthode RPC : `Ok(result_json)` ou `Err(message)`
+    /// (erreur JSON-RPC).
+    pub(crate) type MockHandler = Arc<dyn Fn(&str, &Value) -> Result<Value, String> + Send + Sync>;
+
+    pub(crate) struct MockServer {
+        requests: Arc<Mutex<Vec<(String, Value)>>>,
+        _task: tokio::task::JoinHandle<()>,
+    }
+
+    impl MockServer {
+        /// Toutes les requêtes reçues, dans l'ordre d'arrivée.
+        pub(crate) fn requests(&self) -> Vec<(String, Value)> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        pub(crate) fn count(&self, method: &str) -> usize {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(name, _)| name == method)
+                .count()
+        }
+
+        /// Paramètres de la dernière requête reçue pour `method`.
+        pub(crate) fn last_params(&self, method: &str) -> Option<Value> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|(name, _)| name == method)
+                .map(|(_, params)| params.clone())
+        }
+    }
+
+    /// Lance le serveur factice et connecte un vrai `Client` dessus.
+    pub(crate) async fn start_mock(handler: MockHandler) -> (Client, MockServer) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let requests: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let Ok(request) = serde_json::from_str::<Value>(&text) else {
+                            continue;
+                        };
+                        let method = request
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let params = request.get("params").cloned().unwrap_or(Value::Null);
+                        recorded
+                            .lock()
+                            .unwrap()
+                            .push((method.clone(), params.clone()));
+                        let id = request.get("id").cloned().unwrap_or(Value::Null);
+                        let frame = match handler(&method, &params) {
+                            Ok(result) => json!({
+                                "jsonrpc": "2.0", "id": id, "result": result,
+                            }),
+                            Err(message) => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32000, "message": message },
+                            }),
+                        };
+                        if ws
+                            .send(Message::Text(frame.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let client = Client::connect(&addr, "jeton-de-test").await.unwrap();
+        (
+            client,
+            MockServer {
+                requests,
+                _task: task,
+            },
+        )
+    }
+
+    pub(crate) fn project(name: &str, is_git: bool) -> Project {
+        Project {
+            id: ProjectId::new(),
+            name: name.to_owned(),
+            path: format!("D:\\projets\\{name}"),
+            created_at: 0,
+            is_git,
+        }
+    }
+
+    pub(crate) fn summary(project_id: ProjectId, title: &str) -> ThreadSummary {
+        ThreadSummary {
+            id: ThreadId::new(),
+            project_id,
+            title: title.to_owned(),
+            provider_id: "fake".to_owned(),
+            model_id: "fake-fast".to_owned(),
+            model_variant: None,
+            agent_id: None,
+            runtime_mode: RuntimeMode::Auto,
+            status: rucher_protocol::ThreadStatus::Idle,
+            worktree: None,
+            active_run: None,
+            pinned: false,
+            settled: false,
+            snoozed_until: None,
+            unread: false,
+            archived: false,
+            last_read_at: None,
+            total_usage: None,
+            pending_restore: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    pub(crate) fn detail_for(summary: &ThreadSummary) -> ThreadDetail {
+        ThreadDetail {
+            summary: summary.clone(),
+            messages: Vec::new(),
+            runs: Vec::new(),
+            pending_permissions: Vec::new(),
+            checkpoints: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            plan: Vec::new(),
+            available_commands: Vec::new(),
+        }
+    }
+
+    pub(crate) fn run_for(
+        thread_id: ThreadId,
+        status: rucher_protocol::RunStatus,
+    ) -> rucher_protocol::Run {
+        rucher_protocol::Run {
+            id: RunId::new(),
+            thread_id,
+            status,
+            error: None,
+            usage: None,
+            diff_stats: None,
+            created_at: 0,
+            started_at: None,
+            finished_at: None,
+        }
+    }
+
+    pub(crate) fn message(
+        thread_id: ThreadId,
+        role: rucher_protocol::MessageRole,
+        content: &str,
+    ) -> rucher_protocol::Message {
+        rucher_protocol::Message {
+            id: rucher_protocol::MessageId::new(),
+            thread_id,
+            run_id: None,
+            role,
+            content: content.to_owned(),
+            usage: None,
+            attachments: Vec::new(),
+            created_at: 0,
+        }
+    }
+
+    pub(crate) fn queued_turn(thread_id: ThreadId, content: &str) -> rucher_protocol::QueuedTurn {
+        rucher_protocol::QueuedTurn {
+            run: run_for(thread_id, rucher_protocol::RunStatus::Queued),
+            message: message(thread_id, rucher_protocol::MessageRole::User, content),
+        }
+    }
+
+    pub(crate) fn activity_entry(
+        thread_id: ThreadId,
+        kind: rucher_protocol::ActivityKind,
+        message: &str,
+    ) -> ActivityEntry {
+        ActivityEntry {
+            id: 1,
+            thread_id: Some(thread_id),
+            run_id: None,
+            kind,
+            message: message.to_owned(),
+            created_at: 0,
+        }
+    }
+
+    pub(crate) fn provider(id: &str, available: bool) -> rucher_protocol::ProviderInfo {
+        rucher_protocol::ProviderInfo {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            available,
+            detail: None,
+            capabilities: rucher_protocol::ProviderCapabilities {
+                models: vec![rucher_protocol::ModelInfo::new(
+                    format!("{id}-fast"),
+                    format!("{id} Fast"),
+                )],
+                resume: true,
+                permission_modes: vec![RuntimeMode::Auto],
+                steering: true,
+                conversation_rollback: true,
+                subagents: true,
+            },
+        }
+    }
+
+    pub(crate) fn permission_for(thread_id: ThreadId) -> PermissionRequest {
+        PermissionRequest {
+            id: rucher_protocol::PermissionId::new(),
+            thread_id,
+            run_id: RunId::new(),
+            tool: "edit_file".to_owned(),
+            detail: "src/lib.rs".to_owned(),
+            risk: None,
+            created_at: 0,
+        }
+    }
+
+    /// `App` minimale : projet courant `alpha`, deux threads, le premier
+    /// sélectionné et chargé.
+    pub(crate) fn app_with_threads() -> (App, Project, ThreadSummary, ThreadSummary) {
+        let alpha = project("alpha", true);
+        let first = summary(alpha.id, "Premier");
+        let second = summary(alpha.id, "Second");
+        let mut app = App::new();
+        app.projects = vec![alpha.clone()];
+        app.current_project_id = Some(alpha.id);
+        app.threads = vec![first.clone(), second.clone()];
+        app.selected = 0;
+        app.detail = Some(detail_for(&first));
+        (app, alpha, first, second)
     }
 }
 
@@ -604,7 +910,7 @@ mod tests {
             CatalogFetch {
                 target: CatalogTarget::NewThread,
                 request_id: 3,
-                result: Err("provider.models: boom".to_owned()),
+                result: Err(RucherError::msg("provider.models: boom")),
             },
         );
         assert_eq!(
@@ -617,7 +923,7 @@ mod tests {
             CatalogFetch {
                 target: CatalogTarget::ThreadSettings,
                 request_id: 4,
-                result: Err("répertoire du projet introuvable".to_owned()),
+                result: Err(RucherError::msg("répertoire du projet introuvable")),
             },
         );
         assert_eq!(
@@ -648,6 +954,33 @@ mod tests {
     }
 
     #[test]
+    fn apply_notifications_snapshot_updates_prefs() {
+        let mut app = App::new();
+        let snapshot = ConfigSnapshot {
+            path: "config.toml".to_owned(),
+            exists: true,
+            parse_error: None,
+            providers: Vec::new(),
+            agents: Vec::new(),
+            notifications: rucher_protocol::NotificationsConfig {
+                desktop: false,
+                long_run_seconds: 9,
+                notify_permission: false,
+                ..rucher_protocol::NotificationsConfig::default()
+            },
+        };
+        apply_notifications_snapshot(&mut app, &snapshot);
+        assert_eq!(app.notifications.long_run_seconds, 9);
+        assert!(!app.notifications.notify_permission);
+        // `desktop` suit le snapshot, sauf surcharge `RUCHER_TUI_DESKTOP`
+        // éventuelle de l'environnement de test : vérifié via la conversion.
+        let expected = crate::notify::NotificationPrefs::from_config_with_env_override(
+            &snapshot.notifications,
+        );
+        assert_eq!(app.notifications, expected);
+    }
+
+    #[test]
     fn terminal_key_bytes_encode_control_and_arrows() {
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert_eq!(key_to_terminal_bytes(&ctrl_c), vec![0x03]);
@@ -658,6 +991,174 @@ mod tests {
             KeyModifiers::CONTROL | KeyModifiers::ALT,
         );
         assert_eq!(key_to_terminal_bytes(&altgr_at), b"@".to_vec());
+    }
+
+    #[test]
+    fn params_value_reports_serialization_failures() {
+        struct Unserializable;
+        impl serde::Serialize for Unserializable {
+            fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("boom sérialisation"))
+            }
+        }
+        let err = params_value(&Unserializable).unwrap_err();
+        assert!(err.to_string().contains("boom sérialisation"), "{err}");
+        assert!(params_value(&json!({ "ok": true })).is_ok());
+    }
+
+    #[test]
+    fn activity_list_params_are_bounded_to_500() {
+        let thread_id = ThreadId::new();
+        let value = loaders::activity_list_params(thread_id).unwrap();
+        assert_eq!(value["limit"], 500);
+        assert_eq!(value["threadId"], json!(thread_id));
+    }
+
+    fn detail_for(thread: &ThreadSummary, title: &str) -> ThreadDetail {
+        ThreadDetail {
+            summary: ThreadSummary {
+                title: title.to_owned(),
+                ..thread.clone()
+            },
+            messages: Vec::new(),
+            runs: Vec::new(),
+            pending_permissions: Vec::new(),
+            checkpoints: Vec::new(),
+            queue: Vec::new(),
+            subagents: Vec::new(),
+            plan: Vec::new(),
+            available_commands: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn background_fetch_applies_only_current_sequences() {
+        use rucher_protocol::ActivityKind;
+
+        let project_id = ProjectId::new();
+        let selected = summary(project_id, "Sélectionné");
+        let other = summary(project_id, "Autre");
+        let mut app = App::new();
+        app.threads = vec![selected.clone()];
+        app.selected = 0;
+        app.detail = Some(detail_for(&other, "Autre détail"));
+        app.thread_fetch_seq = 5;
+        app.activity_fetch_seq = 2;
+        let activity_entry = ActivityEntry {
+            id: 7,
+            thread_id: Some(selected.id),
+            run_id: None,
+            kind: ActivityKind::Tool,
+            message: "activité fraîche".to_owned(),
+            created_at: 1,
+        };
+
+        // Réponse de thread périmée (séquence plus ancienne) : ignorée.
+        loaders::apply_background_fetch(
+            &mut app,
+            BackgroundFetch::Thread {
+                seq: 4,
+                activity_seq: 2,
+                thread_id: selected.id,
+                detail: Box::new(Ok(detail_for(&selected, "Titre périmé"))),
+                activity: Some(Ok(vec![activity_entry.clone()])),
+            },
+        );
+        assert_eq!(app.detail.as_ref().unwrap().summary.title, "Autre détail");
+
+        // Réponse courante : détail remplacé et activité appliquée (le
+        // thread chargé diffère du détail précédent).
+        loaders::apply_background_fetch(
+            &mut app,
+            BackgroundFetch::Thread {
+                seq: 5,
+                activity_seq: 2,
+                thread_id: selected.id,
+                detail: Box::new(Ok(detail_for(&selected, "Titre frais"))),
+                activity: Some(Ok(vec![activity_entry.clone()])),
+            },
+        );
+        assert_eq!(app.detail.as_ref().unwrap().summary.title, "Titre frais");
+        assert_eq!(app.activity.entries.len(), 1);
+        assert_eq!(app.activity.entries[0].message, "activité fraîche");
+
+        // Activité asynchrone périmée puis courante.
+        loaders::apply_background_fetch(
+            &mut app,
+            BackgroundFetch::Activity {
+                seq: 1,
+                thread_id: selected.id,
+                entries: Ok(vec![ActivityEntry {
+                    message: "activité périmée".to_owned(),
+                    ..activity_entry.clone()
+                }]),
+            },
+        );
+        assert_eq!(app.activity.entries[0].message, "activité fraîche");
+        loaders::apply_background_fetch(
+            &mut app,
+            BackgroundFetch::Activity {
+                seq: 2,
+                thread_id: selected.id,
+                entries: Ok(vec![ActivityEntry {
+                    message: "activité récente".to_owned(),
+                    ..activity_entry
+                }]),
+            },
+        );
+        assert_eq!(app.activity.entries[0].message, "activité récente");
+
+        // Réponse pour un thread qui n'est plus sélectionné : ignorée même
+        // avec la séquence courante.
+        loaders::apply_background_fetch(
+            &mut app,
+            BackgroundFetch::Thread {
+                seq: 5,
+                activity_seq: 2,
+                thread_id: other.id,
+                detail: Box::new(Ok(detail_for(&other, "Autre titre"))),
+                activity: None,
+            },
+        );
+        assert_eq!(app.detail.as_ref().unwrap().summary.title, "Titre frais");
+    }
+
+    #[test]
+    fn terminal_exited_frees_parser_and_marks_terminal_dead() {
+        let project_id = ProjectId::new();
+        let thread = summary(project_id, "Thread terminal");
+        let thread_id = thread.id;
+        let mut app = App::new();
+        app.threads = vec![thread];
+        app.selected = 0;
+        app.terminals.terminals = vec![TerminalInfo {
+            id: "term-1".to_owned(),
+            thread_id,
+            title: "shell".to_owned(),
+            cols: 80,
+            rows: 24,
+            alive: true,
+        }];
+        let mut parser = vt100::Parser::new(
+            std::num::NonZeroU16::new(24).unwrap(),
+            std::num::NonZeroU16::new(80).unwrap(),
+            2000,
+        );
+        parser.process(b"sortie du terminal");
+        app.terminals.parsers.insert("term-1".to_owned(), parser);
+        assert!(app.terminals.parsers.contains_key("term-1"));
+
+        notifications::on_terminal_exited(
+            &mut app,
+            &TerminalExited {
+                thread_id,
+                terminal_id: "term-1".to_owned(),
+                code: Some(0),
+            },
+        );
+        assert!(!app.terminals.parsers.contains_key("term-1"));
+        assert_eq!(app.terminals.terminals.len(), 1);
+        assert!(!app.terminals.terminals[0].alive);
     }
 
     #[test]

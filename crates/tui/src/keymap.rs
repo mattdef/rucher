@@ -504,12 +504,7 @@ pub fn action_label(action: Action) -> &'static str {
 }
 
 pub fn config_dir() -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os("RUCHER_CONFIG_DIR")
-        && !value.is_empty()
-    {
-        return Some(PathBuf::from(value));
-    }
-    directories::BaseDirs::new().map(|dirs| dirs.config_dir().join("rucher"))
+    rucher_protocol::config::resolve_config_dir().ok()
 }
 
 /// Fichiers de configuration dont la modification est surveillee.

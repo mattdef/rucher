@@ -105,7 +105,8 @@ pub(super) fn apply_catalog(app: &mut App, fetch: CatalogFetch) {
                     Some("Catalogue de modèles vide : modèles statiques utilisés".to_owned());
             }
             Err(err) => {
-                let detail = err.strip_prefix("RPC error: ").unwrap_or(&err);
+                let text = err.to_string();
+                let detail = text.strip_prefix("RPC error: ").unwrap_or(&text);
                 app.setup.catalog_error =
                     Some(format!("Catalogue modèles indisponible : {detail}"));
             }
@@ -173,7 +174,8 @@ pub(super) fn apply_catalog(app: &mut App, fetch: CatalogFetch) {
                     app.info(message);
                 }
                 Err(err) => {
-                    let detail = err.strip_prefix("RPC error: ").unwrap_or(&err);
+                    let text = err.to_string();
+                    let detail = text.strip_prefix("RPC error: ").unwrap_or(&text);
                     let message = format!("Catalogue modèles indisponible : {detail}");
                     app.new_thread.catalog_error = Some(message.clone());
                     app.error(message);
@@ -206,7 +208,8 @@ pub(super) fn apply_catalog(app: &mut App, fetch: CatalogFetch) {
                     app.info(message);
                 }
                 Err(err) => {
-                    let detail = err.strip_prefix("RPC error: ").unwrap_or(&err);
+                    let text = err.to_string();
+                    let detail = text.strip_prefix("RPC error: ").unwrap_or(&text);
                     let message = format!("Catalogue modèles indisponible : {detail}");
                     app.thread_settings.catalog_error = Some(message.clone());
                     app.error(message);

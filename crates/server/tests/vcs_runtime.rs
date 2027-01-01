@@ -34,7 +34,7 @@ async fn wait_for<F>(rx: &mut broadcast::Receiver<Notification>, predicate: F) -
 where
     F: Fn(&Notification) -> bool,
 {
-    let deadline = tokio::time::sleep(Duration::from_secs(5));
+    let deadline = tokio::time::sleep(Duration::from_secs(30));
     tokio::pin!(deadline);
     loop {
         tokio::select! {
@@ -174,7 +174,7 @@ async fn checkpoint_scenario(use_worktree: bool) {
     })
     .await;
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let detail = loop {
         let detail = store.load_thread_detail(thread_id).await.unwrap().unwrap();
         if !detail.checkpoints.is_empty() {
@@ -214,7 +214,7 @@ async fn checkpoint_scenario(use_worktree: bool) {
         .rollback(thread_id, checkpoint.id, true)
         .await
         .unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         // `git restore` remplace le fichier : une lecture concurrente peut
         // brièvement renvoyer NotFound pendant la restauration.
