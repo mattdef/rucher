@@ -555,6 +555,15 @@ pub struct TranscriptState {
     pub search_index: usize,
 }
 
+/// Cache des fichiers proposés pour les mentions `@` du composer : les chemins
+/// relatifs du workspace du thread chargé (ou liste vide après un échec, le
+/// thread restant marqué comme chargé pour ne pas boucler les retries).
+#[derive(Debug, Clone, Default)]
+pub struct MentionFilesState {
+    pub thread_id: Option<ThreadId>,
+    pub files: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ComposerState {
     pub text: String,
@@ -567,6 +576,11 @@ pub struct ComposerState {
     pub scroll: u16,
     /// Index sélectionné dans le menu de suggestions de commandes slash.
     pub slash_selected: usize,
+    /// Index sélectionné dans le menu de mentions `@fichier`.
+    pub mention_selected: usize,
+    /// Début (offset d'octets) du token `@` masqué par `Échap` : le menu de
+    /// mentions reste fermé tant que ce même token est sous le curseur.
+    pub mention_dismissed_at: Option<usize>,
 }
 
 impl Default for ComposerState {
@@ -580,6 +594,8 @@ impl Default for ComposerState {
             chips: Vec::new(),
             scroll: 0,
             slash_selected: 0,
+            mention_selected: 0,
+            mention_dismissed_at: None,
         }
     }
 }
@@ -592,12 +608,25 @@ impl ComposerState {
         }
     }
 
+    /// Oublie le masquage d'un token `@` par `Échap` quand l'édition courante
+    /// l'a fait disparaître (plus de `@` à cette position) : retaper un `@` au
+    /// même endroit rouvre alors le menu des mentions.
+    fn prune_mention_dismissal(&mut self) {
+        if let Some(start) = self.mention_dismissed_at
+            && self.text.as_bytes().get(start) != Some(&b'@')
+        {
+            self.mention_dismissed_at = None;
+        }
+    }
+
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.text = text.into();
         self.cursor = self.text.len();
         self.history_index = None;
         self.scroll = 0;
         self.slash_selected = 0;
+        self.mention_selected = 0;
+        self.mention_dismissed_at = None;
     }
 
     pub fn clear(&mut self) {
@@ -606,6 +635,8 @@ impl ComposerState {
         self.history_index = None;
         self.scroll = 0;
         self.slash_selected = 0;
+        self.mention_selected = 0;
+        self.mention_dismissed_at = None;
     }
 
     pub fn insert_char(&mut self, ch: char) {
@@ -614,6 +645,8 @@ impl ComposerState {
         self.cursor += ch.len_utf8();
         self.history_index = None;
         self.slash_selected = 0;
+        self.mention_selected = 0;
+        self.prune_mention_dismissal();
     }
 
     pub fn insert_newline(&mut self) {
@@ -627,6 +660,8 @@ impl ComposerState {
         self.cursor += text.len();
         self.history_index = None;
         self.slash_selected = 0;
+        self.mention_selected = 0;
+        self.prune_mention_dismissal();
     }
 
     pub fn backspace(&mut self) {
@@ -643,6 +678,8 @@ impl ComposerState {
         self.cursor = prev;
         self.history_index = None;
         self.slash_selected = 0;
+        self.mention_selected = 0;
+        self.prune_mention_dismissal();
     }
 
     pub fn delete_forward(&mut self) {
@@ -658,6 +695,8 @@ impl ComposerState {
         self.text.drain(self.cursor..self.cursor + len);
         self.history_index = None;
         self.slash_selected = 0;
+        self.mention_selected = 0;
+        self.prune_mention_dismissal();
     }
 
     pub fn move_left(&mut self) {
@@ -812,6 +851,8 @@ impl ComposerState {
         self.cursor = pos;
         self.history_index = None;
         self.slash_selected = 0;
+        self.mention_selected = 0;
+        self.prune_mention_dismissal();
     }
 
     pub fn delete_to_line_start(&mut self) {
@@ -821,6 +862,8 @@ impl ComposerState {
         self.cursor = start;
         self.history_index = None;
         self.slash_selected = 0;
+        self.mention_selected = 0;
+        self.prune_mention_dismissal();
     }
 }
 
@@ -1197,6 +1240,8 @@ pub struct App {
     pub catalog_tx: Option<tokio::sync::mpsc::UnboundedSender<CatalogFetch>>,
     pub commit_message: String,
     pub composer: ComposerState,
+    /// Fichiers du workspace du thread courant, chargés pour les mentions `@`.
+    pub mention_files: MentionFilesState,
     pub new_project_path: String,
     pub open_new_thread_after_project: bool,
     pub transcript: TranscriptState,
@@ -1278,6 +1323,7 @@ impl App {
             catalog_tx: None,
             commit_message: String::new(),
             composer: ComposerState::default(),
+            mention_files: MentionFilesState::default(),
             new_project_path: String::new(),
             open_new_thread_after_project: false,
             transcript: TranscriptState {
@@ -1387,6 +1433,7 @@ impl App {
         self.queue_edit_run = None;
         self.composer.clear();
         self.composer.chips.clear();
+        self.mention_files = MentionFilesState::default();
         self.transcript.follow = true;
         self.transcript.scroll = 0;
         self.transcript.max_scroll = 0;
@@ -1567,11 +1614,13 @@ mod tests {
         composer.cursor = 7;
         composer.history_index = Some(2);
         composer.slash_selected = 3;
+        composer.mention_selected = 2;
         composer.insert_text(" beau");
         assert_eq!(composer.text, "bonjour beau monde");
         assert_eq!(composer.cursor, 12);
         assert_eq!(composer.history_index, None);
         assert_eq!(composer.slash_selected, 0);
+        assert_eq!(composer.mention_selected, 0);
 
         composer.insert_text(" !");
         assert_eq!(composer.text, "bonjour beau ! monde");

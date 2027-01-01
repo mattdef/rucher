@@ -5,7 +5,7 @@ use rucher_client::Client;
 use rucher_protocol::{
     ActivityEntry, ActivityListResult, AgentConfigUpdate, AgentListResult,
     AvailableCommandsUpdated, ConfigSnapshot, ConfigUpdateParams, DiffScope, DiffSummary,
-    ExportFormat, FileContent, FollowUpMode, FsDeleteParams, FsListParams, FsListResult,
+    ExportFormat, FileContent, FileEntry, FollowUpMode, FsDeleteParams, FsListParams, FsListResult,
     FsMkdirParams, FsMoveParams, FsReadParams, FsRenameParams, FsSearchParams, FsSearchResult,
     FsWriteParams, MessageAttachment, MessageRole, Method, Notification, NotificationMethod,
     ORCHESTRATOR_AGENT_ID, PermissionDecision, PermissionRequest, PermissionResolved,
@@ -58,7 +58,7 @@ pub use mouse::{
 pub use setup::open_setup_if_first_run;
 
 use catalog::{apply_catalog, request_catalog};
-use composer::{execute_command, handle_composer_key};
+use composer::{execute_command, handle_composer_key, load_mention_files};
 use keys::handle_key;
 use loaders::{
     adopt_project_threads, create_terminal, load_activity, load_diff, load_diff_for, load_files,
@@ -355,6 +355,7 @@ pub async fn execute_effects(app: &mut App, effects: Vec<Effect>, client: &Clien
             Effect::ApplyCatalog(fetch) => apply_catalog(app, fetch),
             Effect::CopyText(text) => copy_to_clipboard(app, &text, "Texte copié"),
             Effect::Tick => tick(app, client).await,
+            Effect::LoadMentionFiles(thread_id) => load_mention_files(app, client, thread_id).await,
         }
     }
 }

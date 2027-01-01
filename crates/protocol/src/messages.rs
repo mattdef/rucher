@@ -440,6 +440,9 @@ pub struct FsListParams {
     pub thread_id: ThreadId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Nombre maximal d'entrées retournées ; absent = plafond par défaut du serveur.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -943,6 +946,35 @@ mod tests {
         let params = InitializeParams::new(PROTOCOL_VERSION + 1);
         let err = params.validate().unwrap_err();
         assert_eq!(err.code, ErrorCode::UnsupportedProtocolVersion);
+    }
+
+    #[test]
+    fn fs_list_limit_is_optional_and_omitted_when_absent() {
+        let thread_id = ThreadId::new();
+        // Sans `limit` : défaut de désérialisation et aucun champ sérialisé,
+        // pour rester compatible avec les appels existants.
+        let parsed: FsListParams =
+            serde_json::from_value(serde_json::json!({ "threadId": thread_id })).unwrap();
+        assert_eq!(parsed.limit, None);
+        let sans_limite = FsListParams {
+            thread_id,
+            path: None,
+            limit: None,
+        };
+        assert!(
+            serde_json::to_value(&sans_limite)
+                .unwrap()
+                .get("limit")
+                .is_none()
+        );
+        let avec_limite = FsListParams {
+            limit: Some(5000),
+            ..sans_limite
+        };
+        assert_eq!(
+            serde_json::to_value(&avec_limite).unwrap()["limit"],
+            serde_json::json!(5000)
+        );
     }
 
     #[test]

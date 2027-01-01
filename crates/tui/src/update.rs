@@ -4,9 +4,12 @@
 //! exécutés par `crate::effects::execute_effects`.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use rucher_protocol::{MessageAttachment, Notification};
+use rucher_protocol::{MessageAttachment, Notification, ThreadId};
 
-use crate::commands::{SlashSuggestion, palette_items, slash_menu_query, slash_suggestions};
+use crate::commands::{
+    SlashSuggestion, mention_menu_query, mention_query_at, mention_suggestions, palette_items,
+    slash_menu_query, slash_suggestions,
+};
 use crate::keymap::{Action as KeyAction, Keymap, is_text_input};
 use crate::state::{App, CatalogFetch, Focus, Overlay, PaletteMode};
 
@@ -29,6 +32,8 @@ pub enum Effect {
     ApplyCatalog(CatalogFetch),
     CopyText(String),
     Tick,
+    /// Charge les fichiers du workspace du thread pour les mentions `@`.
+    LoadMentionFiles(ThreadId),
 }
 
 /// Point d'entrée pur : met à jour l'état et retourne les effets à exécuter.
@@ -83,6 +88,12 @@ fn reduce_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
 
 fn reduce_composer_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     if key.code == KeyCode::Esc {
+        // `Échap` ferme d'abord le menu de mentions sans quitter le composer ;
+        // un second `Échap` (menu déjà fermé) repasse en navigation.
+        if let Some(query) = mention_menu_query(app) {
+            app.composer.mention_dismissed_at = Some(query.token_start);
+            return Vec::new();
+        }
         app.focus = Focus::Transcript;
         app.composer.focused = false;
         return Vec::new();
@@ -90,10 +101,36 @@ fn reduce_composer_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
     if let Some(effects) = handle_slash_menu_key(app, key) {
         return effects;
     }
+    if let Some(effects) = handle_mention_menu_key(app, key) {
+        return effects;
+    }
+    // Mention active avant l'édition : sert à détecter l'entrée dans un
+    // nouveau token `@` (rechargement des fichiers) après coup.
+    let mention_before =
+        mention_query_at(&app.composer.text, app.composer.cursor).map(|query| query.token_start);
     if apply_composer_edit(app, key) {
-        Vec::new()
+        match mention_load_effect(app, mention_before) {
+            Some(effect) => vec![effect],
+            None => Vec::new(),
+        }
     } else {
         vec![Effect::DelegateKey(key)]
+    }
+}
+
+/// Effet de (re)chargement des fichiers de mentions quand l'édition qui vient
+/// d'être appliquée fait entrer le curseur dans un nouveau token `@`, ou quand
+/// le cache ne correspond pas encore au thread sélectionné. Frapper dans le
+/// même token avec un cache à jour n'émet rien.
+fn mention_load_effect(app: &App, mention_before: Option<usize>) -> Option<Effect> {
+    let after = mention_query_at(&app.composer.text, app.composer.cursor)?;
+    let thread_id = app.selected_thread()?.id;
+    let is_new_token = mention_before != Some(after.token_start);
+    let cache_mismatch = app.mention_files.thread_id != Some(thread_id);
+    if is_new_token || cache_mismatch {
+        Some(Effect::LoadMentionFiles(thread_id))
+    } else {
+        None
     }
 }
 
@@ -156,6 +193,88 @@ fn slash_typed_matches(query: &str, command: &SlashSuggestion) -> bool {
 fn accept_slash_suggestion(app: &mut App, command: &SlashSuggestion) {
     app.composer.set_text(format!("/{}", command.name));
     app.composer.slash_selected = 0;
+}
+
+/// Gère les touches du menu de mentions `@fichier` lorsqu'il est ouvert.
+///
+/// Même contrat que le menu slash : `Some(Vec::new())` quand la touche est
+/// consommée, `None` pour laisser le comportement normal du composer
+/// s'appliquer — y compris quand il n'y a aucune suggestion, et quand
+/// `Entrée` tombe sur un chemin déjà tapé exactement (le message part alors).
+fn handle_mention_menu_key(app: &mut App, key: KeyEvent) -> Option<Vec<Effect>> {
+    let query = mention_menu_query(app)?;
+    let suggestions = mention_suggestions(&app.mention_files.files, query.query);
+    if suggestions.is_empty() {
+        return None;
+    }
+    let total = suggestions.len();
+    let selected = app.composer.mention_selected.min(total - 1);
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Up if !ctrl && !alt => {
+            app.composer.mention_selected = selected.saturating_sub(1);
+            Some(Vec::new())
+        }
+        KeyCode::Down if !ctrl && !alt => {
+            app.composer.mention_selected = (selected + 1).min(total - 1);
+            Some(Vec::new())
+        }
+        KeyCode::Tab if !ctrl && !alt => {
+            let path = suggestions[selected].to_owned();
+            accept_mention_suggestion(app, query.token_start, query.token_end, &path);
+            Some(Vec::new())
+        }
+        KeyCode::Enter
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            let path = suggestions[selected];
+            if mention_typed_matches(query.query, path) {
+                // Chemin complet : laisser Entrée envoyer le message.
+                None
+            } else {
+                let path = path.to_owned();
+                accept_mention_suggestion(app, query.token_start, query.token_end, &path);
+                Some(Vec::new())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn mention_typed_matches(query: &str, path: &str) -> bool {
+    query.to_lowercase() == path.to_lowercase()
+}
+
+/// Remplace le token de mention actif (`@` jusqu'à la fin du token) par
+/// `@chemin`, avec un espace ajouté quand le caractère suivant le token
+/// n'est pas un blanc (fin de texte incluse). Le curseur se place après le
+/// chemin inséré (et l'espace ajouté le cas échéant) ; le texte avant et
+/// après le token est préservé.
+fn accept_mention_suggestion(app: &mut App, token_start: usize, token_end: usize, path: &str) {
+    let needs_space = match app.composer.text[token_end..].chars().next() {
+        None => true,
+        Some(ch) => !ch.is_whitespace(),
+    };
+    let replacement = if needs_space {
+        format!("@{path} ")
+    } else {
+        format!("@{path}")
+    };
+    let cursor = token_start + replacement.len();
+    app.composer
+        .text
+        .replace_range(token_start..token_end, &replacement);
+    app.composer.cursor = cursor;
+    app.composer.history_index = None;
+    app.composer.scroll = 0;
+    app.composer.slash_selected = 0;
+    app.composer.mention_selected = 0;
+    // Le menu reste fermé pour ce token déjà résolu : le curseur peut se
+    // trouver juste avant le blanc qui suivait le token d'origine.
+    app.composer.mention_dismissed_at = Some(token_start);
 }
 
 /// Vrai si la touche insère une nouvelle ligne dans le composer.
@@ -297,6 +416,8 @@ fn recall_prompt(app: &mut App, older: bool) {
     app.composer.history_index = next;
     app.composer.scroll = 0;
     app.composer.slash_selected = 0;
+    app.composer.mention_selected = 0;
+    app.composer.mention_dismissed_at = None;
 }
 
 fn reduce_overlay_key(app: &mut App, key: KeyEvent) -> Vec<Effect> {
@@ -824,5 +945,170 @@ mod tests {
         let effects = reduce(&mut app, Action::Key(key(KeyCode::Enter)));
         assert!(matches!(effects.as_slice(), [Effect::DelegateKey(_)]));
         assert_eq!(app.composer.text, "/projects");
+    }
+
+    fn mention_app(files: &[&str]) -> (App, ThreadId) {
+        let mut app = sample_app();
+        app.focus = Focus::Composer;
+        let thread_id = ThreadId::new();
+        app.threads.push(rucher_protocol::ThreadSummary {
+            id: thread_id,
+            project_id: rucher_protocol::ProjectId::new(),
+            title: "Thread mentions".to_owned(),
+            provider_id: "fake".to_owned(),
+            model_id: "fake-fast".to_owned(),
+            model_variant: None,
+            agent_id: None,
+            runtime_mode: rucher_protocol::RuntimeMode::Auto,
+            status: rucher_protocol::ThreadStatus::Idle,
+            worktree: None,
+            active_run: None,
+            pinned: false,
+            settled: false,
+            snoozed_until: None,
+            unread: false,
+            archived: false,
+            last_read_at: None,
+            total_usage: None,
+            pending_restore: None,
+            created_at: 0,
+            updated_at: 0,
+        });
+        app.mention_files.files = files.iter().map(|path| path.to_string()).collect();
+        (app, thread_id)
+    }
+
+    #[test]
+    fn mention_at_key_loads_files_once_per_token() {
+        let (mut app, thread_id) = mention_app(&[]);
+        // Frapper `@` ouvre un nouveau token : chargement des fichiers.
+        let effects = reduce(&mut app, Action::Key(key(KeyCode::Char('@'))));
+        assert!(matches!(effects.as_slice(), [Effect::LoadMentionFiles(id)] if *id == thread_id));
+        assert_eq!(app.composer.text, "@");
+
+        // Chargement terminé (cache du thread rempli par l'effet) : les
+        // frappes suivantes dans le même token ne rechargent rien.
+        app.mention_files.thread_id = Some(thread_id);
+        app.mention_files.files = vec!["src/lib.rs".to_owned()];
+        for ch in "lib".chars() {
+            let effects = reduce(&mut app, Action::Key(key(KeyCode::Char(ch))));
+            assert!(effects.is_empty(), "rechargement superflu pour {ch:?}");
+        }
+        assert_eq!(app.composer.text, "@lib");
+
+        // Un nouveau token `@` recharge.
+        assert!(reduce(&mut app, Action::Key(key(KeyCode::Char(' ')))).is_empty());
+        let effects = reduce(&mut app, Action::Key(key(KeyCode::Char('@'))));
+        assert!(matches!(effects.as_slice(), [Effect::LoadMentionFiles(id)] if *id == thread_id));
+
+        // `foo@bar` ne déclenche rien.
+        let (mut app, _) = mention_app(&[]);
+        for ch in "foo@bar".chars() {
+            let effects = reduce(&mut app, Action::Key(key(KeyCode::Char(ch))));
+            assert!(effects.is_empty(), "chargement superflu pour {ch:?}");
+        }
+        assert_eq!(app.composer.text, "foo@bar");
+    }
+
+    #[test]
+    fn mention_menu_navigates_and_inserts_with_tab_and_enter() {
+        let (mut app, thread_id) = mention_app(&["src/lib.rs", "src/lib_test.rs", "docs/guide.md"]);
+        app.mention_files.thread_id = Some(thread_id);
+        app.composer.set_text("@lib");
+
+        // Navigation bornée dans les suggestions filtrées.
+        assert!(reduce(&mut app, Action::Key(key(KeyCode::Up))).is_empty());
+        assert_eq!(app.composer.mention_selected, 0);
+        assert!(reduce(&mut app, Action::Key(key(KeyCode::Down))).is_empty());
+        assert_eq!(app.composer.mention_selected, 1);
+        assert!(reduce(&mut app, Action::Key(key(KeyCode::Down))).is_empty());
+        assert_eq!(app.composer.mention_selected, 1);
+        assert!(reduce(&mut app, Action::Key(key(KeyCode::Up))).is_empty());
+        assert_eq!(app.composer.mention_selected, 0);
+        assert!(reduce(&mut app, Action::Key(key(KeyCode::Down))).is_empty());
+
+        // Tab insère la sélection, espace ajouté en fin de texte, curseur après.
+        let effects = reduce(&mut app, Action::Key(key(KeyCode::Tab)));
+        assert!(effects.is_empty());
+        assert_eq!(app.composer.text, "@src/lib_test.rs ");
+        assert_eq!(app.composer.cursor, app.composer.text.len());
+        assert_eq!(app.composer.mention_selected, 0);
+
+        // Entrée insère aussi quand le chemin n'est pas encore complet.
+        app.composer.set_text("@lib");
+        let effects = reduce(&mut app, Action::Key(key(KeyCode::Enter)));
+        assert!(effects.is_empty());
+        assert_eq!(app.composer.text, "@src/lib.rs ");
+        assert_eq!(app.composer.cursor, app.composer.text.len());
+    }
+
+    #[test]
+    fn mention_enter_on_exact_path_delegates_send() {
+        let (mut app, thread_id) = mention_app(&["src/lib.rs", "src/lib_test.rs"]);
+        app.mention_files.thread_id = Some(thread_id);
+
+        // Chemin déjà tapé exactement (insensible à la casse) : Entrée envoie.
+        app.composer.set_text("@src/lib.rs");
+        let effects = reduce(&mut app, Action::Key(key(KeyCode::Enter)));
+        assert!(matches!(effects.as_slice(), [Effect::DelegateKey(k)] if k.code == KeyCode::Enter));
+        assert_eq!(app.composer.text, "@src/lib.rs");
+
+        app.composer.set_text("@SRC/LIB.RS");
+        let effects = reduce(&mut app, Action::Key(key(KeyCode::Enter)));
+        assert!(matches!(effects.as_slice(), [Effect::DelegateKey(_)]));
+        assert_eq!(app.composer.text, "@SRC/LIB.RS");
+
+        // Aucune suggestion : les touches ne sont pas consommées par le menu.
+        app.composer.set_text("@zzzz");
+        let effects = reduce(&mut app, Action::Key(key(KeyCode::Tab)));
+        assert!(matches!(effects.as_slice(), [Effect::DelegateKey(k)] if k.code == KeyCode::Tab));
+        assert_eq!(app.composer.text, "@zzzz");
+    }
+
+    #[test]
+    fn mention_escape_closes_menu_then_second_escape_leaves_composer() {
+        let (mut app, thread_id) = mention_app(&["src/lib.rs"]);
+        app.mention_files.thread_id = Some(thread_id);
+        app.composer.set_text("@lib");
+        assert!(crate::commands::mention_menu_query(&app).is_some());
+
+        let effects = reduce(&mut app, Action::Key(key(KeyCode::Esc)));
+        assert!(effects.is_empty());
+        assert_eq!(app.focus, Focus::Composer);
+        assert!(crate::commands::mention_menu_query(&app).is_none());
+
+        // Continuer dans le même token ne rouvre pas le menu fermé.
+        assert!(reduce(&mut app, Action::Key(key(KeyCode::Char('x')))).is_empty());
+        assert_eq!(app.composer.text, "@libx");
+        assert!(crate::commands::mention_menu_query(&app).is_none());
+
+        // Second Échap : retour à la navigation, comme avant.
+        let effects = reduce(&mut app, Action::Key(key(KeyCode::Esc)));
+        assert!(effects.is_empty());
+        assert_eq!(app.focus, Focus::Transcript);
+        assert!(!app.composer.focused);
+    }
+
+    #[test]
+    fn mention_insertion_in_middle_of_text_preserves_suffix() {
+        let (mut app, thread_id) = mention_app(&["src/lib.rs"]);
+        app.mention_files.thread_id = Some(thread_id);
+
+        // Curseur en fin du token `@lib`, texte après le token préservé.
+        app.composer.set_text("voir @lib le code");
+        app.composer.cursor = "voir @lib".len();
+        let effects = reduce(&mut app, Action::Key(key(KeyCode::Tab)));
+        assert!(effects.is_empty());
+        assert_eq!(app.composer.text, "voir @src/lib.rs le code");
+        assert_eq!(app.composer.cursor, "voir @src/lib.rs".len());
+        assert!(crate::commands::mention_menu_query(&app).is_none());
+
+        // Curseur au milieu du token : tout le token est remplacé.
+        app.composer.set_text("@libXYZ suite");
+        app.composer.cursor = "@lib".len();
+        let effects = reduce(&mut app, Action::Key(key(KeyCode::Tab)));
+        assert!(effects.is_empty());
+        assert_eq!(app.composer.text, "@src/lib.rs suite");
+        assert_eq!(app.composer.cursor, "@src/lib.rs".len());
     }
 }

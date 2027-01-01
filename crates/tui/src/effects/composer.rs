@@ -19,12 +19,49 @@ pub(super) async fn handle_composer_key(app: &mut App, key: KeyEvent, client: &C
     crate::update::apply_composer_edit(app, key);
 }
 
+/// Charge les fichiers du workspace du thread pour le menu de mentions
+/// `@fichier` (`fs.list` plafonné à 5000 entrées pour couvrir les gros dépôts).
+/// Seuls les fichiers sans blanc dans le chemin sont conservés : une mention
+/// tient en un seul token, un chemin avec blanc serait irrésoluble à l'envoi.
+/// En cas d'échec, le thread est quand même marqué chargé (liste vide) pour ne
+/// pas boucler les retries à chaque frappe ; un toast signale l'erreur.
+pub(super) async fn load_mention_files(app: &mut App, client: &Client, thread_id: ThreadId) {
+    let params = FsListParams {
+        thread_id,
+        path: None,
+        limit: Some(5000),
+    };
+    match fetch_json::<FsListResult>(client, Method::FsList, params_value(&params)).await {
+        Ok(list) => {
+            app.mention_files.thread_id = Some(thread_id);
+            app.mention_files.files = mention_file_paths(&list.entries);
+        }
+        Err(err) => {
+            app.mention_files.thread_id = Some(thread_id);
+            app.mention_files.files.clear();
+            app.error(format!("Fichiers de mention indisponibles: {err}"));
+        }
+    }
+}
+
+/// Chemins relatifs des fichiers seuls (pas les dossiers) et sans blanc,
+/// dans l'ordre reçu de `fs.list`.
+fn mention_file_paths(entries: &[FileEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|entry| !entry.is_dir && !entry.path.chars().any(char::is_whitespace))
+        .map(|entry| entry.path.clone())
+        .collect()
+}
+
 async fn send_composer(app: &mut App, client: &Client) {
     let content = std::mem::take(&mut app.composer.text);
     app.composer.cursor = 0;
     app.composer.scroll = 0;
     app.composer.history_index = None;
     app.composer.slash_selected = 0;
+    app.composer.mention_selected = 0;
+    app.composer.mention_dismissed_at = None;
     if content.trim().is_empty() && app.composer.chips.is_empty() {
         return;
     }
@@ -180,6 +217,7 @@ async fn resolve_file_mentions(
             let params = FsListParams {
                 thread_id: thread.id,
                 path: None,
+                limit: None,
             };
             client
                 .call(Method::FsList, params_value(&params))
@@ -855,6 +893,28 @@ where
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn mention_file_paths_keep_only_files_without_whitespace() {
+        let entry = |name: &str, path: &str, is_dir: bool| FileEntry {
+            name: name.to_owned(),
+            path: path.to_owned(),
+            is_dir,
+            size: 1,
+            ignored: false,
+        };
+        let entries = vec![
+            entry("src", "src", true),
+            entry("lib.rs", "src/lib.rs", false),
+            entry("mon fichier.txt", "mon fichier.txt", false),
+            entry("a\tb.txt", "docs/a\tb.md", false),
+            entry("main.rs", "src/main.rs", false),
+        ];
+        assert_eq!(
+            mention_file_paths(&entries),
+            vec!["src/lib.rs".to_owned(), "src/main.rs".to_owned()]
+        );
+    }
 
     #[test]
     fn export_format_parsing_defaults_to_markdown() {

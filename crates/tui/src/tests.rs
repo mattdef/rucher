@@ -536,6 +536,134 @@ fn composer_slash_menu_overlay_appears_and_filters() {
 }
 
 #[test]
+fn mention_query_detects_token_at_cursor() {
+    use crate::commands::mention_query_at;
+
+    // Début de texte, curseur en fin de token.
+    let query = mention_query_at("@lib", 4).unwrap();
+    assert_eq!(
+        (query.query, query.token_start, query.token_end),
+        ("lib", 0, 4)
+    );
+    // Juste après le `@` : requête vide, fin de token complète.
+    let query = mention_query_at("@lib", 1).unwrap();
+    assert_eq!(
+        (query.query, query.token_start, query.token_end),
+        ("", 0, 4)
+    );
+    // Milieu de token : requête jusqu'au curseur, remplacement jusqu'à la fin.
+    let query = mention_query_at("@lib", 3).unwrap();
+    assert_eq!(
+        (query.query, query.token_start, query.token_end),
+        ("li", 0, 4)
+    );
+
+    // Après un blanc, curseur au milieu du token.
+    let text = "bonjour @src/li monde";
+    let query = mention_query_at(text, "bonjour @src".len()).unwrap();
+    assert_eq!(
+        (query.query, query.token_start, query.token_end),
+        ("src", 8, 15)
+    );
+
+    // Un `@` au milieu d'un mot ne déclenche rien.
+    assert!(mention_query_at("foo@bar", 7).is_none());
+    assert!(mention_query_at("foo@bar", 4).is_none());
+    // Ni un curseur sur/s après un blanc, ni un texte vide.
+    assert!(mention_query_at("bonjour ", 8).is_none());
+    assert!(mention_query_at("", 0).is_none());
+    assert!(mention_query_at("@lib suite", 5).is_none());
+
+    // Token sur une ligne suivante d'un composer multi-ligne.
+    let text = "première ligne\nvoir @guide.md la suite";
+    let at = text.find("@guide").unwrap();
+    let query = mention_query_at(text, at + 4).unwrap();
+    assert_eq!(
+        (query.query, query.token_start, query.token_end),
+        ("gui", at, at + "@guide.md".len())
+    );
+}
+
+#[test]
+fn mention_suggestions_rank_exact_name_path_then_fuzzy() {
+    let files: Vec<String> = [
+        "src/libleak.txt",
+        "libre/alpha.txt",
+        "src/xlib.rs",
+        "lxxixxb.txt",
+        "docs/LIB",
+        "unrelated.txt",
+        "lib",
+        "src/zzlibzz.txt",
+    ]
+    .iter()
+    .map(|path| path.to_string())
+    .collect();
+
+    // Requête vide : tous les fichiers, dans l'ordre reçu.
+    assert_eq!(
+        commands::mention_suggestions(&files, ""),
+        files.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+
+    // Exact (nom) > nom préfixe > chemin préfixe > nom contient > fuzzy,
+    // tri stable par (rang, ordre d'origine), insensible à la casse.
+    let expected = vec![
+        "docs/LIB",
+        "lib",
+        "src/libleak.txt",
+        "libre/alpha.txt",
+        "src/xlib.rs",
+        "src/zzlibzz.txt",
+        "lxxixxb.txt",
+    ];
+    assert_eq!(commands::mention_suggestions(&files, "lib"), expected);
+    assert_eq!(commands::mention_suggestions(&files, "LIB"), expected);
+    assert!(commands::mention_suggestions(&files, "qqqq").is_empty());
+}
+
+#[test]
+fn composer_mention_menu_overlay_filters_files() {
+    let mut app = sample_app();
+    app.focus = Focus::Composer;
+    app.mention_files.thread_id = Some(app.threads[0].id);
+    app.mention_files.files = vec![
+        "src/lib.rs".to_owned(),
+        "src/main.rs".to_owned(),
+        "docs/guide.md".to_owned(),
+    ];
+    app.composer.set_text("regarde @lib");
+    let snapshot = render_snapshot(&mut app);
+    assert!(snapshot.contains("Fichiers ("), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("src/lib.rs"), "snapshot:\n{snapshot}");
+    assert!(snapshot.contains("@src/lib.rs"), "snapshot:\n{snapshot}");
+    assert!(
+        !snapshot.contains("docs/guide.md"),
+        "fichier non correspondant visible:\n{snapshot}"
+    );
+    assert!(
+        !snapshot.contains("src/main.rs"),
+        "fichier non correspondant visible:\n{snapshot}"
+    );
+
+    app.composer.set_text("regarde @zzzz");
+    let snapshot = render_snapshot(&mut app);
+    assert!(snapshot.contains("Fichiers (0)"), "snapshot:\n{snapshot}");
+    assert!(
+        snapshot.contains("Aucun fichier correspondant"),
+        "snapshot:\n{snapshot}"
+    );
+
+    // `foo@bar` ne déclenche pas le menu.
+    app.composer.set_text("foo@bar");
+    let snapshot = render_snapshot(&mut app);
+    assert!(
+        !snapshot.contains("Fichiers ("),
+        "menu ouvert pour foo@bar:\n{snapshot}"
+    );
+}
+
+#[test]
 fn palette_lists_projects_and_marks_current() {
     let mut app = sample_app();
     let other_id = ProjectId::new();

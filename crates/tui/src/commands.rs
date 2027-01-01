@@ -272,6 +272,116 @@ pub fn slash_menu_query(app: &App) -> Option<&str> {
     slash_query(&app.composer.text)
 }
 
+/// Mention `@fichier` en cours de saisie dans le composer : le token délimité
+/// par des blancs qui contient le curseur et commence par `@`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MentionQuery<'a> {
+    /// Texte déjà tapé entre le `@` et le curseur (sans le `@`).
+    pub query: &'a str,
+    /// Offset d'octets du `@` dans le texte du composer.
+    pub token_start: usize,
+    /// Fin (exclusive) du token, au prochain blanc ou à la fin du texte.
+    pub token_end: usize,
+}
+
+/// Détecte la mention active sous le curseur dans `text`.
+///
+/// Le token est celui délimité par des blancs contenant le curseur : il doit
+/// commencer par `@` (début de texte ou juste après un blanc, donc `foo@bar`
+/// ne déclenche rien). Le curseur peut être au milieu du token ; `query` ne
+/// couvre alors que le texte entre le `@` et le curseur.
+pub fn mention_query_at(text: &str, cursor: usize) -> Option<MentionQuery<'_>> {
+    let mut cursor = cursor.min(text.len());
+    while cursor > 0 && !text.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    // Début du token : juste après le dernier blanc avant le curseur.
+    let mut token_start = 0;
+    for (index, ch) in text[..cursor].char_indices().rev() {
+        if ch.is_whitespace() {
+            token_start = index + ch.len_utf8();
+            break;
+        }
+    }
+    if !text[token_start..cursor].starts_with('@') {
+        return None;
+    }
+    // Fin du token : au prochain blanc à partir du curseur (ou fin de texte).
+    let mut token_end = cursor;
+    for (offset, ch) in text[cursor..].char_indices() {
+        if ch.is_whitespace() {
+            break;
+        }
+        token_end = cursor + offset + ch.len_utf8();
+    }
+    Some(MentionQuery {
+        query: &text[token_start + 1..cursor],
+        token_start,
+        token_end,
+    })
+}
+
+/// Requête du menu de mentions `@fichier` affiché au-dessus du composer, si actif.
+///
+/// Mêmes conditions que le menu slash (focus composer, aucun overlay, pas
+/// d'édition de file), plus : un thread doit être sélectionné (son workspace
+/// fournit les fichiers) et le token courant ne doit pas avoir été fermé par
+/// `Échap` (`mention_dismissed_at`).
+pub fn mention_menu_query(app: &App) -> Option<MentionQuery<'_>> {
+    if app.focus != Focus::Composer || app.overlay != Overlay::None || app.queue_edit_run.is_some()
+    {
+        return None;
+    }
+    app.selected_thread()?;
+    let query = mention_query_at(&app.composer.text, app.composer.cursor)?;
+    if app.composer.mention_dismissed_at == Some(query.token_start) {
+        return None;
+    }
+    Some(query)
+}
+
+/// Rang de pertinence d'un chemin pour la requête (minuscules), du meilleur au
+/// moins bon : exact > nom préfixe > chemin préfixe > nom contient >
+/// chemin contient > fuzzy sur le chemin.
+fn mention_match_rank(path: &str, needle: &str) -> Option<u8> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let lower_path = path.to_lowercase();
+    let name = lower_path.rsplit('/').next().unwrap_or(&lower_path);
+    if lower_path == needle || name == needle {
+        Some(0)
+    } else if name.starts_with(needle) {
+        Some(1)
+    } else if lower_path.starts_with(needle) {
+        Some(2)
+    } else if name.contains(needle) {
+        Some(3)
+    } else if lower_path.contains(needle) {
+        Some(4)
+    } else if fuzzy_match(&lower_path, needle) {
+        Some(5)
+    } else {
+        None
+    }
+}
+
+/// Fichiers proposés pour la requête de mention : filtrés et triés par
+/// pertinence (voir `mention_match_rank`), à rang égal dans l'ordre d'origine.
+/// Requête vide = tous les fichiers, dans l'ordre reçu.
+pub fn mention_suggestions<'a>(files: &'a [String], query: &str) -> Vec<&'a str> {
+    let needle = query.to_lowercase();
+    let mut candidates: Vec<(u8, usize, &'a str)> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(index, path)| {
+            mention_match_rank(path, &needle).map(|rank| (rank, index, path.as_str()))
+        })
+        .collect();
+    candidates.sort_by_key(|(rank, index, _)| (*rank, *index));
+    candidates.into_iter().map(|(_, _, path)| path).collect()
+}
+
 /// Origine d'une suggestion du menu slash (priorité décroissante dans cet ordre).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlashSource {

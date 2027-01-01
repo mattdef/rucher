@@ -231,6 +231,7 @@ pub(super) async fn load_files(app: &mut App, client: &Client, path: Option<Stri
     let params = FsListParams {
         thread_id: thread.id,
         path,
+        limit: None,
     };
     match client.call(Method::FsList, params_value(&params)).await {
         Ok(value) => match serde_json::from_value::<FsListResult>(value) {

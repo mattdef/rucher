@@ -35,6 +35,12 @@ pub(super) fn handles(method: &Method) -> bool {
     )
 }
 
+/// Plafond d'entrées de `fs.list` : 500 par défaut, borné à `1..=5000`
+/// quand le client demande une autre limite.
+fn fs_list_limit(limit: Option<u32>) -> usize {
+    limit.unwrap_or(500).clamp(1, 5_000) as usize
+}
+
 pub(super) async fn dispatch(
     state: &Arc<AppState>,
     scopes: Scopes,
@@ -268,8 +274,9 @@ pub(super) async fn dispatch(
             check_scopes(scopes, Scopes::READ)?;
             let params: FsListParams = parse_params(request)?;
             let root = thread_workspace(state, params.thread_id).await?;
+            let limit = fs_list_limit(params.limit);
             let entries = tokio::task::spawn_blocking(move || {
-                fs_ops::list_entries(&root, params.path.as_deref(), 500)
+                fs_ops::list_entries(&root, params.path.as_deref(), limit)
             })
             .await
             .map_err(|err| blocking_join_error("fs.list", err))?
@@ -618,5 +625,19 @@ pub(super) async fn dispatch(
             ErrorCode::InvalidRequest,
             "méthode non routée",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fs_list_limit;
+
+    #[test]
+    fn fs_list_limit_defaults_to_500_and_is_bounded() {
+        assert_eq!(fs_list_limit(None), 500);
+        assert_eq!(fs_list_limit(Some(0)), 1);
+        assert_eq!(fs_list_limit(Some(42)), 42);
+        assert_eq!(fs_list_limit(Some(5000)), 5000);
+        assert_eq!(fs_list_limit(Some(u32::MAX)), 5000);
     }
 }

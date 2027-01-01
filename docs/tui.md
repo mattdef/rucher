@@ -75,6 +75,24 @@ provider) :
 - les **commandes du provider** annoncées par ACP (`available_commands_update`, suffixe
   `· provider`) : elles sont envoyées telles quelles (`/nom args`) au provider.
 
+### Mentions `@fichier`
+
+Taper `@` au début d'un mot dans le composer (début de texte ou juste après un
+blanc — `foo@bar` ne déclenche rien) ouvre un menu overlay juste au-dessus du
+composer, comme le menu slash, avec les fichiers du workspace du thread courant
+(chargés via `fs.list`, jusqu'à 5000 entrées ; seuls les fichiers sans blanc
+dans le chemin sont proposés). La liste se filtre au fil de la saisie,
+insensible à la casse, sur le nom et le chemin (exact > préfixe du nom >
+préfixe du chemin > contient > fuzzy). `↑`/`↓` naviguent, `Tab` et `Entrée`
+insèrent la sélection : le token `@…` en cours est remplacé par `@chemin/relatif`
+(suivi d'un espace si nécessaire, curseur après le chemin inséré). `Entrée` sur
+un chemin déjà tapé exactement envoie le message au lieu d'insérer. `Échap`
+ferme le menu sans quitter le composer (un second `Échap` repasse en
+navigation). Les fichiers sont rechargés à chaque nouveau token `@` et mis en
+cache par thread ; un échec de chargement affiche un toast, sans retry avant le
+prochain token. À l'envoi, la mention `@chemin/relatif` est résolue comme
+avant par `resolve_file_mentions` et jointe en pièce jointe `File`.
+
 ### Configuration (`/setup`)
 
 `/setup` (alias `/config`, ou l'entrée de palette « Configurer providers, CLI et

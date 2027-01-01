@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.4 - 2027-01-01 - Autocomplétion des mentions `@fichier`
+
+- TUI : taper `@` au début d'un mot dans le composer ouvre un menu
+  d'autocomplétion au-dessus du composer avec les fichiers du workspace du
+  thread courant (chargés via `fs.list`), filtrés au fil de la saisie sur le
+  nom et le chemin (insensible à la casse, tri exact/préfixe/contient/fuzzy).
+  `↑`/`↓` naviguent, `Tab`/`Entrée` insèrent `@chemin/relatif` (espace et
+  curseur gérés), `Entrée` sur un chemin déjà complet envoie le message,
+  `Échap` ferme le menu sans quitter le composer (un second `Échap` repasse
+  en navigation). Fichiers rechargés à chaque nouveau token `@`, cache par
+  thread ; les mentions restent résolues en pièces jointes `File` à l'envoi.
+- Protocole : `fs.list` accepte un champ optionnel `limit` (défaut serveur
+  500, borné à 5000) pour proposer les fichiers des gros dépôts.
+
 ## 0.4.3 - 2027-01-01 - Liens fichiers cliquables, instructions_file et compte DeepSeek Desktop
 
 - Agents spécialisés : nouvelle option `instructions_file` pointant vers un
