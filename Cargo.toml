@@ -8,7 +8,7 @@ codegen-units = 1
 strip = true
 
 [workspace.package]
-version = "0.4.5"
+version = "0.4.6"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -23,14 +23,14 @@ all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
 # Crates internes
-rucher-protocol = { version = "0.4.5", path = "crates/protocol" }
-rucher-core = { version = "0.4.5", path = "crates/core" }
-rucher-store = { version = "0.4.5", path = "crates/store" }
-rucher-providers = { version = "0.4.5", path = "crates/providers" }
-rucher-vcs = { version = "0.4.5", path = "crates/vcs" }
-rucher-server = { version = "0.4.5", path = "crates/server" }
-rucher-client = { version = "0.4.5", path = "crates/client" }
-rucher-tui = { version = "0.4.5", path = "crates/tui" }
+rucher-protocol = { version = "0.4.6", path = "crates/protocol" }
+rucher-core = { version = "0.4.6", path = "crates/core" }
+rucher-store = { version = "0.4.6", path = "crates/store" }
+rucher-providers = { version = "0.4.6", path = "crates/providers" }
+rucher-vcs = { version = "0.4.6", path = "crates/vcs" }
+rucher-server = { version = "0.4.6", path = "crates/server" }
+rucher-client = { version = "0.4.6", path = "crates/client" }
+rucher-tui = { version = "0.4.6", path = "crates/tui" }
 
 # Runtime et transport
 tokio = { version = "1.55.0", features = ["full"] }

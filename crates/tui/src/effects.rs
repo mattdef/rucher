@@ -3,21 +3,21 @@ use std::path::Path;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use rucher_client::Client;
 use rucher_protocol::{
-    ActivityEntry, ActivityListResult, AgentConfigUpdate, AgentListResult,
+    ActivityEntry, ActivityListResult, AgentConfigUpdate, AgentInfo, AgentListResult,
     AvailableCommandsUpdated, ConfigSnapshot, ConfigUpdateParams, DiffScope, DiffSummary,
     ExportFormat, FileContent, FileEntry, FollowUpMode, FsDeleteParams, FsListParams, FsListResult,
     FsMkdirParams, FsMoveParams, FsReadParams, FsRenameParams, FsSearchParams, FsSearchResult,
-    FsWriteParams, MessageAttachment, MessageRole, Method, Notification, NotificationMethod,
-    ORCHESTRATOR_AGENT_ID, PermissionDecision, PermissionRequest, PermissionResolved,
-    PermissionRespondParams, PlanUpdated, Project, ProjectId, ProviderConfigUpdate,
-    ProviderListResult, ProviderModelsResult, QueueUpdated, RucherError, RunCompleted, RunDelta,
-    RunStarted, RuntimeMode, SendMode, SettingsResult, SettingsUpdateParams, SubagentUpdated,
-    TerminalCreateParams, TerminalExited, TerminalInfo, TerminalInputParams, TerminalListParams,
-    TerminalListResult, TerminalOutput, ThreadCreateParams, ThreadDetail, ThreadDiffParams,
-    ThreadExportParams, ThreadExportResult, ThreadForkParams, ThreadId, ThreadListParams,
-    ThreadListResult, ThreadOrganizeParams, ThreadQueueEditParams, ThreadQueueResult,
-    ThreadQueueRunParams, ThreadRewindParams, ThreadSearchParams, ThreadSearchResult,
-    ThreadSendParams, ThreadSummary, ThreadUpdateParams,
+    FsWriteParams, MessageAttachment, MessageRole, Method, ModelInfo, Notification,
+    NotificationMethod, ORCHESTRATOR_AGENT_ID, PermissionDecision, PermissionRequest,
+    PermissionResolved, PermissionRespondParams, PlanUpdated, Project, ProjectId,
+    ProviderConfigUpdate, ProviderInfo, ProviderListResult, ProviderModelsResult, QueueUpdated,
+    RucherError, RunCompleted, RunDelta, RunStarted, RuntimeMode, SendMode, SettingsResult,
+    SettingsUpdateParams, SubagentUpdated, TerminalCreateParams, TerminalExited, TerminalInfo,
+    TerminalInputParams, TerminalListParams, TerminalListResult, TerminalOutput,
+    ThreadCreateParams, ThreadDetail, ThreadDiffParams, ThreadExportParams, ThreadExportResult,
+    ThreadForkParams, ThreadId, ThreadListParams, ThreadListResult, ThreadOrganizeParams,
+    ThreadQueueEditParams, ThreadQueueResult, ThreadQueueRunParams, ThreadRewindParams,
+    ThreadSearchParams, ThreadSearchResult, ThreadSendParams, ThreadSummary, ThreadUpdateParams,
 };
 use serde_json::{Value, json};
 
@@ -26,8 +26,8 @@ use crate::keymap::{Action, is_text_input};
 use crate::state::{
     App, BackgroundFetch, CatalogFetch, CatalogTarget, ConfirmAction, ConfirmState, DiffReload,
     FileNav, FilePromptAction, FilePromptState, Focus, LayoutState, MessageActionsState, Overlay,
-    PaletteItemKind, PaletteMode, Panel, ReviewCommentState, ThreadSettingsState, UndoAction,
-    next_diff_scope,
+    PaletteItemKind, PaletteMode, Panel, PendingNewThread, ReviewCommentState, ThreadSettingsState,
+    UndoAction, next_diff_scope,
 };
 
 use crate::update::Effect;
@@ -58,7 +58,7 @@ pub use mouse::{
 };
 pub use setup::open_setup_if_first_run;
 
-use catalog::{apply_catalog, request_catalog};
+use catalog::{apply_catalog, apply_new_thread_catalog, request_catalog};
 use composer::{execute_command, handle_composer_key, load_mention_files};
 use keys::handle_key;
 use loaders::{
@@ -69,8 +69,10 @@ use loaders::{
 #[cfg(test)]
 use new_thread::reset_new_thread;
 use new_thread::{
-    apply_added_project, open_new_thread, open_new_thread_with_project, open_project_picker,
-    open_thread_settings,
+    apply_added_project, apply_new_thread_agent_overrides, create_new_thread_direct,
+    create_new_thread_direct_for_project, cycle_thread_agent, open_new_thread,
+    open_new_thread_form, open_new_thread_form_with_project, open_new_thread_with_project,
+    open_project_picker, open_thread_settings, submit_new_thread,
 };
 use notifications::{handle_notification, upsert_thread};
 use overlays::handle_overlay_key;

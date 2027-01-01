@@ -42,6 +42,17 @@ pub struct ThreadSettingsState {
     pub(crate) catalog_error: Option<String>,
 }
 
+/// Création de nouveau thread en attente de l'ajout d'un premier projet
+/// (`Overlay::AddProject`) : le mode demandé (direct ou formulaire) et
+/// l'agent éventuellement choisi sont mémorisés jusque-là.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingNewThread {
+    /// Création directe (`Ctrl+N`, `/new [agent]`, palette « Nouveau thread »).
+    Direct(Option<String>),
+    /// Formulaire de nouveau thread (`/new --choisir`, palette dédiée).
+    Form(Option<String>),
+}
+
 #[derive(Debug, Clone)]
 pub struct NewThreadState {
     pub(crate) project: usize,

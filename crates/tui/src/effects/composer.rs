@@ -1,7 +1,9 @@
 use super::*;
 
 use super::panels::load_commits_diff;
-use crate::commands::{SlashAction, find_provider_command, find_slash_command, find_template};
+use crate::commands::{
+    SlashAction, find_provider_command, find_slash_command, find_template, parse_new_thread_args,
+};
 
 pub(super) async fn handle_composer_key(app: &mut App, key: KeyEvent, client: &Client) {
     if app.keymap.matches(Action::PasteImage, key) {
@@ -340,6 +342,14 @@ async fn execute_slash_command(app: &mut App, content: &str, client: &Client) {
             SlashAction::Export => {
                 export_current_thread(app, client, parse_export_format(argument)).await;
             }
+            SlashAction::NewThread => {
+                let args = parse_new_thread_args(argument);
+                if args.form {
+                    open_new_thread_form(app, client, args.agent.as_deref());
+                } else {
+                    create_new_thread_direct(app, client, args.agent).await;
+                }
+            }
         }
         return;
     }
@@ -444,9 +454,10 @@ async fn export_current_thread(app: &mut App, client: &Client, format: ExportFor
 
 pub(super) async fn execute_command(app: &mut App, command: &str, client: &Client) {
     match command {
-        "new-thread" => open_new_thread(app, client),
+        "new-thread" => create_new_thread_direct(app, client, None).await,
+        "new-thread-form" => open_new_thread(app, client),
         "add-project" => {
-            app.open_new_thread_after_project = false;
+            app.pending_new_thread = None;
             app.new_project_path.clear();
             app.overlay = Overlay::AddProject;
         }
@@ -893,7 +904,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::effects::test_support::{
+        app_with_threads, detail_for, provider, start_mock, summary,
+    };
     use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn mention_file_paths_keep_only_files_without_whitespace() {
@@ -959,5 +975,218 @@ mod tests {
         assert_eq!(safe_export_filename(""), None);
         assert_eq!(safe_export_filename(".."), None);
         assert_eq!(export_path(Path::new("/exports"), "/"), None);
+    }
+
+    // ---------- `/new` : création directe et formulaire ----------
+
+    fn slash_agent(id: &str) -> rucher_protocol::AgentInfo {
+        rucher_protocol::AgentInfo {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            description: String::new(),
+            provider_id: None,
+            model_id: None,
+            model_variant: None,
+            runtime_mode: None,
+            delegates: false,
+        }
+    }
+
+    fn new_direct_app() -> (App, Project) {
+        let (mut app, alpha, _first, _second) = app_with_threads();
+        let mut codex = provider("codex", true);
+        codex.capabilities.permission_modes = vec![RuntimeMode::ReadOnly, RuntimeMode::Auto];
+        app.providers = vec![provider("fake", true), codex];
+        let mut orchestrator = slash_agent("orchestrator");
+        orchestrator.provider_id = Some("fake".to_owned());
+        let mut explorer = slash_agent("explorer");
+        explorer.provider_id = Some("codex".to_owned());
+        explorer.model_id = Some("codex-pro".to_owned());
+        explorer.model_variant = Some("high".to_owned());
+        explorer.runtime_mode = Some(RuntimeMode::ReadOnly);
+        app.agents = vec![orchestrator, explorer];
+        (app, alpha)
+    }
+
+    fn new_direct_mock(created: ThreadDetail) -> crate::effects::test_support::MockHandler {
+        Arc::new(move |method, _params| match method {
+            "provider.models" => Ok(serde_json::to_value(ProviderModelsResult {
+                models: vec![
+                    ModelInfo::new("fake-fast", "Fake Fast"),
+                    ModelInfo::new("codex-fast", "Codex Fast"),
+                    ModelInfo::new("codex-pro", "Codex Pro").with_variants(vec![
+                        rucher_protocol::ModelVariant::new("low", "Low"),
+                        rucher_protocol::ModelVariant::new("high", "High"),
+                    ]),
+                ],
+            })
+            .unwrap()),
+            "thread.create" => Ok(serde_json::to_value(&created).unwrap()),
+            other => Err(format!("méthode inattendue: {other}")),
+        })
+    }
+
+    #[tokio::test]
+    async fn slash_new_without_argument_creates_directly_with_orchestrator() {
+        let (mut app, alpha) = new_direct_app();
+        let created_summary = summary(alpha.id, "Créé");
+        let created_id = created_summary.id;
+        let created_detail = detail_for(&created_summary);
+        let (client, server) = start_mock(new_direct_mock(created_detail)).await;
+        app.composer.set_text("brouillon");
+        let before = app.threads.len();
+        execute_slash_command(&mut app, "/new", &client).await;
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.focus, Focus::Composer);
+        assert!(app.composer.text.is_empty());
+        assert_eq!(app.threads.len(), before + 1);
+        assert_eq!(app.selected, app.threads.len() - 1);
+        assert_eq!(app.detail.as_ref().unwrap().summary.id, created_id);
+        assert!(app.status.contains("Thread créé"), "{}", app.status);
+        let params = server.last_params("thread.create").unwrap();
+        assert_eq!(params["agentId"], "orchestrator");
+        assert_eq!(params["providerId"], "fake");
+        assert_eq!(params["modelId"], "fake-fast");
+        assert_eq!(params["projectId"], serde_json::to_value(alpha.id).unwrap());
+        assert_eq!(params["useWorktree"], false);
+    }
+
+    #[tokio::test]
+    async fn slash_new_agent_applies_agent_overrides_and_catalog_model() {
+        let (mut app, alpha) = new_direct_app();
+        let created_detail = detail_for(&summary(alpha.id, "Créé"));
+        let (client, server) = start_mock(new_direct_mock(created_detail)).await;
+        execute_slash_command(&mut app, "/new explorer", &client).await;
+        let params = server.last_params("thread.create").unwrap();
+        assert_eq!(params["agentId"], "explorer");
+        assert_eq!(params["providerId"], "codex");
+        assert_eq!(params["modelId"], "codex-pro");
+        assert_eq!(params["modelVariant"], "high");
+        assert_eq!(params["runtimeMode"], "readOnly");
+    }
+
+    #[tokio::test]
+    async fn slash_new_unknown_agent_errors_without_creating() {
+        let (mut app, alpha) = new_direct_app();
+        let created_detail = detail_for(&summary(alpha.id, "Créé"));
+        let (client, server) = start_mock(new_direct_mock(created_detail)).await;
+        execute_slash_command(&mut app, "/new inconnu", &client).await;
+        assert!(
+            app.status.contains("Agent inconnu : inconnu"),
+            "{}",
+            app.status
+        );
+        assert!(
+            app.status.contains("orchestrator"),
+            "ids disponibles attendus : {}",
+            app.status
+        );
+        assert_eq!(server.count("thread.create"), 0);
+        assert_eq!(app.overlay, Overlay::None);
+    }
+
+    #[tokio::test]
+    async fn slash_new_choisir_opens_form_and_requests_catalog() {
+        let (mut app, alpha) = new_direct_app();
+        let created_detail = detail_for(&summary(alpha.id, "Créé"));
+        let (client, server) = start_mock(new_direct_mock(created_detail)).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CatalogFetch>();
+        app.catalog_tx = Some(tx);
+        execute_slash_command(&mut app, "/new --choisir", &client).await;
+        assert_eq!(app.overlay, Overlay::NewThread);
+        assert_eq!(server.count("thread.create"), 0);
+        let fetch = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("catalogue attendu")
+            .expect("catalogue");
+        assert_eq!(fetch.target, CatalogTarget::NewThread);
+        assert!(fetch.result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn palette_new_thread_form_opens_form() {
+        let (mut app, alpha) = new_direct_app();
+        let created_detail = detail_for(&summary(alpha.id, "Créé"));
+        let (client, server) = start_mock(new_direct_mock(created_detail)).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CatalogFetch>();
+        app.catalog_tx = Some(tx);
+        execute_command(&mut app, "new-thread-form", &client).await;
+        assert_eq!(app.overlay, Overlay::NewThread);
+        assert_eq!(server.count("thread.create"), 0);
+        let fetch = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("catalogue attendu")
+            .expect("catalogue");
+        assert_eq!(fetch.target, CatalogTarget::NewThread);
+    }
+
+    #[tokio::test]
+    async fn slash_new_agent_choisir_preselects_agent_in_form() {
+        let (mut app, alpha) = new_direct_app();
+        let created_detail = detail_for(&summary(alpha.id, "Créé"));
+        let (client, server) = start_mock(new_direct_mock(created_detail)).await;
+        execute_slash_command(&mut app, "/new explorer --choisir", &client).await;
+        assert_eq!(app.overlay, Overlay::NewThread);
+        assert_eq!(app.new_thread.agent, 1, "explorer présélectionné");
+        assert_eq!(app.new_thread.provider, 1, "provider de l'agent appliqué");
+        assert_eq!(server.count("thread.create"), 0);
+    }
+
+    #[tokio::test]
+    async fn slash_new_provider_unavailable_errors_without_creating() {
+        let (mut app, alpha) = new_direct_app();
+        app.providers[0].available = false;
+        let created_detail = detail_for(&summary(alpha.id, "Créé"));
+        let (client, server) = start_mock(new_direct_mock(created_detail)).await;
+        execute_slash_command(&mut app, "/new", &client).await;
+        assert!(
+            app.status.contains("Provider fake indisponible"),
+            "{}",
+            app.status
+        );
+        assert_eq!(server.count("thread.create"), 0);
+    }
+
+    #[tokio::test]
+    async fn slash_new_without_provider_errors() {
+        let (mut app, alpha) = new_direct_app();
+        app.providers.clear();
+        let created_detail = detail_for(&summary(alpha.id, "Créé"));
+        let (client, server) = start_mock(new_direct_mock(created_detail)).await;
+        execute_slash_command(&mut app, "/new", &client).await;
+        assert!(
+            app.status.contains("Aucun provider actif : lancez /setup"),
+            "{}",
+            app.status
+        );
+        assert_eq!(server.count("thread.create"), 0);
+    }
+
+    #[tokio::test]
+    async fn slash_new_without_project_defers_creation_after_add_project() {
+        let (mut app, _alpha) = new_direct_app();
+        app.projects.clear();
+        app.current_project_id = None;
+        let (client, server) = start_mock(Arc::new(|_m, _p| Ok(Value::Null))).await;
+        execute_slash_command(&mut app, "/new explorer", &client).await;
+        assert_eq!(app.overlay, Overlay::AddProject);
+        assert_eq!(
+            app.pending_new_thread,
+            Some(crate::state::PendingNewThread::Direct(Some(
+                "explorer".to_owned()
+            )))
+        );
+        assert_eq!(server.count("thread.create"), 0);
+    }
+
+    #[tokio::test]
+    async fn palette_new_thread_creates_directly() {
+        let (mut app, alpha) = new_direct_app();
+        let created_detail = detail_for(&summary(alpha.id, "Créé"));
+        let (client, server) = start_mock(new_direct_mock(created_detail)).await;
+        execute_command(&mut app, "new-thread", &client).await;
+        assert_eq!(app.overlay, Overlay::None);
+        let params = server.last_params("thread.create").unwrap();
+        assert_eq!(params["agentId"], "orchestrator");
     }
 }

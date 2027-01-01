@@ -88,6 +88,7 @@ plan et décisions dans [docs/TODO_OPTIMIZATIONS.md](docs/TODO_OPTIMIZATIONS.md)
 
 ## État / limites connues
 
+- Version 0.4.6 : création directe de thread par `Ctrl+N`/`/new [agent]` avec `orchestrator` et les défauts configurés (provider, modèle/variant via le catalogue `provider.models` avec repli statique, mode, worktree), formulaire conservé via `/new --choisir`/palette, et changement d'agent cyclique par `Maj+Tab` avec ses provider/modèle/variant/mode configurés — voir CHANGELOG.md.
 - Version 0.4.5 : optimisations de performance et de mémoire (requêtes SQL ciblées, rendu TUI fenêtré, `ThreadState` allégé, trames WS pré-sérialisées) et refactor de maintenabilité (config unifiée, descripteurs providers, découpages de modules, erreurs partagées) — voir CHANGELOG.md et docs/PERF_BASELINE.md.
 - Version `0.4.4` : autocomplétion des mentions `@fichier` dans le composer de la TUI (menu filtré des fichiers du workspace, `Tab`/`Entrée` pour insérer `@chemin/relatif`, `Échap` pour fermer).
 - Version `0.4.3` : références de fichiers cliquables dans le transcript (`Ctrl+clic gauche` → panneau Fichiers), option `instructions_file` pour les agents spécialisés et correctif compte Desktop DeepSeek Harness (auto-patch `deepseek-account`).

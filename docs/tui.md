@@ -37,8 +37,9 @@ caractère revient en édition.
 | `Échap` | En édition → navigation · En navigation → effacer le statut / fermer overlay |
 | `F4` puis `↑` / `↓`, `Entrée` | Choisir un thread dans la liste puis ouvrir le composer (`Ctrl+K` permet aussi de chercher un thread) |
 | Souris | Clic sur un thread pour l'ouvrir, clic sur une zone pour lui donner le focus, glisser dans le transcript ou le composer pour sélectionner et copier du texte, molette pour défiler le transcript ou la liste des threads. Panneaux Diff, Fichiers et Activité : clic sur un fichier, le périmètre de diff, une entrée ou un onglet de filtre ; molette pour défiler le diff / le fichier ouvert ou déplacer la sélection ; `Ctrl+clic gauche` sur une référence de fichier du transcript (lien Markdown, code inline ou chemin nu) ouvre ce fichier dans le panneau Fichiers |
-| `Ctrl+N` | Nouveau thread (projet courant par défaut, agent spécialisé, provider, modèle, variant, mode ReadOnly/AutoAcceptEdits/Auto/FullAccess selon le provider, worktree si dépôt Git) ; l'agent préremplit provider/modèle/variant/mode selon sa configuration |
-| `Ctrl+P` | Ajouter un projet (chemin d'un dépôt Git ou d'un répertoire local), depuis la TUI principale ou `Ctrl+N` |
+| `Ctrl+N` | Nouveau thread créé immédiatement (sans formulaire) dans le projet courant, avec l'agent `orchestrator` et les défauts des Paramètres (provider, modèle, variant, mode ReadOnly/AutoAcceptEdits/Auto/FullAccess selon le provider, worktree si dépôt Git), surchargés par la configuration de l'agent ; pour choisir agent/modèle/worktree, utilisez `/new --choisir` ou la commande palette « Nouveau thread (choisir agent / modèle / worktree) », puis modifiez ensuite avec `/model` (`Ctrl+M`) |
+| `Maj+Tab` | Passer le thread courant à l'agent suivant (cyclique), en appliquant le provider/modèle/variant/mode configurés pour cet agent (redéfinissable via `nextAgent` dans `keybindings.toml`) |
+| `Ctrl+P` | Ajouter un projet (chemin d'un dépôt Git ou d'un répertoire local), depuis la TUI principale ; si aucun projet n'existe encore après un `Ctrl+N` ou un `/new`, la création demandée (directe ou formulaire) reprend après l'ajout |
 | `Ctrl+E` | Changer de projet courant (sélecteur de projets) |
 | `r` | Recharger projets, providers et threads (navigation) |
 | `PgUp` / `PgDn` / `Home` / `End` | Défiler le transcript / reprendre le suivi du flux (navigation) |
@@ -67,8 +68,12 @@ commande est suivie d'un argument (espace) ou avec `Échap`.
 Le menu fusionne trois sources (dédoublonnées, priorité built-in > template >
 provider) :
 
-- les commandes intégrées (`/help`, `/diff`, `/model`, `/setup` (alias `/config`),
-  `/export [md|json]`, `/exit`, …) ;
+- les commandes intégrées (`/help`, `/new [agent] | --choisir`, `/diff`, `/model`,
+  `/setup` (alias `/config`), `/export [md|json]`, `/exit`, …) : `/new` crée
+  immédiatement un thread avec l'agent `orchestrator` (ou l'agent nommé, id exact,
+  avec ses surcharges provider/modèle/variant/mode résolues via le catalogue du
+  provider), tandis que `/new --choisir` (éventuellement précédé d'un agent
+  présélectionné) ouvre le formulaire de choix agent/modèle/worktree ;
 - les **templates Markdown** de `~/.config/rucher/commands/*.md` (suffixe
   `· template`, voir [docs/config.md](config.md#tui-keybindings-thème-et-templates)) :
   l'argument est substitué dans `$ARGUMENTS` / `$1..$9` puis le prompt est envoyé ;
@@ -261,14 +266,20 @@ La TUI couvre le cœur du pilotage d'agents :
 - **Palette `Ctrl+K`** (commandes, projets, threads du projet courant) et **recherche
   globale `Ctrl+F`** dans tous les projets (threads, branches, projets, messages via
   `thread.search` sans `projectId`, bascule de projet à l'ouverture d'un résultat).
+  Pour les nouveaux threads, la palette propose « Nouveau thread » (création directe
+  avec l'agent par défaut, comme `Ctrl+N`) et « Nouveau thread (choisir agent /
+  modèle / worktree) » (formulaire) ; changez ensuite le modèle avec `/model` ou
+  `Ctrl+M`.
 - **Panneaux/onglets** (`F2`/`F3`, `F7`) : Diff, Fichiers, Activité, Terminal serveur,
   Sous-agents, Checkpoints, Paramètres.
 - **Contrôle du thread** : `Ctrl+M` change agent/provider/modèle/variant/mode à chaud
-  (`thread.update`, handoff texte borné si changement de provider) ; `Ctrl+Q` gère la file
+  (`thread.update`, handoff texte borné si changement de provider) ; `Maj+Tab` passe à
+  l'agent suivant en appliquant ses défauts configurés ; `Ctrl+Q` gère la file
   (éditer, supprimer, promouvoir) ; `Ctrl+O` fork/rewind/citation de message ; rollback par
   checkpoint depuis le panneau Checkpoints.
 - **Composer** : rappel du prompt (`↑` vide), stash (`Ctrl+S`), slash commands avec menu
-  overlay filtrant en direct au-dessus du composer (`/help`, `/new`, `/projet`, `/diff`,
+  overlay filtrant en direct au-dessus du composer (`/help`, `/new [agent]` (création
+  directe) ou `/new --choisir` (formulaire), `/projet`, `/diff`,
   `/files`, `/activity`, `/terminal`, `/settings`, `/setup` (alias `/config`), `/model`, `/mode`, `/stop`, `/queue`,
   `/fork`, `/rewind`, `/rollback`, `/search <q>`, `/export [md|json]`, `/exit` (alias
   `/quit`), etc.), templates
@@ -302,9 +313,12 @@ La TUI couvre le cœur du pilotage d'agents :
 | Touche | Action |
 |---|---|
 | `Ctrl+K` / `Ctrl+F` | Palette de commandes / recherche globale (tous projets) |
-| `Ctrl+N` | Nouveau thread (défauts des Paramètres appliqués, agent spécialisé sélectionnable) |
+| `Ctrl+N` | Nouveau thread créé directement (défauts des Paramètres + surcharges de l'agent `orchestrator`) ; `/new --choisir` ou la palette dédiée ouvrent le formulaire, `/model` (`Ctrl+M`) modifie ensuite |
+| `/new [agent]` | Créer un thread directement, avec l'agent nommé (id exact) ou `orchestrator` par défaut |
+| `/new --choisir` | Ouvrir le formulaire de nouveau thread (agent éventuel présélectionné) |
 | `Ctrl+E` | Changer de projet courant |
 | `Ctrl+M` | Modifier agent / provider / modèle / variant / mode du thread |
+| `Maj+Tab` | Passer à l'agent suivant (applique son provider/modèle/variant/mode configurés) |
 | `Ctrl+Q` | File de messages (éditer / supprimer / promouvoir) |
 | `Ctrl+O` | Actions sur les messages (fork, rewind, citer, copier) |
 | `Ctrl+Y` | Copier le texte du composer |

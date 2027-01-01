@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.6 - 2027-01-01 - Nouveau thread direct et changement d'agent par Maj+Tab
+
+- **TUI — nouveau thread direct** : `Ctrl+N`, `/new` et la commande palette
+  « Nouveau thread » créent immédiatement le thread (sans formulaire) dans le
+  projet courant avec l'agent `orchestrator` et les défauts des Paramètres
+  surchargés par la configuration de l'agent (provider, modèle/variant résolus
+  via le catalogue `provider.models`, mode, worktree ; repli sur les modèles
+  statiques si le catalogue échoue) ; validation provider indisponible / aucun
+  provider ; si aucun projet, l'ajout de projet s'ouvre puis la création
+  reprend automatiquement.
+- **TUI — `/new` avec agent** : `/new <agent>` crée directement avec l'agent
+  nommé (id exact), avec ses surcharges provider/modèle/variant/mode ; agent
+  inconnu → erreur explicite listant les agents disponibles.
+- **TUI — formulaire en option** : `/new --choisir` (agent éventuellement
+  présélectionné, ex. `/new explorer --choisir`) ou commande palette
+  « Nouveau thread (choisir agent / modèle / worktree) » conservent le
+  formulaire complet (agent, provider, modèle, variant, mode,
+  worktree/réutilisation de worktree).
+- **TUI — `Maj+Tab` change d'agent** : dans la vue principale, `Maj+Tab`
+  (action keymap `nextAgent`, personnalisable dans `keybindings.toml`) passe
+  le thread courant à l'agent suivant (cyclique ; premier agent si le thread
+  n'en a pas), en appliquant son provider/modèle/variant/mode configurés
+  (`thread.update`, catalogue `provider.models` résolu avec repli statique) ;
+  provider/modèle/variant/mode courants conservés quand l'agent ne les
+  surcharge pas ; erreurs explicites sans mutation en cas d'échec.
+- Docs : `docs/tui.md` et `docs/config.md` mis à jour.
+
 ## 0.4.5 - 2027-01-01 - Optimisations, performances et maintenabilité
 
 Mise en œuvre des Étapes 0 à 5 de `docs/TODO_OPTIMIZATIONS.md` (mesures dans

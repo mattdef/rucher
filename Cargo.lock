@@ -2678,7 +2678,7 @@ dependencies = [
 
 [[package]]
 name = "rucher"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "clap",
  "clap_complete",
@@ -2701,7 +2701,7 @@ dependencies = [
 
 [[package]]
 name = "rucher-client"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "futures-util",
  "rucher-protocol",
@@ -2714,7 +2714,7 @@ dependencies = [
 
 [[package]]
 name = "rucher-core"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "criterion",
  "rucher-protocol",
@@ -2725,7 +2725,7 @@ dependencies = [
 
 [[package]]
 name = "rucher-protocol"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "directories",
  "insta",
@@ -2738,7 +2738,7 @@ dependencies = [
 
 [[package]]
 name = "rucher-providers"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -2755,7 +2755,7 @@ dependencies = [
 
 [[package]]
 name = "rucher-server"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2787,7 +2787,7 @@ dependencies = [
 
 [[package]]
 name = "rucher-store"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "criterion",
  "directories",
@@ -2803,7 +2803,7 @@ dependencies = [
 
 [[package]]
 name = "rucher-tui"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -2830,7 +2830,7 @@ dependencies = [
 
 [[package]]
 name = "rucher-vcs"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "rucher-protocol",
  "tempfile",

@@ -86,6 +86,57 @@ pub(super) fn request_catalog(app: &mut App, client: &Client, target: CatalogTar
     });
 }
 
+/// Applique un catalogue de modèles fraîchement chargé au brouillon de
+/// nouveau thread : préservation du modèle/variant courants quand ils
+/// existent dans le catalogue, puis surcharges modèle/variant de l'agent
+/// sélectionné (mêmes règles pour le formulaire et la création directe).
+pub(super) fn apply_new_thread_catalog(app: &mut App, models: Vec<ModelInfo>) {
+    let previous_model_id = app
+        .models_for_provider()
+        .get(app.new_thread.model)
+        .map(|model| model.id.clone());
+    let previous_variant_id = app.selected_model_variant();
+    app.new_thread_models = models;
+    let models = &app.new_thread_models;
+    app.new_thread.model = previous_model_id
+        .and_then(|id| models.iter().position(|model| model.id == id))
+        .unwrap_or(0);
+    let choices = app.variant_choices();
+    app.new_thread.variant = previous_variant_id
+        .and_then(|id| {
+            choices
+                .iter()
+                .position(|(candidate, _)| candidate.as_deref() == Some(id.as_str()))
+        })
+        .unwrap_or(0);
+    // Modèle/variant configurés de l'agent sélectionné (si présents dans le
+    // catalogue chargé) priment sur la préservation ci-dessus. Le mode n'est
+    // jamais touché ici.
+    if let Some(agent) = app.agents.get(app.new_thread.agent).cloned() {
+        let mut model_changed = false;
+        if let Some(model_id) = agent.model_id.as_deref()
+            && let Some(index) = app
+                .new_thread_models
+                .iter()
+                .position(|model| model.id == model_id)
+        {
+            model_changed = index != app.new_thread.model;
+            app.new_thread.model = index;
+        }
+        let agent_variant = agent.model_variant.as_deref().and_then(|variant| {
+            let choices = app.variant_choices();
+            choices
+                .iter()
+                .position(|(candidate, _)| candidate.as_deref() == Some(variant))
+        });
+        match agent_variant {
+            Some(index) => app.new_thread.variant = index,
+            None if model_changed => app.new_thread.variant = 0,
+            None => {}
+        }
+    }
+}
+
 pub(super) fn apply_catalog(app: &mut App, fetch: CatalogFetch) {
     // Cible `/setup` : résultat stocké dans l'état de l'overlay, sans toast
     // (la saisie libre reste possible en cas d'échec).
@@ -122,50 +173,7 @@ pub(super) fn apply_catalog(app: &mut App, fetch: CatalogFetch) {
             match fetch.result {
                 Ok(models) if !models.is_empty() => {
                     app.new_thread.catalog_error = None;
-                    let previous_model_id = app
-                        .models_for_provider()
-                        .get(app.new_thread.model)
-                        .map(|model| model.id.clone());
-                    let previous_variant_id = app.selected_model_variant();
-                    app.new_thread_models = models;
-                    let models = &app.new_thread_models;
-                    app.new_thread.model = previous_model_id
-                        .and_then(|id| models.iter().position(|model| model.id == id))
-                        .unwrap_or(0);
-                    let choices = app.variant_choices();
-                    app.new_thread.variant = previous_variant_id
-                        .and_then(|id| {
-                            choices.iter().position(|(candidate, _)| {
-                                candidate.as_deref() == Some(id.as_str())
-                            })
-                        })
-                        .unwrap_or(0);
-                    // Modèle/variant configurés de l'agent sélectionné (si
-                    // présents dans le catalogue chargé) priment sur la
-                    // préservation ci-dessus. Le mode n'est jamais touché ici.
-                    if let Some(agent) = app.agents.get(app.new_thread.agent).cloned() {
-                        let mut model_changed = false;
-                        if let Some(model_id) = agent.model_id.as_deref()
-                            && let Some(index) = app
-                                .new_thread_models
-                                .iter()
-                                .position(|model| model.id == model_id)
-                        {
-                            model_changed = index != app.new_thread.model;
-                            app.new_thread.model = index;
-                        }
-                        let agent_variant = agent.model_variant.as_deref().and_then(|variant| {
-                            let choices = app.variant_choices();
-                            choices
-                                .iter()
-                                .position(|(candidate, _)| candidate.as_deref() == Some(variant))
-                        });
-                        match agent_variant {
-                            Some(index) => app.new_thread.variant = index,
-                            None if model_changed => app.new_thread.variant = 0,
-                            None => {}
-                        }
-                    }
+                    apply_new_thread_catalog(app, models);
                 }
                 Ok(_) => {
                     let message =

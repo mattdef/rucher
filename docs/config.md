@@ -848,8 +848,14 @@ instructions = "Expert Rust : explique les choix d'ownership et propose des test
 ### Résolution provider/modèle/mode
 
 - **Thread racine** : le provider, le modèle, le variant et le mode sont ceux du thread.
-  La TUI préremplit provider/modèle/variant/mode depuis la configuration de l'agent à la
-  création d'un nouveau thread ; le thread reste ensuite librement modifiable (`Ctrl+M`).
+  `Ctrl+N`, `/new` et la commande palette « Nouveau thread » créent immédiatement le
+  thread avec l'agent `orchestrator` (ou l'agent nommé par `/new <agent>`), en
+  préremplissant provider/modèle/variant/mode depuis les défauts des Paramètres
+  surchargés par la configuration de l'agent (modèle/variant résolus via le catalogue
+  du provider). Le formulaire de choix reste disponible via `/new --choisir` ou la
+  commande palette « Nouveau thread (choisir agent / modèle / worktree) » ; le thread
+  reste ensuite librement modifiable avec `/model` ou `Ctrl+M`, et `Maj+Tab` passe à
+  l'agent suivant en appliquant ses défauts configurés (provider/modèle/variant/mode).
 - **Sous-agents délégués** : les surcharges de l'agent s'appliquent, sinon héritage du
   parent. Si l'agent impose un autre provider sans modèle, le **premier modèle du provider
   cible** est utilisé (jamais celui du parent) ; le variant du parent n'est hérité que si

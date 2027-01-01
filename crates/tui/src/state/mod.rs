@@ -23,7 +23,7 @@ pub use panels::{
     next_diff_scope,
 };
 pub use setup::{SetupEditor, SetupState, SetupTab};
-pub use thread::{NewThreadState, QueueState, ThreadSettingsState};
+pub use thread::{NewThreadState, PendingNewThread, QueueState, ThreadSettingsState};
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -96,7 +96,9 @@ pub struct App {
     /// Fichiers du workspace du thread courant, chargés pour les mentions `@`.
     pub(crate) mention_files: MentionFilesState,
     pub(crate) new_project_path: String,
-    pub(crate) open_new_thread_after_project: bool,
+    /// Nouveau thread demandé alors qu'aucun projet n'existe encore : à
+    /// reprendre (création directe ou formulaire) après l'ajout du projet.
+    pub(crate) pending_new_thread: Option<PendingNewThread>,
     pub(crate) transcript: TranscriptState,
     pub(crate) diff: DiffState,
     pub(crate) activity: ActivityState,
@@ -178,7 +180,7 @@ impl App {
             composer: ComposerState::default(),
             mention_files: MentionFilesState::default(),
             new_project_path: String::new(),
-            open_new_thread_after_project: false,
+            pending_new_thread: None,
             transcript: TranscriptState {
                 follow: true,
                 ..Default::default()

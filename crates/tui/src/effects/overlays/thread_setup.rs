@@ -5,15 +5,20 @@ pub(super) async fn handle_add_project_key(app: &mut App, key: KeyEvent, client:
     match key.code {
         KeyCode::Esc => {
             app.new_project_path.clear();
-            if app.open_new_thread_after_project
+            // Mode formulaire en attente : comportement historique (rouvrir
+            // le formulaire si un projet et un provider sont disponibles).
+            // Mode direct (ou aucun) : fermer sans rien créer.
+            let pending = app.pending_new_thread.take();
+            if matches!(pending, Some(PendingNewThread::Form(_)))
                 && !app.projects.is_empty()
                 && !app.providers.is_empty()
             {
-                open_new_thread_with_project(app, client, None);
+                if let Some(PendingNewThread::Form(agent_id)) = pending {
+                    open_new_thread_form_with_project(app, client, None, agent_id.as_deref());
+                }
             } else {
                 app.overlay = Overlay::None;
             }
-            app.open_new_thread_after_project = false;
         }
         KeyCode::Enter => {
             let path = app.new_project_path.trim().to_owned();
@@ -34,15 +39,38 @@ pub(super) async fn handle_add_project_key(app: &mut App, key: KeyEvent, client:
                             App::project_kind(&project),
                             project.name
                         ));
-                        if !app.providers.is_empty() {
-                            open_new_thread_with_project(app, client, Some(index));
-                        } else {
+                        let pending = app.pending_new_thread.take();
+                        if app.providers.is_empty() {
                             app.overlay = Overlay::None;
                             app.error(
                                 "Aucun provider actif : lancez /setup pour configurer les providers",
                             );
+                        } else {
+                            match pending {
+                                Some(PendingNewThread::Direct(agent_id)) => {
+                                    create_new_thread_direct_for_project(
+                                        app,
+                                        client,
+                                        agent_id,
+                                        Some(index),
+                                    )
+                                    .await;
+                                }
+                                Some(PendingNewThread::Form(agent_id)) => {
+                                    open_new_thread_form_with_project(
+                                        app,
+                                        client,
+                                        Some(index),
+                                        agent_id.as_deref(),
+                                    );
+                                }
+                                // Ajout de projet autonome (Ctrl+P, palette) :
+                                // comportement historique, ouvrir le formulaire.
+                                None => {
+                                    open_new_thread_with_project(app, client, Some(index));
+                                }
+                            }
                         }
-                        app.open_new_thread_after_project = false;
                     }
                     Err(err) => app.error(format!("Réponse projet invalide: {err}")),
                 },
@@ -91,25 +119,7 @@ pub(super) async fn handle_new_thread_key(app: &mut App, key: KeyEvent, client: 
                     let next = ((app.new_thread.agent as isize + delta).rem_euclid(count)) as usize;
                     if next != app.new_thread.agent {
                         app.new_thread.agent = next;
-                        if let Some(agent) = app.agents.get(next).cloned() {
-                            if let Some(provider_id) = agent.provider_id.as_deref()
-                                && let Some(index) = app
-                                    .providers
-                                    .iter()
-                                    .position(|provider| provider.id == provider_id)
-                            {
-                                app.new_thread.provider = index;
-                                app.new_thread_models.clear();
-                                app.new_thread.model = 0;
-                                app.new_thread.variant = 0;
-                            }
-                            if let Some(mode) = agent.runtime_mode {
-                                let modes = app.provider_modes(app.new_thread.provider);
-                                if modes.contains(&mode) {
-                                    app.new_thread.runtime_mode = mode;
-                                }
-                            }
-                        }
+                        apply_new_thread_agent_overrides(app);
                         // Toujours recharger le catalogue : `apply_catalog`
                         // appliquera modèle/variant configurés de l'agent.
                         request_catalog(app, client, CatalogTarget::NewThread);
@@ -169,91 +179,7 @@ pub(super) async fn handle_new_thread_key(app: &mut App, key: KeyEvent, client: 
             }
         }
         KeyCode::Enter => {
-            let Some(project) = app.projects.get(app.new_thread.project).cloned() else {
-                app.error("Aucun projet");
-                return;
-            };
-            let Some(provider) = app.providers.get(app.new_thread.provider).cloned() else {
-                app.error("Aucun provider");
-                return;
-            };
-            if !provider.available {
-                app.error(format!("Provider {} indisponible", provider.id));
-                return;
-            }
-            let models = app.models_for_provider();
-            let model_id = models
-                .get(app.new_thread.model)
-                .map(|model| model.id.clone())
-                .unwrap_or_else(|| provider.id.clone());
-            let model_variant = app.selected_model_variant();
-            let reuse_worktree_path = if app.new_thread.reuse_worktree && project.is_git {
-                app.detail
-                    .as_ref()
-                    .and_then(|detail| detail.summary.worktree.as_ref())
-                    .filter(|_| {
-                        app.detail
-                            .as_ref()
-                            .is_some_and(|detail| detail.summary.project_id == project.id)
-                    })
-                    .map(|worktree| worktree.path.clone())
-            } else {
-                None
-            };
-            let params = ThreadCreateParams {
-                project_id: project.id,
-                title: None,
-                provider_id: provider.id,
-                model_id,
-                model_variant,
-                agent_id: app
-                    .agents
-                    .get(app.new_thread.agent)
-                    .map(|agent| agent.id.clone()),
-                runtime_mode: app.new_thread.runtime_mode,
-                use_worktree: app.new_thread.worktree && project.is_git,
-                reuse_worktree_path,
-            };
-            match call_with_params(app, client, Method::ThreadCreate, &params).await {
-                Ok(value) => match serde_json::from_value::<ThreadDetail>(value) {
-                    Ok(detail) => {
-                        if app.current_project_id == Some(project.id) {
-                            app.threads.push(detail.summary.clone());
-                            app.selected = app.threads.len() - 1;
-                            app.detail = Some(detail);
-                            app.queue_state.turns.clear();
-                            app.activity.entries.clear();
-                        } else {
-                            let threads = match fetch_project_threads(client, Some(project.id))
-                                .await
-                            {
-                                Ok(mut threads) => {
-                                    if !threads.iter().any(|thread| thread.id == detail.summary.id)
-                                    {
-                                        threads.insert(0, detail.summary.clone());
-                                    }
-                                    threads
-                                }
-                                Err(_) => vec![detail.summary.clone()],
-                            };
-                            adopt_project_threads(
-                                app,
-                                project.id,
-                                threads,
-                                Some(detail.summary.id),
-                            );
-                            app.detail = Some(detail);
-                        }
-                        app.overlay = Overlay::None;
-                        app.composer.clear();
-                        app.composer.chips.clear();
-                        app.focus = Focus::Composer;
-                        app.success("Thread créé");
-                    }
-                    Err(err) => app.error(format!("Réponse invalide: {err}")),
-                },
-                Err(err) => app.error(format!("Création échouée: {err}")),
-            }
+            submit_new_thread(app, client).await;
         }
         _ => {}
     }
@@ -380,6 +306,25 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::CONTROL)
     }
 
+    fn agent_info(
+        id: &str,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+        model_variant: Option<&str>,
+        runtime_mode: Option<RuntimeMode>,
+    ) -> rucher_protocol::AgentInfo {
+        rucher_protocol::AgentInfo {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            description: String::new(),
+            provider_id: provider_id.map(str::to_owned),
+            model_id: model_id.map(str::to_owned),
+            model_variant: model_variant.map(str::to_owned),
+            runtime_mode,
+            delegates: false,
+        }
+    }
+
     fn catalog_mock(detail: ThreadDetail) -> crate::effects::test_support::MockHandler {
         Arc::new(move |method, _params| match method {
             "provider.models" => Ok(serde_json::to_value(ProviderModelsResult {
@@ -400,7 +345,7 @@ mod tests {
         let (client, server) = start_mock(Arc::new(|_m, _p| Ok(Value::Null))).await;
         app.overlay = Overlay::AddProject;
         app.new_project_path = "D:\\x".to_owned();
-        app.open_new_thread_after_project = false;
+        app.pending_new_thread = None;
 
         handle_add_project_key(&mut app, key(KeyCode::Backspace), &client).await;
         assert_eq!(app.new_project_path, "D:\\");
@@ -425,10 +370,23 @@ mod tests {
         let (client, _server) = start_mock(Arc::new(|_m, _p| Ok(Value::Null))).await;
         app.providers = vec![provider("fake", true)];
         app.overlay = Overlay::AddProject;
-        app.open_new_thread_after_project = true;
+        app.pending_new_thread = Some(PendingNewThread::Form(None));
         handle_add_project_key(&mut app, key(KeyCode::Esc), &client).await;
         assert_eq!(app.overlay, Overlay::NewThread);
-        assert!(!app.open_new_thread_after_project);
+        assert!(app.pending_new_thread.is_none());
+    }
+
+    #[tokio::test]
+    async fn add_project_escape_with_pending_direct_new_thread_closes_without_creating() {
+        let (mut app, _alpha, _first, _second) = app_with_threads();
+        let (client, server) = start_mock(Arc::new(|_m, _p| Ok(Value::Null))).await;
+        app.providers = vec![provider("fake", true)];
+        app.overlay = Overlay::AddProject;
+        app.pending_new_thread = Some(PendingNewThread::Direct(None));
+        handle_add_project_key(&mut app, key(KeyCode::Esc), &client).await;
+        assert_eq!(app.overlay, Overlay::None);
+        assert!(app.pending_new_thread.is_none());
+        assert_eq!(server.count("thread.create"), 0);
     }
 
     #[tokio::test]
@@ -471,6 +429,70 @@ mod tests {
         handle_add_project_key(&mut app, key(KeyCode::Enter), &client).await;
         assert_eq!(app.overlay, Overlay::NewThread);
         assert_eq!(app.new_thread.project, app.projects.len() - 1);
+    }
+
+    #[tokio::test]
+    async fn add_project_success_with_pending_direct_creates_thread() {
+        let (mut app, _alpha, _first, _second) = app_with_threads();
+        let added = project("nouveau-projet", true);
+        let created_summary = summary(added.id, "Créé après ajout");
+        let created_detail = detail_for(&created_summary);
+        let added_for_mock = added.clone();
+        let project_id = added.id;
+        let (client, server) = start_mock(Arc::new(move |method, _p| match method {
+            "project.add" => Ok(serde_json::to_value(&added_for_mock).unwrap()),
+            "provider.models" => Ok(serde_json::to_value(ProviderModelsResult {
+                models: vec![ModelInfo::new("fake-fast", "Fake Fast")],
+            })
+            .unwrap()),
+            "thread.create" => Ok(serde_json::to_value(&created_detail).unwrap()),
+            "thread.list" => Ok(json!({ "threads": [] })),
+            other => Err(format!("méthode inattendue: {other}")),
+        }))
+        .await;
+        app.providers = vec![provider("fake", true)];
+        app.agents = vec![agent_info("orchestrator", Some("fake"), None, None, None)];
+        app.overlay = Overlay::AddProject;
+        app.new_project_path = added.path.clone();
+        app.pending_new_thread = Some(PendingNewThread::Direct(Some("orchestrator".to_owned())));
+        handle_add_project_key(&mut app, key(KeyCode::Enter), &client).await;
+        assert_eq!(app.overlay, Overlay::None);
+        assert!(app.pending_new_thread.is_none());
+        assert_eq!(server.count("thread.create"), 1);
+        let params = server.last_params("thread.create").unwrap();
+        assert_eq!(
+            params["projectId"],
+            serde_json::to_value(project_id).unwrap()
+        );
+        assert_eq!(params["agentId"], "orchestrator");
+        assert_eq!(app.detail.as_ref().unwrap().summary.id, created_summary.id);
+        assert_eq!(app.current_project_id, Some(project_id));
+        assert!(app.status.contains("Thread créé"), "{}", app.status);
+    }
+
+    #[tokio::test]
+    async fn add_project_success_with_pending_form_opens_form_with_agent() {
+        let (mut app, _alpha, _first, _second) = app_with_threads();
+        let added = project("nouveau-projet", true);
+        let added_for_mock = added.clone();
+        let (client, server) = start_mock(Arc::new(move |method, _p| match method {
+            "project.add" => Ok(serde_json::to_value(&added_for_mock).unwrap()),
+            other => Err(format!("méthode inattendue: {other}")),
+        }))
+        .await;
+        app.providers = vec![provider("fake", true)];
+        app.agents = vec![
+            agent_info("orchestrator", None, None, None, None),
+            agent_info("explorer", Some("fake"), None, None, None),
+        ];
+        app.overlay = Overlay::AddProject;
+        app.new_project_path = added.path.clone();
+        app.pending_new_thread = Some(PendingNewThread::Form(Some("explorer".to_owned())));
+        handle_add_project_key(&mut app, key(KeyCode::Enter), &client).await;
+        assert_eq!(app.overlay, Overlay::NewThread);
+        assert!(app.pending_new_thread.is_none());
+        assert_eq!(app.new_thread.agent, 1, "agent demandé présélectionné");
+        assert_eq!(server.count("thread.create"), 0);
     }
 
     // ---------- Nouveau thread ----------

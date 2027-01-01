@@ -7,6 +7,10 @@ use crate::state::{App, Focus, Overlay, PaletteCache, PaletteItem, PaletteItemKi
 /// Registre central des commandes (source de vérité pour la palette et l'aide).
 pub const COMMANDS: &[(&str, &str)] = &[
     ("new-thread", "Nouveau thread"),
+    (
+        "new-thread-form",
+        "Nouveau thread (choisir agent / modèle / worktree)",
+    ),
     ("add-project", "Ajouter un projet"),
     ("projects", "Changer de projet courant"),
     ("thread-settings", "Modifier modèle / mode / provider"),
@@ -73,6 +77,9 @@ pub enum SlashAction {
     Search,
     /// Export du thread courant, format passé en argument (`json` ou Markdown).
     Export,
+    /// Nouveau thread : création directe, ou formulaire selon l'argument
+    /// (`[agent]`, `--choisir`, les deux ou aucun).
+    NewThread,
 }
 
 /// Définition d'une commande slash reconnue dans le composer.
@@ -113,9 +120,9 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     slash(
         "new",
         &[],
-        None,
+        Some("[agent] | --choisir"),
         "Nouveau thread",
-        SlashAction::Command("new-thread"),
+        SlashAction::NewThread,
     ),
     slash(
         "projet",
@@ -542,6 +549,30 @@ pub fn find_provider_command<'a>(app: &'a App, name: &str) -> Option<&'a Provide
         .find(|command| normalize_slash_name(&command.name) == needle)
 }
 
+/// Argument analysé de `/new` : agent éventuel et ouverture du formulaire.
+/// L'agent n'est pas validé ici (fonction pure) : l'appelant vérifie son
+/// existence dans `app.agents` en mode direct.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NewThreadArgs {
+    pub agent: Option<String>,
+    pub form: bool,
+}
+
+/// Analyse l'argument de `/new` : `[agent]`, `--choisir`, les deux (dans un
+/// ordre quelconque) ou aucun. Le premier jeton hors `--choisir` est l'agent,
+/// les jetons supplémentaires sont ignorés.
+pub fn parse_new_thread_args(argument: &str) -> NewThreadArgs {
+    let mut args = NewThreadArgs::default();
+    for token in argument.split_whitespace() {
+        if token == "--choisir" {
+            args.form = true;
+        } else if args.agent.is_none() {
+            args.agent = Some(token.to_owned());
+        }
+    }
+    args
+}
+
 /// Retrouve une commande slash par son nom ou un alias (avec ou sans `/`).
 pub fn find_slash_command(name: &str) -> Option<&'static SlashCommand> {
     let needle = name.trim().trim_start_matches('/').to_lowercase();
@@ -746,4 +777,62 @@ pub fn fuzzy_match(haystack: &str, needle: &str) -> bool {
     needle
         .chars()
         .all(|needle_char| chars.any(|candidate| candidate.eq_ignore_ascii_case(&needle_char)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_thread_args_parsing_covers_all_forms() {
+        assert_eq!(
+            parse_new_thread_args(""),
+            NewThreadArgs {
+                agent: None,
+                form: false
+            },
+            "vide : création directe avec l'agent par défaut"
+        );
+        assert_eq!(
+            parse_new_thread_args("  explorer  "),
+            NewThreadArgs {
+                agent: Some("explorer".to_owned()),
+                form: false
+            },
+            "agent seul : création directe avec cet agent"
+        );
+        assert_eq!(
+            parse_new_thread_args("--choisir"),
+            NewThreadArgs {
+                agent: None,
+                form: true
+            },
+            "--choisir seul : formulaire"
+        );
+        assert_eq!(
+            parse_new_thread_args("explorer --choisir"),
+            NewThreadArgs {
+                agent: Some("explorer".to_owned()),
+                form: true
+            },
+            "agent + --choisir"
+        );
+        assert_eq!(
+            parse_new_thread_args("--choisir explorer"),
+            NewThreadArgs {
+                agent: Some("explorer".to_owned()),
+                form: true
+            },
+            "--choisir avant l'agent"
+        );
+        // L'agent inconnu est analysé tel quel : c'est la validation contre
+        // `app.agents` (mode direct) qui le rejette, pas le parsing.
+        assert_eq!(
+            parse_new_thread_args("inconnu"),
+            NewThreadArgs {
+                agent: Some("inconnu".to_owned()),
+                form: false
+            }
+        );
+    }
 }

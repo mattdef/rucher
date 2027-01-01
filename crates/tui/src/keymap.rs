@@ -20,6 +20,7 @@ pub enum Action {
     FocusComposer,
     FocusPanel,
     ThreadSettings,
+    NextAgent,
     Queue,
     MessageActions,
     Fork,
@@ -86,6 +87,7 @@ impl Action {
             Self::FocusComposer => "focusComposer",
             Self::FocusPanel => "focusPanel",
             Self::ThreadSettings => "threadSettings",
+            Self::NextAgent => "nextAgent",
             Self::Queue => "queue",
             Self::MessageActions => "messageActions",
             Self::Fork => "fork",
@@ -159,6 +161,7 @@ pub const ALL_ACTIONS: &[Action] = &[
     Action::FocusComposer,
     Action::FocusPanel,
     Action::ThreadSettings,
+    Action::NextAgent,
     Action::Queue,
     Action::MessageActions,
     Action::Fork,
@@ -238,6 +241,7 @@ impl Keymap {
             (Action::FocusComposer, "f6"),
             (Action::FocusPanel, "f7"),
             (Action::ThreadSettings, "ctrl+m"),
+            (Action::NextAgent, "backtab"),
             (Action::Queue, "ctrl+q"),
             (Action::MessageActions, "ctrl+o"),
             (Action::Fork, "ctrl+b"),
@@ -365,7 +369,12 @@ pub fn key_chord(key: KeyEvent) -> String {
     if key.modifiers.contains(KeyModifiers::ALT) {
         parts.push("alt".to_owned());
     }
-    if key.modifiers.contains(KeyModifiers::SHIFT) && !matches!(key.code, KeyCode::Char(_)) {
+    // `BackTab` arrive souvent avec SHIFT (Maj+Tab réel) : ne pas ajouter le
+    // préfixe, sinon le chord vaudrait "shift+backtab" et ne matcherait pas
+    // le binding par défaut "backtab".
+    if key.modifiers.contains(KeyModifiers::SHIFT)
+        && !matches!(key.code, KeyCode::Char(_) | KeyCode::BackTab)
+    {
         parts.push("shift".to_owned());
     }
     let code = match key.code {
@@ -394,11 +403,20 @@ pub fn key_chord(key: KeyEvent) -> String {
 }
 
 fn normalize_chord(chord: &str) -> String {
-    chord
+    let mut parts: Vec<String> = chord
         .split('+')
         .map(|part| part.trim().to_lowercase())
-        .collect::<Vec<_>>()
-        .join("+")
+        .collect();
+    // Maj+Tab peut s'écrire "shift+tab" ou "shift+backtab" dans
+    // keybindings.toml : normaliser vers "backtab" (le chord produit par
+    // `key_chord` pour `KeyCode::BackTab`, avec ou sans SHIFT).
+    if parts.as_slice() == ["shift", "tab"] {
+        return "backtab".to_owned();
+    }
+    if parts.last().is_some_and(|last| last == "backtab") {
+        parts.retain(|part| part != "shift");
+    }
+    parts.join("+")
 }
 
 /// Formate un accord pour l'affichage (`ctrl+k` -> `Ctrl+K`, `shift+enter` -> `Maj+Entrée`).
@@ -453,6 +471,7 @@ pub fn action_label(action: Action) -> &'static str {
         Action::FocusComposer => "Focus sur le composer",
         Action::FocusPanel => "Focus sur le panneau latéral",
         Action::ThreadSettings => "Paramètres du thread (modèle / mode)",
+        Action::NextAgent => "Agent suivant (Maj+Tab)",
         Action::Queue => "File de messages",
         Action::MessageActions => "Actions sur les messages",
         Action::Fork => "Forker le thread",
@@ -643,6 +662,44 @@ mod tests {
             Action::PasteImage,
             KeyEvent::new(KeyCode::Char('v'), other_modifiers)
         ));
+    }
+
+    #[test]
+    fn next_agent_defaults_to_backtab_with_or_without_shift() {
+        assert_eq!(Action::NextAgent.name(), "nextAgent");
+        assert_eq!(Action::from_name("nextAgent"), Some(Action::NextAgent));
+        assert_eq!(
+            ALL_ACTIONS
+                .iter()
+                .filter(|a| **a == Action::NextAgent)
+                .count(),
+            1
+        );
+        let keymap = Keymap::load_default();
+        assert_eq!(keymap.chord(Action::NextAgent), "backtab");
+        // Maj+Tab réel : BackTab avec SHIFT ; certains terminaux l'envoient sans.
+        assert!(keymap.matches(
+            Action::NextAgent,
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)
+        ));
+        assert!(keymap.matches(
+            Action::NextAgent,
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE)
+        ));
+        assert_eq!(
+            key_chord(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
+            "backtab"
+        );
+        assert_eq!(
+            key_chord(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE)),
+            "backtab"
+        );
+        // Remaps utilisateur "shift+tab" / "shift+backtab" normalisés.
+        assert_eq!(normalize_chord("shift+tab"), "backtab");
+        assert_eq!(normalize_chord("shift+backtab"), "backtab");
+        assert_eq!(normalize_chord(" Shift + BackTab "), "backtab");
+        assert_eq!(normalize_chord("ctrl+shift+backtab"), "ctrl+backtab");
+        assert_eq!(display_chord("backtab"), "Maj+Tab");
     }
 
     #[test]
